@@ -17,6 +17,7 @@ import io
 import json
 import logging
 import os
+import struct
 import sys
 import tempfile
 import unittest
@@ -72,6 +73,99 @@ def ratio_message(name, member):
             f"{RATIO:,} times its compressed size, which is refused as a possible zip bomb, so "
             f"nothing from it was imported. Remove that file from the zip, or upload it on its "
             f"own, and upload again.")
+
+
+EOCD = struct.Struct("<4s4H2LH")
+
+
+def with_comment(members, comment):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for name, data in members:
+            z.writestr(name, data)
+        z.comment = comment
+    return buf.getvalue()
+
+
+def entries(count, prefix="m"):
+    return [(f"{prefix}{i:02}.txt", "t") for i in range(count)]
+
+
+def zip64(data):
+    """Rewrite a ZIP with no comment into the ZIP64 layout: a ZIP64 record and
+    locator before an end record whose count, size and offset are 0xFFFF /
+    0xFFFFFFFF, so the count is only in the ZIP64 record (#928)."""
+    pos = len(data) - EOCD.size
+    _, _, _, _, total, dir_size, dir_offset, comment = EOCD.unpack(data[pos:])
+    assert comment == 0 and dir_offset + dir_size == pos
+    record = struct.pack("<4sQ2H2L4Q", b"PK\x06\x06", 44, 45, 45, 0, 0,
+                         total, total, dir_size, dir_offset)
+    locator = struct.pack("<4sLQL", b"PK\x06\x07", 0, pos, 1)
+    end = EOCD.pack(b"PK\x05\x06", 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0)
+    return data[:pos] + record + locator + end
+
+
+# The ZIP64 record's fields that must agree with its locator and its own size
+# (#953), by their offset in the record (<4sQ2H2L4Q).
+ZIP64_FIELDS = {"record_size": 4, "dir_size": 40, "dir_offset": 48}
+ZIP64_MISMATCHES = ("dir_offset", "dir_size", "record_size")
+
+
+def zip64_record(data, field, delta):
+    """Add delta to one field of the ZIP64 record of a zip64() archive (#953)."""
+    at = len(data) - EOCD.size - 20 - 56 + ZIP64_FIELDS[field]
+    value, = struct.unpack_from("<Q", data, at)
+    return data[:at] + struct.pack("<Q", value + delta) + data[at + 8:]
+
+
+def set_declared(data, count):
+    """Set both of the end record's 16-bit counts, leaving the directory as it is."""
+    pos = len(data) - EOCD.size
+    fields = list(EOCD.unpack(data[pos:]))
+    fields[3] = fields[4] = count
+    return data[:pos] + EOCD.pack(*fields)
+
+
+def prepended(data, junk=b"x" * 100):
+    """Data before the archive: zipfile allows for it, its offsets all shift (#947)."""
+    return junk + data
+
+
+def with_member_extras():
+    """A folder, a member with an extra field and one with a member comment."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("folder/", "")
+        info = zipfile.ZipInfo("folder/extra.txt")
+        info.extra = struct.pack("<HH", 0xCAFE, 4) + b"abcd"
+        z.writestr(info, "e")
+        info = zipfile.ZipInfo("commented.txt")
+        info.comment = b"a member comment"
+        z.writestr(info, "c")
+        z.writestr("plain.txt", "p")
+    return buf.getvalue()
+
+
+def written(tmp, data):
+    path = Path(tmp) / "a.zip"
+    path.write_bytes(data)
+    return path
+
+
+def damage_header(data, index):
+    """Overwrite the signature of the index-th central directory header."""
+    data = bytearray(data)
+    at = -1
+    for _ in range(index + 1):
+        at = data.index(b"PK\x01\x02", at + 1)
+    data[at:at + 4] = b"XXXX"
+    return bytes(data)
+
+
+def unreadable(name):
+    return (f"'{name}' is damaged and can't be read, so nothing from it was imported. It may "
+            f"be truncated (for example an incomplete download or copy) or corrupt. Re-create "
+            f"the zip and upload it again.")
 
 
 class SettingTests(unittest.TestCase):
@@ -275,7 +369,7 @@ class RatioCapTests(Harness):
         self.assertEqual(status, 202, body)
         self.assertEqual(self.queued_names(), ["big.json.gz"])
 
-    def test_the_bytes_read_are_checked_when_the_header_understates(self):
+    def test_the_bytes_read_are_checked_as_a_backstop(self):
         # With the declared check out of the way, reading still refuses the
         # member, within one block of passing the ratio.
         most = []
@@ -433,6 +527,336 @@ class DetailBoundTests(Harness):
         rejected = ingest_pipeline.UploadRejected("ARCHIVE_UNREADABLE", "m", "f.zip", members)
         self.assertEqual(rejected.detail, {"file": "f.zip", "members": members[:10],
                                            "members_omitted": 1})
+
+
+class DeclaredCountTests(unittest.TestCase):
+    """The entry total read from a ZIP's end, before zipfile opens it (#928)."""
+
+    def declared(self, data):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = ingest_pipeline._zip_directory(written(tmp, data))
+            return directory.entries if directory is not None else None
+
+    def test_a_plain_zip_declares_its_count(self):
+        self.assertEqual(self.declared(zip_bytes(entries(5))), 5)
+
+    def test_an_archive_comment_is_searched_past(self):
+        data = with_comment(entries(5), b"A comment of some length. " * 100)
+        self.assertNotEqual(data[-EOCD.size:-EOCD.size + 4], b"PK\x05\x06")
+        self.assertEqual(self.declared(data), 5)
+
+    def test_a_comment_at_its_longest_is_searched_past(self):
+        self.assertEqual(self.declared(with_comment(entries(5), b"c" * 0xFFFF)), 5)
+
+    def test_a_signature_inside_the_comment_is_read_as_zipfile_reads_it(self):
+        # zipfile takes the last occurrence of the signature; so does the reader.
+        fake = EOCD.pack(b"PK\x05\x06", 0, 0, 7, 7, 0, 0, 0)
+        data = with_comment(entries(5), b"before " + fake)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.zip"
+            path.write_bytes(data)
+            with open(path, "rb") as f:
+                endrec = zipfile._EndRecData(f)
+            self.assertEqual(ingest_pipeline._zip_directory(path).entries,
+                             endrec[4] if endrec else None)
+        self.assertEqual(endrec[4], 7)
+
+    def test_a_zip64_count_replaces_the_16_bit_field(self):
+        data = zip64(zip_bytes(entries(5)))
+        self.assertEqual(EOCD.unpack(data[-EOCD.size:])[4], 0xFFFF)
+        self.assertEqual(self.declared(data), 5)
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            self.assertEqual(len(z.infolist()), 5)
+
+    def test_zipfiles_own_zip64_output(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
+            for i in range(0x10000):
+                z.writestr(f"{i}", "")
+        data = buf.getvalue()
+        self.assertEqual(EOCD.unpack(data[-EOCD.size:])[4], 0xFFFF)
+        self.assertEqual(self.declared(data), 0x10000)
+
+    def test_0xffff_without_a_zip64_record_is_taken_as_written(self):
+        self.assertEqual(self.declared(set_declared(zip_bytes(entries(5)), 0xFFFF)), 0xFFFF)
+
+    def test_no_readable_end_record_gives_none(self):
+        data = zip_bytes(entries(5))
+        self.assertIsNone(self.declared(b""))
+        self.assertIsNone(self.declared(data[:EOCD.size - 1]))
+        self.assertIsNone(self.declared(data[:len(data) - EOCD.size]))
+        self.assertIsNone(self.declared(data[:len(data) - 5]))
+
+    def test_a_zip64_locator_naming_several_disks_is_bad(self):
+        data = bytearray(zip64(zip_bytes(entries(5))))
+        locator = len(data) - EOCD.size - 20
+        data[locator + 16:locator + 20] = struct.pack("<L", 2)
+        with self.assertRaises(ingest_pipeline._BadDirectory):
+            self.declared(bytes(data))
+
+    def test_a_missing_zip64_record_is_bad(self):
+        data = bytearray(zip64(zip_bytes(entries(5))))
+        record = len(data) - EOCD.size - 20 - 56
+        data[record:record + 4] = b"XXXX"
+        with self.assertRaises(ingest_pipeline._BadDirectory):
+            self.declared(bytes(data))
+
+    def test_a_zip64_record_that_doesnt_match_is_bad(self):
+        # Its directory offset and size must end where the locator says the
+        # record is, and its size field must match the record (#953).
+        data = zip64(zip_bytes(entries(5)))
+        self.assertEqual(self.declared(data), 5)
+        for field in ZIP64_MISMATCHES:
+            with self.subTest(field), self.assertRaises(ingest_pipeline._BadDirectory):
+                self.declared(zip64_record(data, field, 1))
+        # Reviewer case: one less is refused as well.
+        for field in ZIP64_MISMATCHES:
+            with self.subTest(field, delta=-1), self.assertRaises(ingest_pipeline._BadDirectory):
+                self.declared(zip64_record(data, field, -1))
+
+    def test_a_zip64_record_size_counts_its_extensible_data(self):
+        # Reviewer case (#953): a ZIP64 record followed by an extensible data
+        # sector matches when its size field counts that sector, and only then.
+        data = zip64(zip_bytes(entries(5)))
+        locator = len(data) - EOCD.size - 20
+        record = locator - 56
+        sector = struct.pack("<HL", 0x0001, 2) + b"ab"
+        size, = struct.unpack_from("<Q", data, record + ZIP64_FIELDS["record_size"])
+        dir_size, = struct.unpack_from("<Q", data, record + ZIP64_FIELDS["dir_size"])
+        for delta in (0, 1, -1):
+            field = struct.pack("<Q", size + len(sector) + delta)
+            sectored = (data[:record + 4] + field + data[record + 12:locator]
+                        + sector + data[locator:])
+            with self.subTest(delta=delta), tempfile.TemporaryDirectory() as tmp:
+                path = written(tmp, sectored)
+                if delta:
+                    with self.assertRaises(ingest_pipeline._BadDirectory):
+                        ingest_pipeline._zip_directory(path)
+                else:
+                    self.assertEqual(ingest_pipeline._zip_directory(path),
+                                     (5, record - dir_size, dir_size))
+
+    def test_the_directory_is_where_zipfile_reads_it(self):
+        # Its start is zipfile's start_dir, and its size the one zipfile reads (#947).
+        for name, data in [("plain", zip_bytes(entries(5))),
+                           ("comment", with_comment(entries(5), b"note " * 50)),
+                           ("zip64", zip64(zip_bytes(entries(5)))),
+                           ("prepended", prepended(zip_bytes(entries(5)))),
+                           # Reviewer case: the ZIP64 record found at its place,
+                           # not at the locator's offset (#947).
+                           ("zip64 prepended", prepended(zip64(zip_bytes(entries(5)))))]:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                path = written(tmp, data)
+                directory = ingest_pipeline._zip_directory(path)
+                with zipfile.ZipFile(path) as z:
+                    self.assertEqual(directory.start, z.start_dir)
+                with open(path, "rb") as f:
+                    self.assertEqual(directory.size, zipfile._EndRecData(f)[5])
+                self.assertEqual(directory.entries, 5)
+
+
+class CountedEntriesTests(unittest.TestCase):
+    """The central directory's own headers, counted before zipfile opens the
+    ZIP and only until they pass the limit (#947)."""
+
+    def counted(self, data, limit=1000, directory=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = written(tmp, data)
+            if directory is None:
+                directory = ingest_pipeline._zip_directory(path)
+            return ingest_pipeline._counted_entries(path, directory, limit)
+
+    def test_the_count_is_what_zipfile_loads(self):
+        for name, data in [("plain", zip_bytes(entries(7))),
+                           ("comment", with_comment(entries(7), b"note " * 50)),
+                           ("zip64", zip64(zip_bytes(entries(7)))),
+                           ("prepended", prepended(zip_bytes(entries(7)))),
+                           ("zip64 prepended", prepended(zip64(zip_bytes(entries(7))))),
+                           ("extras", with_member_extras())]:
+            with self.subTest(name):
+                with zipfile.ZipFile(io.BytesIO(data)) as z:
+                    loaded = len(z.infolist())
+                self.assertEqual(self.counted(data), loaded)
+        with zipfile.ZipFile(io.BytesIO(with_member_extras())) as z:
+            self.assertTrue(any(i.extra for i in z.infolist()))
+            self.assertTrue(any(i.comment for i in z.infolist()))
+            self.assertTrue(any(i.is_dir() for i in z.infolist()))
+
+    def test_it_stops_at_the_first_entry_past_the_limit(self):
+        self.assertEqual(self.counted(zip_bytes(entries(10)), limit=3), 4)
+
+    def test_a_damaged_header_ends_the_count(self):
+        self.assertEqual(self.counted(damage_header(zip_bytes(entries(5)), 2)), 2)
+
+    def test_a_header_that_doesnt_fit_the_directory_isnt_counted(self):
+        data = zip_bytes(entries(5))
+        with tempfile.TemporaryDirectory() as tmp:
+            full = ingest_pipeline._zip_directory(written(tmp, data))
+        last = len(data) - EOCD.size - data.rindex(b"PK\x01\x02")
+        cut = full._replace(size=full.size - last + 45)
+        self.assertEqual(self.counted(data, directory=cut), 4)
+
+
+class DeclaredCountRefusalTests(Harness):
+    """A ZIP that declares more than the cap is refused before zipfile opens
+    it (#928), and so is one whose declared entry count understates it, on the
+    directory's own headers (#947)."""
+
+    def opening(self):
+        return patch.object(ingest_pipeline.zipfile, "ZipFile", wraps=zipfile.ZipFile)
+
+    def assert_too_many(self, name, data, count=MEMBERS + 1):
+        with self.opening() as opened:
+            status, body = self.post(upload(name, data))
+        self.assert_refused(status, body, "ARCHIVE_TOO_MANY_MEMBERS",
+                            too_many(name, count, MEMBERS),
+                            {"file": name, "members": [], "members_omitted": 0})
+        return opened
+
+    def test_over_the_cap_is_refused_before_zipfile_opens_it(self):
+        for name, data in [("plain.zip", zip_bytes(entries(MEMBERS + 1))),
+                           ("comment.zip", with_comment(entries(MEMBERS + 1), b"note " * 50)),
+                           ("zip64.zip", zip64(zip_bytes(entries(MEMBERS + 1))))]:
+            with self.subTest(name):
+                self.assert_too_many(name, data).assert_not_called()
+
+    def test_a_zip64_archive_at_the_cap_is_accepted(self):
+        status, body = self.post(upload("zip64.zip", zip64(zip_bytes(entries(MEMBERS)))))
+        self.assertEqual(status, 202, body)
+        self.assertEqual(len(self.queued_names()), MEMBERS)
+
+    def test_the_declared_count_wins_over_a_damaged_directory(self):
+        data = bytearray(zip_bytes(entries(MEMBERS + 1), zipfile.ZIP_STORED))
+        dir_offset = EOCD.unpack(bytes(data[-EOCD.size:]))[6]
+        data[dir_offset:dir_offset + 4] = b"XXXX"
+        with self.assertRaises(zipfile.BadZipFile):
+            zipfile.ZipFile(io.BytesIO(bytes(data)))
+        self.assert_too_many("damaged.zip", bytes(data)).assert_not_called()
+
+    def test_an_understated_count_is_refused_before_zipfile_opens_it(self):
+        data = set_declared(zip_bytes(entries(MEMBERS + 1)), 1)
+        for name, forged in [("forged.zip", data), ("forged64.zip", zip64(data)),
+                             ("prepended.zip", prepended(data)),
+                             ("prepended64.zip", prepended(zip64(data)))]:
+            with self.subTest(name):
+                self.assert_too_many(name, forged).assert_not_called()
+
+    def test_the_walk_stops_past_the_cap(self):
+        real = ingest_pipeline._CENTRAL_HEADER
+        unpacked = []
+
+        class Counting:
+            size = real.size
+
+            @staticmethod
+            def unpack(header):
+                unpacked.append(header)
+                return real.unpack(header)
+
+        data = set_declared(zip_bytes(entries(2000), zipfile.ZIP_STORED), 1)
+        with patch.object(ingest_pipeline, "_CENTRAL_HEADER", Counting):
+            self.assert_too_many("many.zip", data).assert_not_called()
+        # Only the headers up to the first one past the cap are read.
+        self.assertEqual(len(unpacked), MEMBERS + 1)
+
+    def test_an_understated_count_is_refused_at_the_default_cap(self):
+        # Reviewer test: at the real cap of 5,000, a ZIP of 5,001 entries that
+        # declares one is refused naming 5,001, before zipfile opens it (#947).
+        data = set_declared(zip_bytes([(f"m{i:04}.txt", "") for i in range(5001)]), 1)
+        with patch.object(settings, "max_zip_members", 5000), self.opening() as opened:
+            status, body = self.post(upload("forged.zip", data))
+        self.assert_refused(status, body, "ARCHIVE_TOO_MANY_MEMBERS",
+                            too_many("forged.zip", 5001, 5000),
+                            {"file": "forged.zip", "members": [], "members_omitted": 0})
+        opened.assert_not_called()
+
+    def with_offset(self, data, delta):
+        """Move the end record's directory offset by delta, leaving its size."""
+        pos = len(data) - EOCD.size
+        fields = list(EOCD.unpack(data[pos:]))
+        fields[6] += delta
+        return data[:pos] + EOCD.pack(*fields)
+
+    def test_a_directory_offset_that_doesnt_match_the_file_is_unreadable(self):
+        # Reviewer test: an offset past the directory's real start (zipfile
+        # reads the directory from its size, so it still opens) is refused as
+        # ARCHIVE_UNREADABLE, and nothing is queued (#947).
+        for name, delta in [("near.zip", 50), ("far.zip", 10 ** 6)]:
+            with self.subTest(name):
+                status, body = self.post(upload(name, self.with_offset(zip_bytes(entries(3)), delta)))
+                self.assertEqual(status, 400, body)
+                self.assertEqual(body["error"]["code"], "ARCHIVE_UNREADABLE", body)
+                self.assertEqual(body["error"]["detail"]["file"], name)
+                self.assertEqual(set(ingest_pipeline._jobs), self.jobs_before)
+                self.assertEqual(set(self.uploads.iterdir()), self.uploads_before)
+                self.assertEqual(len(self.started), self.started_before)
+
+    def test_a_wrong_offset_doesnt_hide_an_understated_count(self):
+        # Reviewer test: the walk starts where zipfile reads the directory,
+        # whatever the offset field says, so the count still wins (#947).
+        data = set_declared(zip_bytes(entries(MEMBERS + 1)), 1)
+        for name, delta in [("ahead.zip", 50), ("far.zip", 10 ** 6)]:
+            with self.subTest(name):
+                self.assert_too_many(name, self.with_offset(data, delta)).assert_not_called()
+
+    def test_an_understated_count_at_the_cap_is_accepted(self):
+        data = set_declared(zip_bytes(entries(MEMBERS)), 1)
+        status, body = self.post(upload("at_cap.zip", data))
+        self.assertEqual(status, 202, body)
+        self.assertEqual(len(self.queued_names()), MEMBERS)
+
+    def assert_unreadable(self, name, data):
+        with self.opening() as opened:
+            status, body = self.post(upload(name, data))
+        self.assert_refused(status, body, "ARCHIVE_UNREADABLE", unreadable(name),
+                            {"file": name, "members": [], "members_omitted": 0})
+        return opened
+
+    def test_a_directory_starting_before_the_file_is_unreadable(self):
+        data = zip_bytes(entries(3))
+        pos = len(data) - EOCD.size
+        fields = list(EOCD.unpack(data[pos:]))
+        fields[5] = pos + 1
+        data = data[:pos] + EOCD.pack(*fields)
+        with self.assertRaises(zipfile.BadZipFile):
+            zipfile.ZipFile(io.BytesIO(data))
+        self.assert_unreadable("before.zip", data).assert_not_called()
+
+    def test_a_broken_zip64_record_is_unreadable(self):
+        data = bytearray(zip64(zip_bytes(entries(3))))
+        locator = len(data) - EOCD.size - 20
+        data[locator + 16:locator + 20] = struct.pack("<L", 2)
+        with self.assertRaises(zipfile.BadZipFile):
+            zipfile.ZipFile(io.BytesIO(bytes(data)))
+        self.assert_unreadable("broken64.zip", bytes(data)).assert_not_called()
+
+    def test_a_zip64_record_that_doesnt_match_is_unreadable(self):
+        # Refused before zipfile opens it (#953).
+        data = zip64(zip_bytes(entries(3)))
+        for field in ZIP64_MISMATCHES:
+            with self.subTest(field):
+                self.assert_unreadable(f"zip64-{field}.zip",
+                                       zip64_record(data, field, 1)).assert_not_called()
+
+    def test_a_damaged_header_within_the_cap_is_left_to_zipfile(self):
+        data = damage_header(zip_bytes(entries(3)), 1)
+        self.assert_unreadable("damaged.zip", data).assert_called()
+
+    def test_no_end_record_is_still_unreadable(self):
+        data = zip_bytes(entries(3))
+        data = data[:len(data) - EOCD.size]
+        status, body = self.post(upload("cut.zip", data))
+        self.assert_refused(status, body, "ARCHIVE_UNREADABLE", unreadable("cut.zip"),
+                            {"file": "cut.zip", "members": [], "members_omitted": 0})
+
+    def test_stage_uploads_refuses_it_for_preparation_too(self):
+        # Document preparation stages its uploads through the same function.
+        data = zip_bytes(entries(MEMBERS + 1))
+        with tempfile.TemporaryDirectory() as tmp, self.opening() as opened:
+            with self.assertRaises(ingest_pipeline.UploadRejected) as caught:
+                asyncio.run(ingest_pipeline.stage_uploads([upload("prep.zip", data)], Path(tmp)))
+        self.assertEqual(caught.exception.code, "ARCHIVE_TOO_MANY_MEMBERS")
+        opened.assert_not_called()
 
 
 if __name__ == "__main__":

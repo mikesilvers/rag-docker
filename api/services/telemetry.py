@@ -52,7 +52,7 @@ class Config:
     endpoint: str = field(default="", repr=False)
     headers: dict = field(default_factory=dict, repr=False)
     service: str = "rag-api"
-    version: str = "1.3.1"
+    version: str = "1.4.0"
     environment: str = "development"
     traces: bool = True
     logs: bool = True
@@ -153,7 +153,7 @@ class Config:
         if batch > queue:
             raise TelemetryConfigError("RAG_OTEL_BATCH_SIZE exceeds RAG_OTEL_QUEUE_SIZE")
         return cls(True, endpoint.rstrip("/"), headers,
-                   identifier("SERVICE_NAME", "rag-api"), identifier("SERVICE_VERSION", "1.3.1"),
+                   identifier("SERVICE_NAME", "rag-api"), identifier("SERVICE_VERSION", "1.4.0"),
                    identifier("ENVIRONMENT", "development"),
                    boolean("TRACES", True), boolean("LOGS", True), boolean("METRICS", True),
                    number("SAMPLE_RATIO", 1, 0, 1, False), queue, batch,
@@ -179,6 +179,7 @@ SPAN_NAMES |= ROUTES | frozenset(("rag.request", "rag.reformulate", "rag.retriev
     "rag.parse", "rag.chunk", "rag.store", "rag.retain", "rag.package", "rag.validate",
     "rag.rebuild", "rag.pair", "rag.regenerate", "rag.failure_report",
     "ollama.chat", "ollama.embed", "ollama.models", "ollama.health",
+    "ollama.version", "ollama.ps",
     "weaviate.connect", "weaviate.health", "weaviate.create", "weaviate.delete",
     "weaviate.exists", "weaviate.list", "weaviate.meta", "weaviate.config",
     "weaviate.aggregate", "weaviate.query", "weaviate.iterate", "weaviate.batch"))

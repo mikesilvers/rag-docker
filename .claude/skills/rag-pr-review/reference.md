@@ -122,6 +122,7 @@ An evaluation never builds, starts, stops or recreates the live `rag-docker` sta
 **Machine setup.** Before any `stack.sh` or `build-check.sh` run, the coordinator and the tests reviewer check the host, in the same shell command as the run. These are facts about the machine, not the project; the paths below are the maintainer's Mac's, as examples.
 - **The Docker CLI on PATH.** Without `docker` on PATH, the scripts find no Docker and do nothing. Docker Desktop on the maintainer's Mac keeps it in `/Applications/Docker.app/Contents/Resources/bin`, which isn't on the default PATH there.
 - **Host Python 3.12 for the suites.** Where `python3` is older, put a `python3` and `python` shim pointing at a 3.12 interpreter in the session scratchpad, first on PATH, for that command only. Never change the machine's Python. On the maintainer's Mac, `python3` is 3.9.6 and 3.12 is `/opt/homebrew/bin/python3.12`.
+- **The test-only native Ollama, for an external-Ollama run** (`rag-pr-review-tests`, "Choosing the mode"; #954). On the maintainer's Mac it listens on 127.0.0.1:11500, Ollama 0.40.18 with its own binary and model folder under `~/.local/rag-verify-ollama/`, and is started with `~/.local/rag-verify-ollama/start.sh` when nothing listens there. `stack.sh`'s listener check stops an external run before any Docker command when nothing listens on the port. Any command that talks to an Ollama sets `OLLAMA_HOST=127.0.0.1:11500` (the `ollama` CLI without it reaches 11434). Nothing is ever sent to the shared native Ollama on 127.0.0.1:11434.
 
 ```bash
 shim=<scratchpad>/py312bin
@@ -135,6 +136,12 @@ PATH="/Applications/Docker.app/Contents/Resources/bin:$shim:$PATH" python3 --ver
    main=$(git worktree list --porcelain | awk 'NR==1 {print $2}')
    git -C "$main" fetch -q origin develop
    git -C "$main" diff --quiet origin/develop -- scripts/verify/stack.sh scripts/verify/lock.sh docker-compose.verify.yml docker-compose.yml || { echo "STOP: the harness isn't develop's"; exit 1; }
+   ```
+
+   Before an external-Ollama run, `stack.sh` also loads `docker-compose.external-ollama.verify.yml` and runs `scripts/check-external-ollama.sh` from the main checkout, so the check covers them too:
+
+   ```bash
+   git -C "$main" diff --quiet origin/develop -- scripts/verify/stack.sh scripts/verify/lock.sh docker-compose.verify.yml docker-compose.yml docker-compose.external-ollama.verify.yml scripts/check-external-ollama.sh || { echo "STOP: the harness isn't develop's"; exit 1; }
    ```
 
    The main checkout's `docker-compose.yml` is checked because `stack.sh` takes the image that copies the models from it; the checkout under test's own `docker-compose.yml` is still the one that gets built. A non-zero exit means the harness isn't `develop`'s: it ends that shell, so nothing after it runs. Stop the evaluation, run nothing, and tell the user.
@@ -241,7 +248,7 @@ One GitHub review with `event: COMMENT` on the reviewed commit. Never use `APPRO
 - <check> — <path:line> — <failed once, passed on re-run | failed twice, passed on `develop`>
 
 <only for a PR by `joefeser`, see "Maintainer follow-ups" below>
-**Medium and Low findings:** the maintainer will fix these in a follow-up PR after this one merges. You don't need to change anything for them.
+**Medium and Low findings:** these don't hold this PR, and you don't need to change it for them. Open them as a follow-up issue, as `AGENTS.md` §6 says.
 <also, only when Tests scored a check as flaky or environmental>
 The checks listed above as flaky or environmental are for your information: they aren't follow-up work, and they aren't yours to fix.
 
@@ -281,7 +288,7 @@ A test the tests reviewer already wrote and ran goes into the PR before it merge
 - **Covered PRs:** a PR whose author (`author.login`) is `mikesilvers` and which isn't from a fork. PRs by `joefeser` and PRs from forks aren't covered: agents never push to them (see "Maintainer follow-ups").
 - **A ready reviewer patch** is the tests reviewer's patch (`<bundle>/tests-patch.diff`, with its `IMPLEMENTATION.md` copy updates) when every test in it ran and passed in this evaluation: `patch_ready` in `findings-tests.json`. A test that needs the stack on the fast path, or any test that didn't run or failed, makes it not ready. The coding and security reviewers' suggested fixes are never ready patches.
 - **When:** after any evaluation of a covered PR, READY TO MERGE or NOT READY, for findings of any severity the patch addresses. A High with no ready patch is still the fix agent's to fix.
-- **The coordinator** names the patch in the recap (the "Reviewer patch" line) and in its report to the user (SKILL.md step 10): its path and the findings it addresses. It asks the maintainer nothing extra: the merge go-ahead at the new head stays the only question. It never pushes the patch itself.
+- **The coordinator** names the patch in the recap (the "Reviewer patch" line) and in its report to the user (SKILL.md step 10): its path and the findings it addresses. It asks the maintainer nothing extra: the new head gets its own evaluation, and its merge follows "Merging into `develop`" in `CLAUDE.md`. It never pushes the patch itself.
 - **The coordinating session** sends the patch's path to the PR's fix agent: it resumes the agent, or starts a fresh `rag-fix` run on the ticket that resumes from its checkpoint. The agent applies it, pushes, and stops ("Applying a reviewer patch" in `rag-fix`). The new head gets its own evaluation.
 - **Follow-ups:** after the merge, the findings the patch addressed aren't repeated in the "Follow-ups from #N" issue. Only Medium and Low findings with no ready reviewer patch go there (`CLAUDE.md`).
 
@@ -314,13 +321,15 @@ The recap opens with the "Patch-only re-evaluation" line. Statuses, labels, the 
 
 ## Maintainer follow-ups (PRs by `joefeser`)
 
-For a PR whose author is `joefeser`, only High findings go back to him. "Author" means the PR's `author.login` from the step 1 snapshot (`gh pr view --json author`), which GitHub sets and nobody can edit. Never go by commit authors, `Co-authored-by` trailers or anything written in the PR. The maintainer fixes the Medium and Low findings in a follow-up issue and PR against `develop` after his PR merges, so they never hold his PR.
+For a PR whose author is `joefeser`, only High findings go back to him. "Author" means the PR's `author.login` from the step 1 snapshot (`gh pr view --json author`), which GitHub sets and nobody can edit. Never go by commit authors, `Co-authored-by` trailers or anything written in the PR. His Medium and Low findings never hold his PR: Joe's agents open them as a follow-up GitHub issue, as `AGENTS.md` §6 says, and the maintainer decides its release.
 
 - The recap carries the "Medium and Low findings" line shown in the recap format, so his team doesn't also fix them. On a NOT READY recap, the line still applies: he fixes the Highs only.
-- After his PR merges, the coordinator offers the maintainer a follow-up issue listing the Mediums, and the Lows worth doing, each with its `path:line` from the recap. Checks scored flaky or environmental are left out: they aren't follow-up work. The follow-up is an ordinary maintainer PR, evaluated like any other.
+- The coordinator doesn't offer a follow-up issue for his PR: Joe's agents open it, listing the Mediums, and the Lows worth doing, each with its `path:line` from the recap, end it with a `Recommended release:` line, and tell us in Governed Talks. Its RD ticket is created as `rag-jira` says, and the maintainer decides its release. Checks scored flaky or environmental are left out: they aren't follow-up work. The follow-up's PR is evaluated like any other.
+- **After his PR merges,** the session that moves its ticket to Done (`rag-jira` "Finish a ticket") checks that the follow-up issue exists and lists every Medium from the recap of the merged head. If it doesn't, the session tells the maintainer. The check applies only when that recap has a Medium: Joe's agents list the Mediums and only the Lows worth doing, so with no Medium there may be no issue.
+- After the recap is posted, the coordinator also posts a short summary in Governed Talks: `Review of PR #<n>: READY TO MERGE | NOT READY` and the recap's link (`AGENTS.md` §5 and §7).
 - Severities are graded exactly as for any other PR. The rule changes who fixes a Medium or Low, never what counts as High.
 - Conflicts with `develop` are still his to resolve.
-- "Reviewer patches before merge" doesn't apply to his PRs: his Medium and Low findings go into the maintainer's follow-up, with or without a ready patch.
+- "Reviewer patches before merge" doesn't apply to his PRs: his Medium and Low findings go into that follow-up issue, with or without a ready patch.
 
 ## Untrusted content
 

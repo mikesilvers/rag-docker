@@ -122,7 +122,7 @@ class SourceIndexBoundaryTests(unittest.TestCase):
                  patch.object(tuning, "_jobs", {"owned": {}}), \
                  patch.object(tuning.sources, "has_sources", side_effect=AssertionError("sources read")), \
                  patch.object(tuning, "_existing_chunks", return_value=[]), \
-                 patch.object(tuning, "_existing_records", return_value=[]), \
+                 patch.object(tuning, "_record_snapshot", return_value=[]), \
                  patch.object(tuning, "_rebuild", return_value=0), \
                  patch.object(tuning.goldstandard, "mark_stale", return_value=0):
                 tuning._run("owned", "Invalid", operation, {})
@@ -301,6 +301,69 @@ class SourceIndexBoundaryTests(unittest.TestCase):
         self.assertEqual((job["status"], job["files_completed"], job["files_failed"],
                           job["chunks_stored"]), ("completed", 1, 0, 1))
 
+    def unreadable(self, collection):
+        """A retained folder with one stored blob and an index that isn't JSON (#52)."""
+        retained = sources.collection_dir(collection)
+        retained.mkdir(parents=True)
+        content = b"stored before the index broke"
+        (retained / hashlib.sha256(content).hexdigest()).write_bytes(content)
+        (retained / "index.json").write_text("{not json")
+        return retained
+
+    def snapshot(self, folder):
+        return {p.name: p.read_bytes() for p in folder.iterdir()}
+
+    def test_tune_options_reports_an_unreadable_index_as_typed_error(self):
+        # #52: an unreadable index read as empty, so the options said chunks-only.
+        from routers import tuning as tuning_router
+        retained = self.unreadable("Unreadable")
+        before = self.snapshot(retained)
+        with patch.object(tuning_router.wc, "collection_exists", new_callable=AsyncMock,
+                          return_value=True):
+            response = asyncio.run(tuning_router.tune_options("Unreadable"))
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(json.loads(response.body)["error"]["code"], "SOURCE_INDEX_INVALID")
+        self.assertEqual(self.snapshot(retained), before)
+
+    def test_export_refuses_an_unreadable_index(self):
+        # #52: export read an unreadable index as empty and shipped chunks-only.
+        retained = self.unreadable("Unreadable")
+        before = self.snapshot(retained)
+        with patch.object(packager, "exports_dir", return_value=self.root), \
+             patch.object(packager, "read_chunks", return_value=iter(())), \
+             patch.object(packager.wc, "_collection_config_sync", return_value={"embedding_model": settings.embed_model}), \
+             patch.object(packager, "_ingest_config", return_value=None), \
+             patch.object(packager.retrieval_config, "resolve", return_value=({}, True)), \
+             patch.object(packager, "_goldstandard_sessions", return_value=[]):
+            with self.assertRaisesRegex(ValueError, "Unreadable retained source index"):
+                packager.build("Unreadable")
+        self.assertFalse(list(self.root.glob("*.tar.gz")))
+        self.assertEqual(self.snapshot(retained), before)
+
+    def test_ingest_keeps_an_unreadable_index_and_retains_nothing(self):
+        # #52: a corrupt index followed by an ingest became an index holding
+        # only the new file. The chunks are stored, the file completes, and the
+        # retained folder is left exactly as it was.
+        retained = self.unreadable("Unreadable")
+        before = self.snapshot(retained)
+        work = self.root / "job"                 # the job removes its own folder when it ends
+        work.mkdir()
+        upload = work / "accepted.txt"
+        upload.write_text("accepted text")
+        job_id = "source-index-unreadable"
+        job = {"status": "queued", "files_total": 1, "files_completed": 0,
+               "files_failed": 0, "chunks_stored": 0, "errors": []}
+        with patch.dict(ingest_pipeline._jobs, {job_id: job}, clear=True), \
+             patch.object(ingest_pipeline, "_parse_file", return_value=("accepted text", [])), \
+             patch.object(ingest_pipeline.wc, "_insert_chunks_sync") as insert, \
+             patch.object(ingest_pipeline.wc, "_source_has_chunks_sync", return_value=False):
+            ingest_pipeline._process_job_sync(job_id, [upload], work,
+                                              "Unreadable", "fixed", 150, 0, 0.85, 0)
+        insert.assert_called_once()
+        self.assertEqual((job["status"], job["files_completed"], job["files_failed"],
+                          job["chunks_stored"]), ("completed", 1, 0, 1))
+        self.assertEqual(self.snapshot(retained), before)
+
     def chunks_file(self, package, *digests):
         """chunks.jsonl with one record per digest (None writes a null link)."""
         records = [{"id": f"00000000-0000-4000-8000-00000000000{i}", "vector": [0.5],
@@ -343,6 +406,45 @@ class SourceIndexBoundaryTests(unittest.TestCase):
         packager.verify_digests(pkg, manifest)
         importer._validate_package_sources(pkg, manifest)
 
+    def test_export_writes_null_for_a_name_under_two_digests_with_one_missing(self):
+        # #520: an old index lists doc.txt under two digests and one blob is gone.
+        # The name is still ambiguous, so its chunks and parts link to neither.
+        kept_content, unique_content = b"kept version", b"unique source"
+        kept = hashlib.sha256(kept_content).hexdigest()
+        gone = hashlib.sha256(b"gone version").hexdigest()
+        unique = hashlib.sha256(unique_content).hexdigest()
+        retained = sources.collection_dir("Ambiguous")
+        retained.mkdir(parents=True)
+        (retained / kept).write_bytes(kept_content)
+        (retained / unique).write_bytes(unique_content)
+        (retained / "index.json").write_text(json.dumps({
+            "version": 1, "documents": {
+                kept: {"filenames": ["doc.txt"]},
+                gone: {"filenames": ["doc.txt"]},
+                unique: {"filenames": ["unique.txt"]},
+            }}))
+        stored = [Mock(uuid=f"00000000-0000-4000-8000-00000000000{i}", vector=[0.5],
+                       properties={"content": f"chunk {i}", "source_file": name})
+                  for i, name in enumerate(("doc.txt", "doc.txt (part 2)", "unique.txt"))]
+        backend = Mock()
+        backend.collections.get.return_value.iterator.return_value = iter(stored)
+        with patch.object(packager, "exports_dir", return_value=self.root), \
+             patch.object(packager.wc, "get_client", return_value=backend), \
+             patch.object(packager.wc, "_collection_config_sync", return_value={"embedding_model": settings.embed_model}), \
+             patch.object(packager.wc, "_meta_sync", return_value={}), \
+             patch.object(packager, "_ingest_config", return_value=None), \
+             patch.object(packager, "_export_retrieval_settings", return_value=({}, True)), \
+             patch.object(packager, "_goldstandard_sessions", return_value=[]):
+            result = packager.build("Ambiguous")
+        opened = self.root / "ambiguous"
+        opened.mkdir()
+        pkg, manifest = packager.open_package(self.root / result["filename"], opened)
+        links = [r["source_sha256"] for r in packager.iter_chunks_file(pkg)]
+        self.assertEqual(links, [None, None, unique])
+        self.assertEqual({p.name for p in (pkg / "sources").iterdir()}, {"index.json", kept, unique})
+        packager.verify_digests(pkg, manifest)
+        importer._validate_package_sources(pkg, manifest)
+
     def test_import_refuses_a_chunk_naming_a_source_not_in_the_package(self):
         content = b"retained source"
         digest = hashlib.sha256(content).hexdigest()
@@ -365,6 +467,23 @@ class SourceIndexBoundaryTests(unittest.TestCase):
                     importer._validate_package_sources(package, {"fidelity": fidelity})
                 self.assertEqual(raised.exception.code, "PACKAGE_CORRUPT")
                 self.assertEqual(raised.exception.detail, {"file": "chunks.jsonl", "line": line})
+
+    def test_chunk_source_check_refuses_invalid_json_and_skips_blank_lines(self):
+        # Reviewer (#509): check 3a's new parse names the bad line; blank lines and
+        # non-object records are left to the insert-time checks.
+        content = b"retained source"
+        digest = hashlib.sha256(content).hexdigest()
+        (self.package / "sources" / digest).write_bytes(content)
+        (self.package / "sources" / "index.json").write_text(json.dumps(self.index(digest)))
+        good = json.dumps({"id": "00000000-0000-4000-8000-000000000000", "vector": [0.5],
+                           "properties": {"content": "c"}, "source_sha256": digest})
+        (self.package / "chunks.jsonl").write_text(good + "\n\n[1, 2]\n" + good + "\n")
+        importer._validate_package_sources(self.package, {"fidelity": "with-sources"})
+        (self.package / "chunks.jsonl").write_text(good + "\n\n{not json\n")
+        with self.assertRaises(PackageError) as raised:
+            importer._validate_package_sources(self.package, {"fidelity": "with-sources"})
+        self.assertEqual(raised.exception.code, "PACKAGE_CORRUPT")
+        self.assertEqual(raised.exception.detail, {"file": "chunks.jsonl", "line": 3})
 
     def test_unresolvable_chunk_source_fails_before_embedding_or_live_work(self):
         content = b"retained source"
@@ -389,6 +508,40 @@ class SourceIndexBoundaryTests(unittest.TestCase):
         check_embedding.assert_not_called()
         models.assert_not_called()
         backend.assert_not_called()
+
+    def test_chunk_source_check_and_ingest_settings_check_coexist(self):
+        # Reviewer (#509 with #510): check 3a runs first; once it passes, the
+        # ingest-settings preflight still refuses malformed settings before models
+        # or any backend call, and a package failing both names chunks.jsonl.
+        content = b"retained source"
+        digest = hashlib.sha256(content).hexdigest()
+        (self.package / "sources" / digest).write_bytes(content)
+        (self.package / "sources" / "index.json").write_text(json.dumps(self.index(digest)))
+        (self.package / "ingest_config.json").write_text('{"chunk_size": "invalid"}')
+        manifest = {"fidelity": "with-sources", "files": {},
+                    "collection": {"name": "Coexist"}}
+        (self.package / "manifest.json").write_text(json.dumps(manifest))
+        absent = hashlib.sha256(b"elsewhere").hexdigest()
+        cases = (((digest, None), {"file": "ingest_config.json"}),
+                 ((digest, absent), {"file": "chunks.jsonl", "line": 2}))
+        for links, detail in cases:
+            with self.subTest(links=links):
+                self.chunks_file(self.package, *links)
+                job = {"status": "queued"}
+                with patch.object(settings, "upload_dir", str(self.root)), \
+                     patch.object(importer, "_jobs", {"owned": job}), \
+                     patch.object(importer, "_active", {"owned.tar.gz"}), \
+                     patch.object(packager, "exports_dir", return_value=self.root), \
+                     patch.object(packager, "open_package", return_value=(self.package, manifest)), \
+                     patch.object(importer, "_check_embedding"), \
+                     patch.object(importer, "_ensure_models") as models, \
+                     patch.object(importer.wc, "get_client") as backend:
+                    importer._run("owned", "owned.tar.gz", "replace")
+                self.assertEqual(job["status"], "failed")
+                self.assertEqual(job["error_code"], "PACKAGE_CORRUPT")
+                self.assertEqual(job["error_detail"], detail)
+                models.assert_not_called()
+                backend.assert_not_called()
 
 
 class ManifestFilesBoundaryTests(unittest.TestCase):

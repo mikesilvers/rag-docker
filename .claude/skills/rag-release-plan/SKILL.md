@@ -99,11 +99,14 @@ Give the evidence for each: a file, a peer dependency, a harness rule, or a line
 
 Group the items that stay into lanes by the files they actually change, not by theme: tickets share a lane only when they change the same files. Tickets that share no file go in separate lanes, or are marked independent inside a lane (as separate chains), so they can be worked in parallel. Give each lane a letter and a short name; its label is `lane-<x>-<name>`. For each lane, give its order inside the lane and its waits on other lanes.
 
+Then plan the **PR groups**: the tickets that ship together as one branch and one PR. By default, each lane's tickets ship as one PR, in lane order. A large or risky ticket (a feature, a security fix, a data-migration change) gets its own PR. A group whose changes are all Markdown is marked Markdown-only: it takes the fast path and doesn't count against the limit on open PRs. The lead ticket comes first and names the group. Inside a group, the tickets are done in Blocks order, so a Blocks link inside the group doesn't hold it; a group waits for its blockers outside the group. A group's full verify run is in container mode when any of its changes needs container mode (`rag-pr-review-tests`, "Choosing the mode"), so one container-mode ticket makes the whole group's run a container-mode run: weigh that when grouping.
+
 Also give:
 - the start-now list;
 - the longest chain;
-- the same-file conflicts that only need a rebase (no ordering need);
-- the verify note: verify runs are serial on one machine (one `rag-verify` project behind a lock), so verify runs and `rag-pr-review` evaluations queue across lanes;
+- the same-file conflicts with no ordering need;
+- the PR groups of each lane, and the PR count: how many PRs the release needs, and how many of them are full verify runs and how many Markdown-only;
+- the verify note: verify runs are serial on one machine (one `rag-verify` project behind a lock), so verify runs and `rag-pr-review` evaluations queue across lanes. The number of verify runs, not the limit on open PRs, sets how long the release takes;
 - the limit on open PRs, prepared branches and the evaluation queue order ("Running the release").
 
 See "Lanes and links" in `reference.md`.
@@ -123,7 +126,7 @@ If the 10th review ends without two consecutive reviews with no changes, the loo
 
 ### 10. Ask for approval
 
-Show the maintainer the report and its numbered decisions. Then ask the decisions one at a time with AskUserQuestion, each with its context and a recommendation, and wait for each answer before the next. The last question asks whether to apply the lanes and links as the report gives them.
+Show the maintainer the report and its numbered decisions. Then ask the decisions one at a time with AskUserQuestion, each with its context and a recommendation, and wait for each answer before the next. The last question asks whether to apply the lanes, PR groups and links as the report gives them.
 
 Phase 1 ends here. Keep each answer and its date for phase 2.
 
@@ -155,13 +158,13 @@ Follow "Closing, folding and splitting" in `reference.md`. Each one gets a comme
 
 - Add its lane label `lane-<x>-<name>` to every ticket that stays.
 - A whole-ticket wait gets a **Blocks** link; a partial wait gets a **Relates** link plus a comment on the waiting ticket saying which part waits and for what.
-- A rebase-only same-file conflict gets no link. It is listed on the epic (step 15).
+- A same-file conflict with no ordering need gets no link. It is listed on the epic (step 15).
 
 See "Lanes and links" in `reference.md` for the link calls.
 
 ### 15. Update the epic description
 
-Keep the existing text, the theme included, and add the "Lanes" section of `reference.md`: the lane table, the start-now list, the longest chain, the rebase-only conflicts, the verify note, the limit on open PRs with prepared branches, and the evaluation queue order.
+Keep the existing text, the theme included, and add the "Lanes" section of `reference.md`: the lane table with its PR groups, the PR count, the start-now list, the longest chain, the same-file conflicts with no ordering need, the verify note, the limit on open PRs with prepared branches, and the evaluation queue order.
 
 ### 16. Attach the report
 
@@ -175,6 +178,7 @@ Re-read the epic's children with JQL. Check the counts, the lane labels, the Fix
 
 These rules are for the session that runs the release: it starts the fix agents and picks the next PR to evaluate. You don't start fix agents or evaluate PRs. You write the rules into the report (step 8) and the epic's Lanes section (step 15).
 
+- **PR groups.** Each PR group in the epic's Lanes section is one fix agent run, named by its lead ticket (`rag-fix`, "Grouped PR"), with one branch and one PR. The limit on open PRs and the evaluation queue count a group's PR as one PR, like any other. A ticket added mid-release, for example from a "Follow-ups from #N" issue, joins its lane's open group only while none of that group's dev-docs has passed its review loop, otherwise the lane's next group. When it joins a group, the session tells that group's fix agent that its group grew.
 - **Limit on open PRs.** No non-Markdown PR from the release opens while 2 or more non-Markdown PRs from the release wait for or are in evaluation. Markdown-only PRs (every changed file is `*.md`) don't count: they take the fast path and don't use the verify stack. A fix agent's question round doesn't count as a PR.
 - **Prepared branches.** While the limit is reached, a fix agent may still start and prepare its branch: dev-docs, code and host tests, pushed, with no PR yet (`rag-fix`, step 5). At most 2 prepared branches from the release exist at a time, and the lane and blocker rules still apply. A prepared ticket stays In Progress under its assignee, with the checkpoint comment `Prepared: <branch> @ <sha>, waiting for an open-PR slot`. When a slot frees, tell the next prepared branch's agent to open its PR: it merges the current `develop`, re-runs its host tests and opens the PR.
 - **Evaluation queue order.** The next PR to evaluate is:
@@ -186,6 +190,8 @@ These rules are for the session that runs the release: it starts the fix agents 
 
   The same order picks the next ticket a fix agent prepares and the next prepared branch that opens its PR. For a prepared branch, "the oldest" counts from the time it was pushed ready, and its PR keeps that time in the evaluation queue.
 - **Reviewer patches.** When an evaluation of a PR by `mikesilvers` that isn't from a fork ends with a ready reviewer patch, send the patch's path to the PR's fix agent before the merge: resume it, or start a fresh `rag-fix` run that resumes from its checkpoint ("Reviewer patches before merge" in `rag-pr-review` reference.md). Its new head is evaluated in the queue like any other PR, patch-only when it adds only the patch.
+- **Review loops.** The brief that starts a fix agent says explicitly that each dev-doc review re-reads the document and its sources with tool calls in that same pass (what an earlier pass read doesn't count), takes its log time from `date -u` and names the sources it re-read, that each review is committed on its own with the subject `RD-<n>: <document> review <k>`, and that a document passes after two consecutive reviews with no changes, with at most 10 reviews. Before evaluating a fix agent's PR, and before telling a prepared branch's agent to open its PR, check the ticket's loops (for a PR group, in the lead ticket's folder) as "Checking a loop" in `rag-fix` reference.md says. Send a loop back only on the hard failures listed there; short gaps between review commits are noted but don't fail a loop.
+- **Before-release container run.** Per-PR full runs use external-Ollama mode for most PRs (`rag-pr-review-tests`, "Choosing the mode"), and CI `verify` skips the slow LLM checks. So before the `develop` → `main` release PR merges, run one full container-mode `stack.sh run` on that release PR's head SHA (`gh pr view <N> --json headRefOid`, checked out detached for `--checkout`): no `--external-ollama`, no `RAG_SKIP_SLOW`, no suite filter, on the verify project, with "Machine setup" from `rag-pr-review` reference.md and "Waiting for long runs" from `rag-pr-review-tests`. It covers the checks external mode skips and the LLM checks CI skips. If the release PR's head moves before the merge, run it again on the new head, so the release never ships commits the run didn't see (#1001). Report its result to the maintainer: the release PR's head SHA, the per-suite summary and `stack.sh exit=<code>`. A failing run holds the release (maintainer decision, 2026-12-01, #954).
 
 ## After the release ships
 
@@ -215,7 +221,7 @@ Use this when the maintainer says the release has shipped, or asks to mark its v
 | Writing anything in phase 1 | Phase 1 is read-only. Every change waits for the maintainer's approval. |
 | Asking several questions at once | One question at a time with AskUserQuestion, waiting for each answer. |
 | Applying a change the report didn't propose | Stop and ask. Phase 2 applies only the approved decisions. |
-| Linking a rebase-only conflict | No link. List it in the epic's Lanes section. |
+| Linking a same-file conflict with no ordering need | No link. List it in the epic's Lanes section. |
 | Grouping lanes by theme | Group tickets by the files they change. Tickets that share no file go in separate lanes, or are marked independent. |
 | Opening a non-Markdown PR while 2 or more non-Markdown PRs wait for or are in evaluation | Prepare the branch instead, and open it when a slot frees, in queue order. Markdown-only PRs and question rounds don't count. |
 | Starting a third prepared branch from the release | At most 2 prepared branches at a time. Wait until one opens its PR. |

@@ -10,19 +10,21 @@ import mimetypes
 import os
 import posixpath
 import shutil
+import struct
 import tempfile
+import time
 import uuid
 import zipfile
 import zlib
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterator
+from typing import Any, Iterator, NamedTuple
 
 from services import batch_write, collection_writes, jobstore
 from config import settings
 from models.schemas import IngestConfig
 from services.chunker import MAX_TEXT_CHARACTERS, chunk as do_chunk
-from services import parts, sources, splitter
+from services import ingest_estimate, parts, sources, splitter
 from services import weaviate_client as wc
 
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md", ".csv", ".json", ".jsonl"}
@@ -32,13 +34,16 @@ SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md", ".csv", ".json", ".jsonl
 # MAX_GZIP_DECOMPRESSED_BYTES. The bounds are per file, so several gzipped
 # members could each reach them: a ZIP's members, their gzip output included,
 # are bounded together by settings.max_zip_expanded_bytes (#298). A directly
-# uploaded .jsonl.gz is bounded by its own limit alone.
+# uploaded .jsonl.gz is bounded by its own limit alone: 2 GiB, the same as the
+# ZIP expansion cap (#312). It is read a line at a time and stored part by part
+# (#621), so the bound limits work, not memory.
 GZIP_JSON_SUFFIX = ".json.gz"
 GZIP_JSONL_SUFFIX = ".jsonl.gz"
-MAX_GZIP_DECOMPRESSED_BYTES = 512 * 1024 * 1024
+MAX_GZIP_DECOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024
 # The most of one JSON Lines line that is read (#291). A line is parsed whole,
 # so this bounds the memory one record can take (a 10 MB line of small numbers
-# parses to about 230 MB). Files beyond the per-file limits are #312's subject.
+# parses to about 230 MB). A file over the per-file limits is split into parts
+# (#621).
 # It counts neither the line ending (`\n` or `\r\n`) nor line 1's byte-order
 # mark, so a CRLF file and an LF file behave the same (#314).
 MAX_JSONL_LINE_BYTES = 10_000_000
@@ -117,11 +122,19 @@ def _save_upload(src, dest: Path) -> None:
         shutil.copyfileobj(src, fh, length=1024 * 1024)
 
 
+def _size_text(size: int) -> str:
+    """A byte bound as the messages give it: `2 GiB` for a whole number of GiB,
+    otherwise in whole MB (`512 MB`)."""
+    gib = 1024 * 1024 * 1024
+    if size >= gib and size % gib == 0:
+        return f"{size // gib} GiB"
+    return f"{size // (1024 * 1024)} MB"
+
+
 def _gzip_too_large() -> ValueError:
     return ValueError(
-        f"decompresses to more than "
-        f"{MAX_GZIP_DECOMPRESSED_BYTES // (1024 * 1024)} MB, the limit for "
-        f"one compressed file; nothing from it was stored")
+        f"decompresses to more than {_size_text(MAX_GZIP_DECOMPRESSED_BYTES)}, "
+        f"the limit for one compressed file; nothing from it was stored")
 
 
 def _gunzip_bounded(src: Path, dest: Path) -> None:
@@ -186,11 +199,15 @@ MAX_JSON_INPUT_BYTES = 30_000_000
 # allows millions of tiny ones (`[[1],[1],...]`, 3 characters each with the
 # blank line between records). A file of more than this many records averages
 # under 8 characters a record; any other passes the text bound first.
-# It also bounds a JSON Lines file's lines (#314): every line counts, blank ones
-# and records with no text included, since those spend none of the text bound.
 # An element-schema file's items count too (#321): partition_json builds each
 # into an element, whatever its text.
 MAX_JSON_RECORDS = 1_000_000
+# The most lines one JSON Lines file may hold (#314): every line counts, blank
+# ones and records with no text included, since those spend none of the text
+# bound. Raised from the JSON record cap by #312; JSON Lines is read a line at a
+# time and stored part by part (#621), so this bounds work, not memory. Other
+# file types keep MAX_JSON_RECORDS.
+MAX_JSONL_LINES = 10_000_000
 
 
 def _json_input_too_large(verb: str) -> str:
@@ -198,9 +215,11 @@ def _json_input_too_large(verb: str) -> str:
             f"split the file or convert it to JSON Lines")
 
 
-def _too_many_records() -> str:
-    # One message for the JSON record cap and the JSON Lines line cap (#330).
-    return (f"has more than {MAX_JSON_RECORDS:,} records, the most one file can hold; "
+def _too_many_records(cap: int | None = None) -> str:
+    # One message for the JSON record cap and the JSON Lines line cap (#330),
+    # each with its own number (#312). The default is read when called.
+    cap = MAX_JSON_RECORDS if cap is None else cap
+    return (f"has more than {cap:,} records, the most one file can hold; "
             f"split the file")
 
 
@@ -488,7 +507,7 @@ def _iter_jsonl_values(stream: Any) -> Iterator[tuple[int, bytes, str, Any]]:
 
     Read one line at a time, at most MAX_JSONL_LINE_BYTES of it besides its line
     ending and line 1's byte-order mark, and stopped at the first bad line, at
-    the line past MAX_JSON_RECORDS, or at a record whose text passes the
+    the line past MAX_JSONL_LINES, or at a record whose text passes the
     per-record limit (#621), so memory is bounded by one line and one record,
     never by the file's size, and work by the line count.
     """
@@ -500,9 +519,9 @@ def _iter_jsonl_values(stream: Any) -> Iterator[tuple[int, bytes, str, Any]]:
         if not raw:
             break
         number += 1
-        if number > MAX_JSON_RECORDS:
+        if number > MAX_JSONL_LINES:
             # Every line counts, so lines with no text can't run on to the gzip bound.
-            raise _JsonlTooLarge(_too_many_records())
+            raise _JsonlTooLarge(_too_many_records(MAX_JSONL_LINES))
         if raw.endswith(b"\r\n"):
             raw = raw[:-2]
         elif raw.endswith(b"\n"):
@@ -825,6 +844,11 @@ def _process_job_sync(
         for index, path in enumerate(file_paths):
             name = logical[index]
             label = (labels or {}).get(path, name)
+            # The estimate's per-file progress (#614): an entry once the file's
+            # first chunks exist, ended below however the file ends. Until then
+            # the file counts as not chunked (#896).
+            ingest_estimate.file_started(job)
+            failed_before, has_entry = job["files_failed"], False
             try:
                 source_type = source_type_of(path)
                 settings = splitter.Settings(strategy, chunk_size, chunk_overlap,
@@ -861,9 +885,14 @@ def _process_job_sync(
                             }
                             for i, c in enumerate(chunks)
                         ]
+                        characters = sum(len(c) for c in chunks)
+                        ingest_estimate.part_chunked(job, label, len(chunks), characters,
+                                                     first=not has_entry)
+                        has_entry = True
                         # Insert first, then remove the earlier chunks, never the
                         # other way round: a failed insert leaves the earlier
                         # version whole.
+                        started = time.monotonic()
                         try:
                             _store_chunks(collection, weaviate_chunks)
                         except Exception as exc:
@@ -873,6 +902,9 @@ def _process_job_sync(
                         # later, a clean job would show its counts apart until
                         # then (#324).
                         _count_writes(job, len(chunks), len(chunks), len(chunks))
+                        # A stored part is the rate's measurement (#614).
+                        ingest_estimate.part_stored(job, len(chunks), characters,
+                                                    time.monotonic() - started)
                         stored += len(chunks)
                         del weaviate_chunks, chunks
                 except (_CollectionDeleted, _StaleMarkFailed, _StaleLookupFailed):
@@ -891,13 +923,14 @@ def _process_job_sync(
                 # chunked and stored. A file that fails any of those steps
                 # leaves no orphan source behind. replace=True releases the name
                 # from the version it replaces, so rechunk can't rebuild that.
+                # The file is passed by path and read in blocks, never whole (#312).
                 try:
                     # A gzipped file's bytes are gzip, whatever it decompresses to.
                     media_type, encoding = mimetypes.guess_type(name)
                     sources.store(
                         collection,
                         name,
-                        path.read_bytes(),
+                        path,
                         "application/gzip" if encoding else media_type,
                         replace=True,
                     )
@@ -944,6 +977,9 @@ def _process_job_sync(
                 job["files_failed"] += 1
                 job["errors"].append(f"{label}: {str(exc) or type(exc).__name__}")
                 _log.warning("ingest job %s: %r failed", job_id, label, exc_info=True)
+            finally:
+                ingest_estimate.file_ended(job, failed=job["files_failed"] > failed_before,
+                                           has_entry=has_entry)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         # Before the status turns terminal: a client that sees the job end
@@ -1036,10 +1072,12 @@ class _CountedMember:
     the member's compressed size after every block, as a backstop to the
     declared ratio check (#28). With CPython's zipfile it does not trigger:
     zipfile stops reading a member at its declared uncompressed size, so a
-    header that understates the size fails the member's CRC check and is
-    refused as damaged (ARCHIVE_UNREADABLE), not for its ratio. These are the
-    ZIP layer's bytes only: a gzipped member's output counts toward the total,
-    not toward its ratio.
+    header that understates the size usually fails the member's CRC check and
+    is refused as damaged (ARCHIVE_UNREADABLE), not for its ratio. A header
+    whose CRC matches the truncated data reads as a shorter member and isn't
+    refused, which is still safe: nothing beyond the declared size is
+    decompressed. These are the ZIP layer's bytes only: a gzipped member's
+    output counts toward the total, not toward its ratio.
     """
 
     def __init__(self, data: Any, budget: _ExpansionBudget,
@@ -1252,6 +1290,152 @@ def _declared_ratio_member(members: list[tuple[zipfile.ZipInfo, str | None]]) ->
     return None
 
 
+# The end-of-central-directory record and the ZIP64 records before it (#928),
+# and one central directory file header (#947).
+_EOCD = struct.Struct("<4s4H2LH")          # 22 bytes, signature PK\x05\x06
+_ZIP64_LOCATOR = struct.Struct("<4sLQL")   # 20 bytes, signature PK\x06\x07
+_ZIP64_EOCD = struct.Struct("<4sQ2H2L4Q")  # 56 bytes, signature PK\x06\x06
+_CENTRAL_HEADER = struct.Struct("<4s24x3H12x")  # 46 bytes, signature PK\x01\x02
+_MAX_ZIP_COMMENT = 0xFFFF
+
+
+class _ZipDirectory(NamedTuple):
+    """What a ZIP's end record says about its central directory (#928, #947)."""
+    entries: int  # the entry total it declares
+    start: int    # where zipfile reads the directory from (its start_dir)
+    size: int     # the directory's size in bytes
+
+
+class _BadDirectory(Exception):
+    """A ZIP's end record was found, but its ZIP64 records don't hold together."""
+
+
+def _zip_directory(path: Path) -> _ZipDirectory | None:
+    """Where a ZIP's central directory is and the entry total it declares,
+    read from the ZIP's end only (#928, #947), or None.
+
+    Finds the end-of-central-directory record as zipfile does: the last 22
+    bytes when the archive has no comment, otherwise the last occurrence of
+    its signature in the last 22 + 65,535 bytes. When a ZIP64 locator comes
+    just before it, the ZIP64 record's total, size and offset are used,
+    whatever the end record's fields say. The directory starts where zipfile
+    starts reading it: its size before the end record, or before the ZIP64
+    record, so data prepended to the archive is allowed for. The central
+    directory itself is never read.
+
+    The plain end record's directory offset field isn't read: zipfile takes
+    a gap between it and the directory's start as data prepended to the
+    archive, so a wrong offset can't be told from that here. zipfile's
+    member reads refuse it as ARCHIVE_UNREADABLE (#976;
+    test_a_directory_offset_that_doesnt_match_the_file_is_unreadable,
+    test_a_wrong_offset_doesnt_hide_an_understated_count).
+
+    None when there is no such record or the file can't be read: zipfile then
+    decides, as before. _BadDirectory when the record is there but its ZIP64
+    locator or record doesn't hold together, which zipfile refuses too.
+    """
+    try:
+        with open(path, "rb") as f:
+            size = f.seek(0, 2)
+            if size < _EOCD.size:
+                return None
+            f.seek(size - _EOCD.size)
+            record = f.read(_EOCD.size)
+            if record[:4] == b"PK\x05\x06" and record[-2:] == b"\x00\x00":
+                pos = size - _EOCD.size
+            else:
+                # An archive comment follows the record.
+                start = max(size - _EOCD.size - _MAX_ZIP_COMMENT, 0)
+                f.seek(start)
+                tail = f.read(size - start)
+                found = tail.rfind(b"PK\x05\x06")
+                if found < 0 or len(tail) - found < _EOCD.size:
+                    return None
+                pos = start + found
+                record = tail[found:found + _EOCD.size]
+            _, _, _, _, total, dir_size, _, _ = _EOCD.unpack(record)
+            plain = _ZipDirectory(total, pos - dir_size, dir_size)
+
+            if pos < _ZIP64_LOCATOR.size:
+                return plain
+            f.seek(pos - _ZIP64_LOCATOR.size)
+            locator = f.read(_ZIP64_LOCATOR.size)
+            if locator[:4] != b"PK\x06\x07":
+                return plain
+            _, disk, reloff, disks = _ZIP64_LOCATOR.unpack(locator)
+            if disk != 0 or disks > 1:
+                raise _BadDirectory
+            # Where the ZIP64 record sits when nothing comes between it and
+            # the locator.
+            place = pos - _ZIP64_LOCATOR.size - _ZIP64_EOCD.size
+            if reloff > place:
+                raise _BadDirectory
+            f.seek(reloff)
+            data = f.read(_ZIP64_EOCD.size)
+            extra = place - reloff
+            if data[:4] != b"PK\x06\x06" and reloff != place:
+                # Data prepended to the archive shifts every offset.
+                f.seek(place)
+                data = f.read(_ZIP64_EOCD.size)
+                extra = 0
+            if len(data) != _ZIP64_EOCD.size or data[:4] != b"PK\x06\x06":
+                raise _BadDirectory
+            (_, record_size, _, _, _, _, _, entries, dir_size,
+             dir_offset) = _ZIP64_EOCD.unpack(data)
+            if (dir_offset + dir_size != reloff
+                    or record_size + 12 != _ZIP64_EOCD.size + extra):
+                raise _BadDirectory
+            # The ZIP64 record's own position: at reloff, or at its place
+            # when data is prepended.
+            return _ZipDirectory(entries, place - extra - dir_size, dir_size)
+    except OSError:
+        return None
+
+
+def _counted_entries(path: Path, directory: _ZipDirectory, limit: int) -> int:
+    """The central directory's entries, counted as zipfile would load them,
+    stopping at the first one past limit (#947).
+
+    Walks the file headers from the directory's start as zipfile's own loop
+    does, while the bytes used are fewer than the directory's size, holding
+    one 46-byte header at a time and skipping its name, extra field and
+    comment by their lengths. So at most limit + 1 headers are read, however
+    many the directory holds or its record declares. A header that doesn't
+    fit in what is left of the directory, or has the wrong signature, is
+    damage: the count so far is returned and zipfile decides, as it does
+    when the file can't be read.
+    """
+    count = used = 0
+    try:
+        with open(path, "rb") as f:
+            f.seek(directory.start)
+            while used < directory.size and count <= limit:
+                if directory.size - used < _CENTRAL_HEADER.size:
+                    break
+                header = f.read(_CENTRAL_HEADER.size)
+                if len(header) != _CENTRAL_HEADER.size:
+                    break
+                signature, name, extra, comment = _CENTRAL_HEADER.unpack(header)
+                if signature != b"PK\x01\x02":
+                    break
+                count += 1
+                skip = name + extra + comment
+                used += _CENTRAL_HEADER.size + skip
+                f.seek(skip, 1)
+    except OSError:
+        pass
+    return count
+
+
+def _unreadable(safe_name: str, remedy: str) -> UploadRejected:
+    return _rejected(
+        "ARCHIVE_UNREADABLE",
+        f"'{safe_name}' is damaged and can't be read, so nothing from it was imported. "
+        f"It may be truncated (for example an incomplete download or copy) or corrupt. "
+        f"{remedy}",
+        safe_name)
+
+
 def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBudget) -> None:
     """Validate one uploaded ZIP, then queue its supported members.
 
@@ -1267,31 +1451,58 @@ def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBu
     in a worker thread: it can take seconds, and on the event loop it stalled
     every other request.
 
-    Before that, a ZIP with more than max_zip_members entries is refused (#28).
+    Before that, a ZIP with more than max_zip_members entries is refused (#28),
+    three times. First on its declared entry count, before zipfile opens it
+    and loads its central directory (#928). Then, still before zipfile opens
+    it, on the directory's own file headers, counted where zipfile would read
+    them and only until the count passes the cap, so a ZIP whose declared
+    entry count understates its entries is refused without the directory
+    being loaded either; a directory whose location doesn't fit the file is
+    refused as damaged (#947). Last, as a backstop, on the entries zipfile
+    loaded.
     After the declared total, each member's declared sizes are checked against
     the ratio cap, and while reading, the bytes it actually decompresses. Members
     whose path leaves the archive are validated and counted like the others, so
     a damaged one refuses the zip, but are never extracted: they are listed in
     skipped (#28).
+
+    This is the only reader of uploaded ZIPs: ingest and document preparation
+    both reach it through stage_uploads (#928).
     """
     remedy = "Re-create the zip and upload it again."
+    # The entry count, before zipfile loads the central directory, so an
+    # oversized list is refused without that memory. No end record (None):
+    # zipfile decides below, as before.
+    try:
+        directory = _zip_directory(dest)
+    except _BadDirectory:
+        raise _unreadable(safe_name, remedy) from None
+    if directory is not None:
+        # The declared entry count (#928).
+        if directory.entries > settings.max_zip_members:
+            raise _too_many_members(safe_name, directory.entries)
+        # A directory that would start before the file's first byte (#947).
+        if directory.start < 0:
+            raise _unreadable(safe_name, remedy)
+        # The directory's own headers, which the declared entry count may
+        # understate, counted only until they pass the cap (#947).
+        counted = _counted_entries(dest, directory, settings.max_zip_members)
+        if counted > settings.max_zip_members:
+            raise _too_many_members(safe_name, counted)
     try:
         archive = zipfile.ZipFile(dest, "r")
     except (zipfile.BadZipFile, OSError, ValueError) as exc:
         # ValueError: a member name flagged UTF-8 that isn't valid UTF-8 raises
         # UnicodeDecodeError while the directory is read. The archive can't be
         # read, and the codec's text is not sent (#657).
-        raise _rejected(
-            "ARCHIVE_UNREADABLE",
-            f"'{safe_name}' is damaged and can't be read, so nothing from it was imported. "
-            f"It may be truncated (for example an incomplete download or copy) or corrupt. "
-            f"{remedy}",
-            safe_name) from exc
+        raise _unreadable(safe_name, remedy) from exc
 
     with archive as z:
         entries = z.infolist()
         # Every entry counts, folders and members that are never extracted
-        # included, before anything is read (#28).
+        # included, before anything is read (#28). Checked again here, as a
+        # backstop: zipfile loads every entry the central directory holds, and
+        # the count above already stopped at the cap (#928, #947).
         if len(entries) > settings.max_zip_members:
             raise _too_many_members(safe_name, len(entries))
 
@@ -1504,6 +1715,12 @@ async def _admit_ingest_job(job_id: str, files: list[Any], collection: str, stra
             "chunks_replaced": 0,
             # Files over the per-file limits, stored as parts (#621).
             "split": [],
+            # Per-file progress for the time estimate (#614; ingest_estimate).
+            "file_progress": [],
+            "file_progress_omitted": 0,
+            "files_started": 0,
+            "file_chunking": False,
+            "storing_since": None,
             "errors": [],
             "skipped": skipped,
             # For the job lists (#617): where, what and who, as the client sent
@@ -1535,8 +1752,17 @@ async def _admit_ingest_job(job_id: str, files: list[Any], collection: str, stra
                 if job and job["status"] not in ("completed", "partial", "failed"):
                     # The error first: the status change is the write that saves
                     # the record (#23), and an in-place append is not seen alone.
-                    job["errors"].append(str(exc))
-                    job["status"] = "failed"
+                    if isinstance(exc, Exception):
+                        job["errors"].append(str(exc))
+                        job["status"] = "failed"
+                    else:
+                        # A cancellation (or another non-Exception) has no message of
+                        # its own; the files it stored count, as after a restart (#529).
+                        job["errors"].append(f"{type(exc).__name__}: the ingest was cancelled "
+                                             "before it finished. Re-upload the files to try again.")
+                        completed = job.get("files_completed")
+                        job["status"] = ("partial" if isinstance(completed, int) and completed > 0
+                                         else "failed")
 
     future = asyncio.get_running_loop().run_in_executor(
         None,

@@ -134,6 +134,8 @@ async function startAndPoll(page, half) {
   await release(page, HALVES[half].start, HALVES[half].started, 'POST');
   await pending(page, HALVES[half].poll);
 }
+// What the export panel shows while its job waits `queued` for the collection's writer guard (#520).
+const QUEUED_EXPORT = 'Queued: waiting for another job on this collection to finish.';
 const retrying = half => `Could not check ${HALVES[half].progress}, retrying: ${DOWN}`;
 const stopped = half => `Stopped checking ${HALVES[half].progress} after 30 failed attempts; the ${half} may still be running. Last error: ${DOWN}`;
 
@@ -206,6 +208,15 @@ async function runTransferPageTests(browser, base, reporter) {
     await release(page, HALVES.export.start, HALVES.export.started, 'POST');
     await sleep(400);
     assert.equal(await count(page, HALVES.export.poll), 0, 'a poll was sent after the page was left');
+  }]);
+  cases.push(['export: a queued export says it is waiting, not writing, until it runs (#520)', async page => {
+    await startAndPoll(page, 'export');
+    await release(page, HALVES.export.poll, exportJob('queued', { chunks_written: 0 }));
+    await waitText(page, QUEUED_EXPORT);
+    await waitText(page, 'Writing…', true);
+    await release(page, HALVES.export.poll, exportJob('running'));
+    await waitText(page, 'Writing… 1 chunks so far.');
+    await waitText(page, QUEUED_EXPORT, true);
   }]);
   for (const [status, code, msg] of [[409, 'SOURCE_INDEX_INVALID', 'Retained source index is invalid.'],
                                      [503, 'SERVICE_UNAVAILABLE', 'Synthetic tune options failure.'],
@@ -364,6 +375,49 @@ async function runTransferPageTests(browser, base, reporter) {
     await pending(page, '/api/import', 'POST');
     assert.deepEqual(await sentBody(page, '/api/import'), { filename: KEYED, on_conflict: 'abort', key: keyText });
     assert.ok(!(await text(page)).includes('AGE-SECRET-KEY'), 'the key is shown as text');
+  }, { hold: ['GET /api/packages'] }]);
+  cases.push(['import encryption: a key file read that ends after another package was chosen is dropped (#860)', async page => {
+    // The #860 fix was already in develop when this case was added, so it
+    // passes without new code: it guards that fix, through the held-read
+    // harness below (#864), rather than testing a new one.
+    // A second package encrypted with its own key, so the key file input stays
+    // shown when the selection moves to it.
+    const OTHER = 'ragpkg-vfytransfera-20261021-0000-dddd2222.tar.gz.age';
+    await release(page, '/api/packages', json(200, { packages: [...packagesBody.packages, keyedPackage, { ...keyedPackage, filename: OTHER }] }));
+    await page.waitForFunction(n => [...document.querySelectorAll('option')].some(o => o.value === n), { timeout: 5000 }, OTHER);
+    // The page's file reads are held until the case releases them (#864), so
+    // "the read ends after another package was chosen" is true by construction.
+    await page.evaluate(() => {
+      const read = Blob.prototype.text;
+      window.heldReads = [];
+      Blob.prototype.text = function () { return new Promise(resolve => window.heldReads.push(() => resolve(read.call(this)))); };
+    });
+    const chooseKeyFile = () => page.evaluate(() => {
+      const input = document.querySelector('input[type=file]');
+      const files = new DataTransfer();
+      files.items.add(new File(['# public key: age1vfy\nAGE-SECRET-KEY-1VFYNOTAREALKEY\n'], 'vfy.key'));
+      input.files = files.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const heldReads = n => page.waitForFunction(k => window.heldReads.length === k, { timeout: 5000 }, n);
+    const releaseRead = () => page.evaluate(() => window.heldReads.shift()());
+    const selected = name => page.waitForFunction(n => [...document.querySelectorAll('select')].some(s => s.value === n), { timeout: 5000 }, name);
+    await selectPackage(page, KEYED);
+    await waitText(page, 'This package is encrypted with its own key.');
+    await chooseKeyFile();
+    await heldReads(1);
+    await selectPackage(page, OTHER);
+    await selected(OTHER);
+    await releaseRead();
+    await sleep(300);
+    assert.ok(!(await text(page)).includes('Chosen: vfy.key.'), 'a key file read for the previous package was kept');
+    assert.deepEqual(await button(page, 'import'), { label: 'Import', disabled: true }, 'Import enabled with the previous package\'s key');
+    // The held read does reach the page: the same file chosen for this package is kept.
+    await chooseKeyFile();
+    await heldReads(1);
+    await releaseRead();
+    await waitText(page, 'Chosen: vfy.key.');
+    await expectButton(page, 'import', false);
   }, { hold: ['GET /api/packages'] }]);
   cases.push(['import encryption: an encrypted package is labelled, asks for its passphrase and sends it; a plain one sends none (#27)', async page => {
     const label = await page.evaluate(n => [...document.querySelectorAll('option')].find(o => o.value === n)?.textContent || '', SEALED);

@@ -154,6 +154,13 @@ services:
       WEAVIATE_PORT: 8080
       OLLAMA_HOST: ollama
       OLLAMA_PORT: 11434
+      # Sent with rag-docker's own Ollama requests, in this stack and with an
+      # external Ollama (#673): OLLAMA_NUM_CTX with the LLM chat requests only
+      # (an embedding request keeps the model's own context), OLLAMA_KEEP_ALIVE
+      # with every request. Neither changes the Ollama server's settings. The
+      # defaults are Ollama 0.3.14's, so results are what they were.
+      OLLAMA_NUM_CTX: "2048"
+      OLLAMA_KEEP_ALIVE: "5m"
       # LLM_MODEL, BUILD_LLM_MODEL and ANSWER_LLM_MODEL, from the ollama
       # service's environment above (#671).
       <<: *llm-models
@@ -416,6 +423,80 @@ services:
       RAG_QUERY_ONLY: "true"
 ```
 
+### docker-compose.external-ollama.yml
+
+```yaml
+# External Ollama mode (#673): use an Ollama on this host, usually a native
+# install (for its GPU), instead of the stack's own ollama container. Opt-in,
+# and only together with the base file:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.external-ollama.yml up -d
+#
+# With LAN mode (#26) or query-only mode (#670), list their files first and this
+# one last:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.lan.yml -f docker-compose.query-only.yml -f docker-compose.external-ollama.yml up -d
+#
+# What this changes:
+# - the ollama service is left out (profile contained-ollama, never enabled);
+# - api and weaviate reach the host's Ollama under the same name, ollama, which
+#   is now the ollama-relay below: OLLAMA_HOST and every collection's stored
+#   vectorizer endpoint stay http://ollama:11434, so nothing is migrated and
+#   reindex keeps working; moving between the modes needs only a
+#   `docker compose down` of the running mode first, with the files it was
+#   started with (volumes kept; README steps 7 and 8);
+# - ollama-relay (nginx, the proxy's image) answers as ollama on the compose
+#   network and forwards only the endpoints rag-docker calls (SPECIFICATIONS.md
+#   §2.7) to the host as host.docker.internal, through host-gateway (#966); any
+#   other path, model management included, gets 403 (#972). Ollama on loopback
+#   refuses a request whose Host isn't a local name (localhost, *.local,
+#   *.internal, ...), so `ollama` straight to the host gets 403; the relay's
+#   Host is host.docker.internal:11434.
+#   It publishes no port. Its config: proxy/ollama-relay.conf.template;
+# - the api no longer waits for, or mounts the model store of, an ollama
+#   service, and runs with RAG_EXTERNAL_OLLAMA=true: it checks the models through
+#   Ollama and never pulls, installs or writes one; exports with models are
+#   refused. Ollama itself listens on port 11434, on loopback with Docker
+#   Desktop and on the docker0 address on Linux, never on 0.0.0.0.
+#
+# This file replaces the api's list of mounts. Your own override file
+# (docker-compose.override.yml is read by itself only when no -f is given) goes
+# before this one in the -f list, and any api mounts it adds are dropped: repeat
+# the ones you need, without a model store, in a further file after this one.
+#
+# Check the setup with: bash scripts/check-external-ollama.sh
+# See README "External Ollama (native)".
+services:
+  ollama:
+    profiles: [contained-ollama]
+
+  ollama-relay:
+    image: nginx:1.29-alpine
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    environment:
+      # The port it listens on and forwards to on the host.
+      OLLAMA_RELAY_PORT: "11434"
+    volumes:
+      - ./proxy/ollama-relay.conf.template:/etc/nginx/templates/default.conf.template:ro
+    networks:
+      rag-internal:
+        aliases: [ollama]
+
+  api:
+    environment:
+      RAG_EXTERNAL_OLLAMA: "true"
+    depends_on: !override
+      weaviate: { condition: service_healthy }
+      ollama-relay: { condition: service_started }
+    # The base file's api mounts, in its order, without ollama_models:/ollama.
+    volumes: !override
+      - ingest_uploads:/app/uploads
+      - auth_data:/app/auth_data
+      - rag_sources:/app/sources
+      - rag_preparation:/app/preparation
+      - ./exports:/app/exports
+```
+
 ### docker-compose.lan.verify.yml
 
 ```yaml
@@ -436,6 +517,31 @@ services:
       # Reserved names (RFC 2606 .invalid, RFC 5737 TEST-NET-1), so the test
       # certificate can't name a real host.
       RAG_LAN_HOSTNAMES: "vfy-lan.invalid,192.0.2.10"
+```
+
+### docker-compose.external-ollama.verify.yml
+
+```yaml
+# Overlay for external-Ollama mode on the disposable verify project (#673, #954).
+# Loaded only by scripts/verify/stack.sh --external-ollama, last, after the
+# checkout's docker-compose.external-ollama.yml and docker-compose.verify.yml,
+# from the harness checkout. Run any other way, it refuses to resolve.
+#
+# The native Ollama's port is RAG_VERIFY_OLLAMA_PORT (default 11434, set by
+# stack.sh). The api and weaviate are given the port here, so every Ollama URL
+# and every collection's stored endpoint is http://ollama:<port>, and the
+# ollama-relay (the name `ollama`, #966) listens on that port and forwards to
+# the same port on the host.
+services:
+  ollama-relay:
+    environment:
+      OLLAMA_RELAY_PORT: "${RAG_VERIFY_OLLAMA_PORT:?set by scripts/verify/stack.sh}"
+  api:
+    environment:
+      OLLAMA_PORT: "${RAG_VERIFY_OLLAMA_PORT:?set by scripts/verify/stack.sh}"
+  weaviate:
+    environment:
+      TEXT2VEC_OLLAMA_APIENDPOINT: "http://ollama:${RAG_VERIFY_OLLAMA_PORT:?set by scripts/verify/stack.sh}"
 ```
 
 ### ollama/entrypoint.sh
@@ -853,6 +959,51 @@ http {
 }
 ```
 
+### proxy/ollama-relay.conf.template
+
+```nginx
+# The ollama-relay of external-Ollama mode (#673, #966), used only by
+# docker-compose.external-ollama.yml. The image's template step writes it to
+# /etc/nginx/conf.d/default.conf with OLLAMA_RELAY_PORT filled in.
+#
+# Ollama on a loopback address (its default, and the README's setup with Docker
+# Desktop) answers 403 to a request whose Host header isn't a local name
+# (localhost, *.local, *.internal, ...), so `Host: ollama:11434` is refused.
+# The api and Weaviate keep reaching `http://ollama:<port>` (the relay's network
+# alias), the address every collection stores, and the relay forwards the
+# endpoints rag-docker calls (SPECIFICATIONS.md §2.7) to the host as
+# host.docker.internal (host-gateway), which Ollama accepts: nothing stored
+# changes. Every other path, model management included, is refused with 403
+# (#972). It listens only on the compose network; no port is published.
+server {
+    listen ${OLLAMA_RELAY_PORT};
+
+    # The only calls rag-docker makes (SPECIFICATIONS.md §2.7): /api/chat and
+    # /api/embed, and the reads /api/tags, /api/version and /api/ps.
+    location ~ ^/api/(chat|embed|tags|version|ps)$ {
+        # Host becomes host.docker.internal:<port> (nginx's $proxy_host).
+        proxy_pass http://host.docker.internal:${OLLAMA_RELAY_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        # Streamed answers pass through as they come; large embedding batches
+        # aren't held or capped here.
+        proxy_buffering off;
+        proxy_request_buffering off;
+        client_max_body_size 0;
+        # Above the api's longest Ollama timeout (300 s, a chat request).
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    # Every other path, model management included (/api/pull, /api/delete,
+    # /api/create, /api/copy, /api/push), is refused here and never reaches the
+    # host's Ollama, which is shared with other apps (#972).
+    location / {
+        return 403;
+    }
+}
+```
+
 ---
 
 ## 3. API Backend
@@ -1239,6 +1390,7 @@ async def usable_collection(request, name: str, outcome: str) -> JSONResponse | 
 ### api/config.py
 
 ```python
+import re
 import sys
 
 from pydantic import ValidationError, field_validator
@@ -1253,6 +1405,18 @@ class Settings(BaseSettings):
     weaviate_port: int = 8080
     ollama_host: str = "localhost"
     ollama_port: int = 11434
+    # External Ollama mode (#673), set only by docker-compose.external-ollama.yml.
+    # When true the stack runs no Ollama of its own: the API uses one on the host
+    # (usually a native install shared with other apps), never reads or writes a
+    # model store, and refuses exports with models.
+    rag_external_ollama: bool = False
+    # Sent with rag-docker's own Ollama requests in both modes (#673), never set
+    # on the Ollama server, which may be shared: num_ctx with the LLM chat
+    # requests only (an embedding request keeps the model's own context), and
+    # keep_alive with every request. The defaults are Ollama 0.3.14's, so the
+    # contained stack's results don't change.
+    ollama_num_ctx: int = 2048
+    ollama_keep_alive: str = "5m"
     # Two LLMs (#671): the build model prepares documents and writes gold
     # standard pairs; the answer model answers questions. Each is its own
     # setting when set and not empty, else LLM_MODEL, else DEFAULT_LLM_MODEL.
@@ -1332,7 +1496,8 @@ class Settings(BaseSettings):
     # briefly (maintainer's decision, #638).
     max_preparation_bytes: int = 20 * 1024 * 1024 * 1024
 
-    @field_validator("auth_cookie_secure", "rag_lan_mode", "rag_query_only", "audit_log_questions", mode="before")
+    @field_validator("auth_cookie_secure", "rag_lan_mode", "rag_query_only", "rag_external_ollama",
+                     "audit_log_questions", mode="before")
     @classmethod
     def _exact_boolean(cls, value, info):
         # pydantic would read "1", "yes" or "on" as true. A typo in a security
@@ -1342,6 +1507,24 @@ class Settings(BaseSettings):
         if value in ("true", "false"):
             return value == "true"
         raise ValueError(f"{info.field_name.upper()} must be exactly true or false")
+
+    @field_validator("ollama_num_ctx")
+    @classmethod
+    def _num_ctx(cls, value):
+        if not 256 <= value <= 1048576:
+            raise ValueError("OLLAMA_NUM_CTX must be 256 to 1048576")
+        return value
+
+    @field_validator("ollama_keep_alive")
+    @classmethod
+    def _keep_alive(cls, value):
+        # A duration as Ollama reads it: whole seconds (`300`, `-1`), which
+        # ollama_client.keep_alive() sends as a JSON number, or units (`5m`,
+        # `1h30m`, `500ms`), sent as a string. Anything else would fail every request.
+        if not (re.fullmatch(r"-?[0-9]+", value)
+                or re.fullmatch(r"-?([0-9]+(\.[0-9]+)?(ms|s|m|h))+", value)):
+            raise ValueError("OLLAMA_KEEP_ALIVE must be a duration such as 5m, 1h30m, 300 or -1")
+        return value
 
     @field_validator("audit_log_max_bytes")
     @classmethod
@@ -1356,6 +1539,14 @@ class Settings(BaseSettings):
     def _preparation_cap(cls, value):
         if value < 1024 * 1024:
             raise ValueError("MAX_PREPARATION_BYTES must be at least 1048576")
+        return value
+
+    @field_validator("max_package_expanded_bytes", "max_package_members")
+    @classmethod
+    def _package_cap(cls, value, info):
+        # 0 or less would refuse every package import (#599).
+        if value < 1:
+            raise ValueError(f"{info.field_name.upper()} must be at least 1")
         return value
 
     @field_validator("export_retention_hours")
@@ -1748,6 +1939,103 @@ def main(argv=None) -> int:
     _say(f"load failed: {code}: {job.get('error')}")
     _audit(package, on_conflict, encrypted, job.get("collection"), result="failed", code=code)
     return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+```
+
+### api/ollama_check.py
+
+```python
+"""Checks the Ollama this instance uses, from inside the api container (#673).
+
+    docker compose exec -T api python -m ollama_check
+
+scripts/check-external-ollama.sh runs it after its own host-side check. One line
+per check on standard output, each starting "ollama-check: ok:" or
+"ollama-check: problem:", then exit status 0 when every check passed and 1
+otherwise. It only reads (GET /api/version and /api/tags): it never pulls,
+loads, unloads or changes a model, so it is safe on an Ollama other apps share.
+
+In external mode it first checks that the name it reaches (`ollama`) resolves to
+one IPv4 address (#966): it is the ollama-relay's network alias, and a contained
+`ollama` container left running on rag-internal would answer to the same name.
+"""
+from __future__ import annotations
+
+import socket
+import sys
+
+import httpx
+
+from config import settings
+from services.ollama_client import required_models, tagged
+
+PREFIX = "ollama-check: "
+
+
+def addresses(host: str, port: int) -> list[str]:
+    """The distinct IPv4 addresses `host` resolves to, sorted; [] when it doesn't resolve."""
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        return []
+    return sorted({info[4][0] for info in infos})
+
+
+def run(client: httpx.Client, out=sys.stdout) -> int:
+    base = f"http://{settings.ollama_host}:{settings.ollama_port}"
+    problems = 0
+
+    def say(kind: str, text: str) -> None:
+        nonlocal problems
+        problems += kind == "problem"
+        print(f"{PREFIX}{kind}: {text}", file=out, flush=True)
+
+    if settings.rag_external_ollama:
+        say("ok", "external Ollama mode is on (RAG_EXTERNAL_OLLAMA=true)")
+    else:
+        say("problem", "external mode is off: start the stack with "
+                       "docker-compose.external-ollama.yml (README \"External Ollama (native)\")")
+    if settings.rag_external_ollama:
+        found = addresses(settings.ollama_host, settings.ollama_port)
+        if len(found) > 1:
+            say("problem", f"the name {settings.ollama_host} resolves to {len(found)} addresses "
+                           f"({', '.join(found)}), so requests may reach another container: most likely "
+                           "the contained ollama container is still running. Stop the stack with "
+                           "docker compose down --remove-orphans, without docker-compose.external-ollama.yml "
+                           "(your volumes are kept; never add -v), then start it again with the overlay "
+                           "(README \"External Ollama (native)\" step 7)")
+            return 1
+    try:
+        resp = client.get(f"{base}/api/version")
+        resp.raise_for_status()
+        say("ok", f"reached Ollama {resp.json().get('version') or '(version not given)'} at {base}")
+    except Exception as exc:                          # noqa: BLE001
+        say("problem", f"can't reach Ollama at {base} from the api container: "
+                       f"{type(exc).__name__}: {exc}. On Docker Desktop (macOS, Windows), check "
+                       "that Ollama is running on the host. On Linux, check that Ollama listens "
+                       "on the docker0 address (README \"External Ollama (native)\").")
+        return 1
+    try:
+        resp = client.get(f"{base}/api/tags")
+        resp.raise_for_status()
+        reported = {tagged(m["name"]) for m in resp.json().get("models", [])}
+    except Exception as exc:                          # noqa: BLE001
+        say("problem", f"couldn't list Ollama's models: {type(exc).__name__}: {exc}")
+        return 1
+    for model in required_models():
+        if model in reported:
+            say("ok", f"model {model} is present")
+        else:
+            say("problem", f"model {model} is missing. On the Ollama host, run: ollama pull {model}")
+    return 1 if problems else 0
+
+
+def main() -> int:
+    with httpx.Client(timeout=10.0) as client:
+        return run(client)
 
 
 if __name__ == "__main__":
@@ -2190,6 +2478,21 @@ class IngestUploadResponse(BaseModel):
     collection: str
 
 
+class FileProgress(BaseModel):
+    """One file of an ingest job, for its time estimate (#614)."""
+    file: str
+    # Chunks (and their characters) made from the file so far, and those stored.
+    chunks: int = 0
+    chunks_stored: int = 0
+    characters: int = 0
+    characters_stored: int = 0
+    # The whole file is chunked; false while a split file may have more parts.
+    chunked: bool = False
+    failed: bool = False
+    # Computed when the status is read, while the job runs; else null.
+    seconds_left: float | None = None
+
+
 class JobStatusResponse(BaseModel):
     job_id: str
     status: str
@@ -2213,6 +2516,18 @@ class JobStatusResponse(BaseModel):
     # Files over the per-file limits, stored as parts `<name> (part N)` (#621):
     # one entry per such file that completed. Older records read back as [].
     split: list[str] = []
+    # The time estimate (#614; services/ingest_estimate): each file's chunk
+    # count once it is chunked, at most the newest 100 (file_progress_omitted
+    # counts the rest). The rate is the instance's, measured from stored parts;
+    # it and the times left are null when nothing has been measured yet and
+    # whenever the job isn't running. The job's time left counts only work
+    # already chunked: seconds_left_is_minimum says when more may follow.
+    file_progress: list[FileProgress] = []
+    file_progress_omitted: int = 0
+    files_not_chunked: int | None = None
+    rate_characters_per_second: float | None = None
+    seconds_left: float | None = None
+    seconds_left_is_minimum: bool = False
 
 
 class IngestConfig(BaseModel):
@@ -2242,7 +2557,7 @@ class IngestConfigResponse(BaseModel):
     chunking_strategy: str
     chunk_size: int
     chunk_overlap: int
-    similarity_threshold: Optional[float]
+    similarity_threshold: Optional[Annotated[float, Field(allow_inf_nan=False)]]   # JSON has no NaN (#515)
     min_chunk_size: int
     is_default: bool
 
@@ -3041,11 +3356,21 @@ are copied here instead.
 
 Files are content-addressed: the SHA-256 of the raw bytes is the storage key, so
 re-ingesting the same document stores one copy and records the extra logical
-name. Storage is proportional to the corpus rather than to upload count.
+name. Storage is proportional to the corpus rather than to upload count. Ingest
+passes the file by path, and it is hashed and copied in blocks, never held whole
+in memory (#312).
 
 A logical name belongs to one digest at a time (#22): ingest stores with
 replace=True, so a name ingested with new content leaves the digest it had, and a
 digest left with no names is removed with its blob.
+
+The index is only ever replaced whole (#52): a uniquely named temporary file in
+the collection's folder, fsynced, then an atomic replace, so a failed or
+interrupted save leaves the previous index. One collection's updates (read,
+update, write, orphan deletion) are serialized within the API process, so
+concurrent stores can't lose each other's entries. An index that can't be read
+or parsed is refused like an invalid one, never treated as empty: an update
+would otherwise replace every earlier entry with a partial index.
 """
 from __future__ import annotations
 from services import telemetry
@@ -3053,10 +3378,14 @@ from services import telemetry
 import hashlib
 import json
 import logging
+import os
 import re
+import secrets
 import shutil
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Union
 
 from config import settings
 
@@ -3065,6 +3394,8 @@ log = logging.getLogger(__name__)
 INDEX_NAME = "index.json"
 INDEX_VERSION = 1
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+# How much of a retained file is read at a time when it is passed by path (#312).
+_BLOCK = 1024 * 1024
 
 
 def validate_index(index: dict) -> dict:
@@ -3115,9 +3446,12 @@ def load_index(collection: str) -> dict:
         return {"version": INDEX_VERSION, "documents": {}}
     try:
         data = json.loads(p.read_text())
-    except (OSError, ValueError):
-        log.warning("Unreadable source index for %r; treating as empty", collection)
-        return {"version": INDEX_VERSION, "documents": {}}
+    except (OSError, ValueError) as exc:
+        # Never treated as empty (#52): the next store would replace every
+        # earlier entry with an index holding only its own. Refused like an
+        # invalid index, so the callers report SOURCE_INDEX_INVALID or fail.
+        log.warning("Unreadable source index for %r; leaving it unchanged", collection)
+        raise ValueError("Unreadable retained source index") from exc
     if not isinstance(data, dict):
         raise ValueError("Invalid retained source index")
     data.setdefault("version", INDEX_VERSION)
@@ -3125,14 +3459,52 @@ def load_index(collection: str) -> dict:
     return validate_index(data)
 
 
+# One lock per collection folder serializes store's read/update/write cycle
+# within this process (#52), like collection_writes; the API is one process.
+_locks_guard = threading.Lock()
+_locks: dict[str, threading.Lock] = {}
+
+
+def _collection_lock(collection: str) -> threading.Lock:
+    with _locks_guard:
+        return _locks.setdefault(str(collection_dir(collection)), threading.Lock())
+
+
+def _temporary(path: Path) -> Path:
+    """A new name beside path, so concurrent writers never share one (#52)."""
+    return path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
+
+
+# The names _temporary makes. Only a crash or kill between creating one and
+# replacing its target leaves one behind (#882).
+_LEFTOVER = re.compile(r".+\.[0-9a-f]{16}\.tmp\Z")
+
+
+def _publish(path: Path, payload: bytes) -> None:
+    """Replace path whole: a uniquely named temporary file in the same folder,
+    fsynced, then os.replace. A failure before the replace removes the
+    temporary file and leaves path as it was (#52)."""
+    tmp = _temporary(path)
+    try:
+        # "x" creates it exclusively, with the default permissions an index
+        # always had.
+        with open(tmp, "xb") as output:
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _save_index(collection: str, index: dict) -> None:
     p = _index_path(collection)
     p.parent.mkdir(parents=True, exist_ok=True)
-    # Write via a temp file in the same directory so a crash cannot truncate an
-    # existing index.
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(index, indent=2, sort_keys=True))
-    tmp.replace(p)
+    _publish(p, json.dumps(index, indent=2, sort_keys=True).encode())
 
 
 def restore_package(package: Path, collection: str) -> None:
@@ -3149,7 +3521,8 @@ def restore_package(package: Path, collection: str) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     for digest in index["documents"]:
         shutil.copyfile(src / digest, dest / digest)
-    shutil.copyfile(src / INDEX_NAME, dest / INDEX_NAME)
+    # The package's exact bytes, published whole like every index save (#52).
+    _publish(dest / INDEX_NAME, (src / INDEX_NAME).read_bytes())
 
 
 def _drop_blobs(collection: str, digests: list[str]) -> None:
@@ -3163,57 +3536,168 @@ def _drop_blobs(collection: str, digests: list[str]) -> None:
                       digest[:12], collection, exc)
 
 
-@telemetry.traced("rag.retain")
-def store(collection: str, filename: str, data: bytes, media_type: str | None = None,
-          *, replace: bool = False) -> str:
-    """Retain one accepted upload. Returns its sha256.
-
-    With replace=True (ingest, #22) the filename is first released from every
-    other digest, and digests left with no names are dropped. That happens even
-    when writing the new blob fails, so the name never keeps claiming the
-    version it replaced, which a rechunk would otherwise rebuild.
-    """
-    digest = hashlib.sha256(data).hexdigest()
-    target = collection_dir(collection) / digest
-    target.parent.mkdir(parents=True, exist_ok=True)
-
-    index = load_index(collection)
+def _release(index: dict, filename: str, keep: str | None = None) -> tuple[bool, list[str]]:
+    """Remove filename from every digest but keep, and drop each digest left
+    with no names from the index. Returns whether the index changed and the
+    dropped digests, whose blobs are deleted only after the index is saved."""
+    changed = False
     orphans: list[str] = []
-    if replace:
-        for other, entry in list(index["documents"].items()):
-            if other != digest and filename in entry["filenames"]:
-                entry["filenames"] = [n for n in entry["filenames"] if n != filename]
-                if not entry["filenames"]:
-                    del index["documents"][other]
-                    orphans.append(other)
+    for other, entry in list(index["documents"].items()):
+        if other != keep and filename in entry["filenames"]:
+            changed = True
+            entry["filenames"] = [n for n in entry["filenames"] if n != filename]
+            if not entry["filenames"]:
+                del index["documents"][other]
+                orphans.append(other)
+    return changed, orphans
 
+
+def _save_release(collection: str, index: dict, filename: str) -> None:
+    """Save an index that releases filename. When even that fails, the name
+    still points at its earlier version, which a re-chunk would rebuild (#880):
+    best effort, so that is logged loudly and the error raised."""
     try:
-        if not target.exists():
-            tmp = target.with_name(digest + ".tmp")
-            tmp.write_bytes(data)
-            tmp.replace(target)
-    except BaseException:
-        if replace:
-            _save_index(collection, index)
-            _drop_blobs(collection, orphans)
+        _save_index(collection, index)
+    except OSError as exc:
+        log.error("Could not release %r from its earlier version in %r; a re-chunk could "
+                  "rebuild that earlier version: %s", filename, collection, exc)
         raise
 
-    now = datetime.now(timezone.utc).isoformat()
-    entry = index["documents"].get(digest)
-    if entry is None:
-        index["documents"][digest] = {
-            "filenames": [filename],
-            "size": len(data),
-            "media_type": media_type,
-            "first_seen": now,
-            "last_seen": now,
-        }
+
+def release(collection: str, filename: str) -> None:
+    """Release filename from every digest (#880): store calls this when a
+    re-uploaded file passed by path can't be read for retention, so the name
+    never keeps claiming the version whose chunks it replaced.
+
+    Holds the collection's lock (#52). An unreadable or invalid index raises
+    ValueError, and nothing is written then or when no digest lists the name.
+    """
+    with _collection_lock(collection):
+        index = load_index(collection)
+        changed, orphans = _release(index, filename)
+        if changed:
+            _save_release(collection, index, filename)
+            _drop_blobs(collection, orphans)
+
+
+def _file_digest(path: Path) -> tuple[str, int]:
+    """The SHA-256 and byte count of a file, read in blocks (#312)."""
+    digest = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as source:
+        for block in iter(lambda: source.read(_BLOCK), b""):
+            digest.update(block)
+            size += len(block)
+    return digest.hexdigest(), size
+
+
+def _publish_file(path: Path, source: Path, digest: str) -> None:
+    """_publish for a file passed by path (#312): copied in blocks into a
+    uniquely named temporary file, hashing what is written, fsynced (#882),
+    then os.replace. If the file changed since its digest was taken, nothing is
+    published rather than a blob that doesn't match its name. A failure before
+    the replace removes the temporary file and leaves path as it was."""
+    tmp = _temporary(path)
+    try:
+        copied = hashlib.sha256()
+        with open(source, "rb") as reader, open(tmp, "xb") as output:
+            for block in iter(lambda: reader.read(_BLOCK), b""):
+                copied.update(block)
+                output.write(block)
+            output.flush()
+            os.fsync(output.fileno())
+        if copied.hexdigest() != digest:
+            raise ValueError("Retained source changed while it was being retained; "
+                             "nothing was retained")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+@telemetry.traced("rag.retain")
+def store(collection: str, filename: str, data: Union[bytes, os.PathLike],
+          media_type: str | None = None, *, replace: bool = False) -> str:
+    """Retain one accepted upload. Returns its sha256.
+
+    `data` is the file's bytes, or its path as an os.PathLike (a Path): a path
+    is hashed and copied in blocks, so retaining a large file never holds it in
+    memory (#312). A str is refused with TypeError (#893), so text or a name is
+    never taken for a path.
+
+    With replace=True (ingest, #22) the filename is first released from every
+    other digest, and digests left with no names are dropped. That release is
+    saved before the new blob is written (#880), so a failed blob write or a
+    failed final save still leaves the name released: it never keeps claiming
+    the version it replaced, which a rechunk would otherwise rebuild. When the
+    release itself can't be saved, that is logged and the error raised.
+
+    The whole cycle holds the collection's lock (#52), and the index is loaded
+    before anything is written: an unreadable or invalid index raises
+    ValueError and leaves the folder exactly as it was.
+    """
+    if isinstance(data, str):
+        # A str is never taken for a path (#893): before #891 data was the
+        # content, and a name or text read as a path would retain any file.
+        raise TypeError("sources.store takes the file's bytes or an os.PathLike "
+                        "path, not a str")
+    if isinstance(data, (bytes, bytearray)):
+        path = None
+        digest, size = hashlib.sha256(data).hexdigest(), len(data)
     else:
-        if filename not in entry["filenames"]:
-            entry["filenames"].append(filename)
-        entry["last_seen"] = now
-    _save_index(collection, index)
-    _drop_blobs(collection, orphans)
+        path = Path(data)
+        try:
+            digest, size = _file_digest(path)
+        except OSError:
+            # The file can't be read for retention, but its new chunks are
+            # stored: the name is released all the same, so it never keeps
+            # claiming the version they replaced (#880). Best effort: a failed
+            # save is logged by _save_release, and an invalid index already
+            # refuses re-chunking.
+            if replace:
+                try:
+                    release(collection, filename)
+                except (OSError, ValueError):
+                    pass
+            raise
+    with _collection_lock(collection):
+        target = collection_dir(collection) / digest
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+        index = load_index(collection)
+        if replace:
+            changed, orphans = _release(index, filename, keep=digest)
+            if changed:
+                _save_release(collection, index, filename)
+                _drop_blobs(collection, orphans)
+
+        if not target.exists():
+            # Published like an index (#882): fsynced before the index that
+            # names it, so a power loss can't leave it empty or truncated. A
+            # path is copied in blocks and checked against its digest (#312).
+            if path is None:
+                _publish(target, data)
+            else:
+                _publish_file(target, path, digest)
+
+        now = datetime.now(timezone.utc).isoformat()
+        entry = index["documents"].get(digest)
+        if entry is None:
+            index["documents"][digest] = {
+                "filenames": [filename],
+                "size": size,
+                "media_type": media_type,
+                "first_seen": now,
+                "last_seen": now,
+            }
+        else:
+            if filename not in entry["filenames"]:
+                entry["filenames"].append(filename)
+            entry["last_seen"] = now
+        _save_index(collection, index)
     return digest
 
 
@@ -3246,7 +3730,44 @@ def delete(collection: str) -> None:
     Called when the collection is deleted. Without this the volume leaks
     silently: it is surfaced nowhere in the UI.
     """
-    shutil.rmtree(collection_dir(collection), ignore_errors=True)
+    directory = collection_dir(collection)
+    shutil.rmtree(directory, ignore_errors=True)
+    # Its lock goes too (#882), so the map doesn't keep one per collection
+    # ever stored into; a later store into the same name makes a new one.
+    with _locks_guard:
+        _locks.pop(str(directory), None)
+
+
+def remove_interrupted_saves() -> None:
+    """Remove the temporary files of saves a crash or kill interrupted (#882).
+
+    Every index and blob is written whole through a uniquely named temporary
+    file, so a leftover is never used, only disk space. Called once at startup,
+    before any request, so no save is in progress. Only names _temporary makes
+    are removed, in each collection folder that isn't a link; a leftover that
+    can't be removed is logged and kept. An error listing the sources folder
+    itself is the whole sweep failing, which the caller logs; a collection
+    folder that can't be listed is logged and skipped (#892).
+    """
+    root = _root()
+    if not root.is_dir():
+        return
+    for folder in root.iterdir():
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        try:
+            names = list(folder.iterdir())
+        except OSError:
+            # One collection folder that can't be listed doesn't stop the
+            # sweep of the others (#892).
+            log.exception("Could not list source folder %s for interrupted writes", folder)
+            continue
+        for leftover in names:
+            if _LEFTOVER.fullmatch(leftover.name):
+                try:
+                    leftover.unlink()
+                except OSError:
+                    log.exception("Could not remove interrupted source write %s", leftover)
 ```
 
 ### api/services/ingest_config.py
@@ -3268,7 +3789,7 @@ import re
 from pathlib import Path
 
 from config import settings
-from models.schemas import StoredIngestConfig
+from models.schemas import IngestConfigResponse, StoredIngestConfig
 from services import settings_store
 
 log = logging.getLogger(__name__)
@@ -3282,15 +3803,22 @@ DEFAULTS = {
 }
 
 _DIR: Path | None = None
+_FOLDER = "ingest_configs"
 
 
 def _dir() -> Path:
     global _DIR
     if _DIR is None:
-        directory = Path(settings.upload_dir) / "ingest_configs"
+        directory = Path(settings.upload_dir) / _FOLDER
         directory.mkdir(parents=True, exist_ok=True)
         _DIR = directory
     return _DIR
+
+
+def remove_interrupted_saves() -> None:
+    """At startup: remove the temporary files of ingest settings saves a crash
+    interrupted (#488). The folder isn't created."""
+    settings_store.remove_interrupted_saves(Path(settings.upload_dir) / _FOLDER)
 
 
 def _safe_name(name: str) -> str:
@@ -3314,12 +3842,28 @@ def load(collection: str) -> dict | None:
 
 
 def resolve(collection: str) -> tuple[dict, bool]:
-    """Return (config, is_default). Never raises; always usable."""
+    """Return (config, is_default). Never raises; always usable.
+
+    Saved settings that cannot be served, JSON that is not an object, a field of
+    the wrong type, a non-finite similarity_threshold or the response's own
+    is_default key (#515), are logged and give the defaults, like an unreadable
+    file and as retrieval settings do (#439, #477). Values of the right type,
+    including chunk sizes from before the #53 bounds, are served as saved; the
+    next valid save replaces the file, and export still refuses it.
+    """
     saved = load(collection)
     if saved is None:
         return {"collection": collection, **DEFAULTS}, True
-    merged = {"collection": collection, **DEFAULTS, **saved}
-    merged["collection"] = collection
+    try:
+        merged = {"collection": collection, **DEFAULTS, **saved}   # TypeError: not an object
+        merged["collection"] = collection
+        if "is_default" in merged:
+            # Not a setting; the router would get the keyword twice.
+            raise ValueError("saved settings hold is_default")
+        IngestConfigResponse.model_validate({**merged, "is_default": False})
+    except (TypeError, ValueError):   # pydantic's ValidationError is a ValueError
+        log.warning("Invalid ingest config for %r; falling back to defaults", collection)
+        return {"collection": collection, **DEFAULTS}, True
     return merged, False
 
 
@@ -3393,15 +3937,22 @@ DEFAULTS = {
 }
 
 _DIR: Path | None = None
+_FOLDER = "retrieval_configs"
 
 
 def _dir() -> Path:
     global _DIR
     if _DIR is None:
-        directory = Path(settings.upload_dir) / "retrieval_configs"
+        directory = Path(settings.upload_dir) / _FOLDER
         directory.mkdir(parents=True, exist_ok=True)
         _DIR = directory
     return _DIR
+
+
+def remove_interrupted_saves() -> None:
+    """At startup: remove the temporary files of retrieval settings saves a crash
+    interrupted (#488). The folder isn't created."""
+    settings_store.remove_interrupted_saves(Path(settings.upload_dir) / _FOLDER)
 
 
 def _safe_name(name: str) -> str:
@@ -3603,6 +4154,14 @@ def _factory(records):
     return lambda: iter(records)
 
 
+class DuplicateRecordError(ValueError):
+    """A record UUID repeated within one capture; `key` is that UUID (#890)."""
+
+    def __init__(self, key: str):
+        self.key = key
+        super().__init__(f"Duplicate chunk UUID {key}")
+
+
 class ExpectedRecords:
     """UUIDs and SHA-256 fingerprints on disk; no corpus vectors held in RAM.
 
@@ -3649,7 +4208,7 @@ class ExpectedRecords:
                 self.db.execute("INSERT INTO expected(position,id,properties,vector) VALUES (?,?,?,?)",
                                 (position, key, _property_digest(record["properties"]), vector))
             except sqlite3.IntegrityError as exc:
-                raise ValueError(f"Duplicate chunk UUID {key}") from exc
+                raise DuplicateRecordError(key) from exc
         if expected_count is not None and self.count != expected_count:
             raise ValueError(f"Package contains {self.count} objects but declares {expected_count}")
         self.db.commit()
@@ -3874,6 +4433,7 @@ from auth import access
 from auth import store as auth_store
 from config import settings
 from services import sources
+from services.folder_sync import sync_folder as _sync_dir  # shared helper (#488)
 
 log = logging.getLogger(__name__)
 _NAME = re.compile(r"[A-Z][A-Za-z0-9_]*")
@@ -3886,14 +4446,6 @@ def _root() -> Path:
     if created:
         _sync_dir(root.parent)
     return root
-
-
-def _sync_dir(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def atomic_json(path: Path, record: dict) -> None:
@@ -3931,9 +4483,17 @@ def begin(target: str, operation: str, client) -> dict:
     return record
 
 
-def _copy(source: Path, destination: Path) -> None:
+def _copy(source: Path, destination: Path, root: Path) -> None:
+    # Never read through a link (#881). A linked source path is refused, as a
+    # linked retained-source folder is (sources.blob_path); links inside a
+    # copied folder stay links, so the copy refuses them on read as the
+    # original does and an outside file's bytes never become retained data.
+    # The refusal names the path relative to the root it lives under, so the
+    # operator can find it, and never an absolute path (#886).
+    if source.is_symlink():
+        raise ValueError(f"Recovery source {source.relative_to(root).as_posix()!r} is a link")
     if source.is_dir():
-        shutil.copytree(source, destination)
+        shutil.copytree(source, destination, symlinks=True)
     elif source.is_file():
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, destination)
@@ -3948,10 +4508,10 @@ def retain(record: dict, *, package: Path | None = None, source_collection: str 
     if package is not None:
         sources.restore_package(package, staging)
     else:
-        _copy(sources.collection_dir(target), sources.collection_dir(staging))
+        _copy(sources.collection_dir(target), sources.collection_dir(staging), Path(settings.sources_dir))
     for kind in ("ingest", "retrieval"):
         origin = package / f"{kind}_config.json" if package else upload / f"{kind}_configs" / f"{target}.json"
-        _copy(origin, metadata / f"{kind}_config.json")
+        _copy(origin, metadata / f"{kind}_config.json", package or upload)
         if origin.is_file():
             config = json.loads(origin.read_text())
             config["collection"] = staging
@@ -3959,9 +4519,9 @@ def retain(record: dict, *, package: Path | None = None, source_collection: str 
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(json.dumps(config, indent=2, sort_keys=True))
     if package:
-        _copy(package / "goldstandard", metadata / "goldstandard")
-        _copy(package / "collection.json", metadata / "collection.json")
-        _copy(package / "manifest.json", metadata / "manifest.json")
+        _copy(package / "goldstandard", metadata / "goldstandard", package)
+        _copy(package / "collection.json", metadata / "collection.json", package)
+        _copy(package / "manifest.json", metadata / "manifest.json", package)
     else:
         sessions = upload / "goldstandard_sessions"
         for path in sessions.glob("*.json"):
@@ -3971,7 +4531,7 @@ def retain(record: dict, *, package: Path | None = None, source_collection: str 
             except (ValueError, OSError, AttributeError):
                 belongs = True
             if belongs:
-                _copy(path, metadata / "goldstandard" / path.name)
+                _copy(path, metadata / "goldstandard" / path.name, upload)
     # Sources live on a separate named volume. Flush both snapshots before the
     # state transition; a crash before the transition leaves the original safe.
     paths = [metadata, sources.collection_dir(staging)]
@@ -3979,11 +4539,11 @@ def retain(record: dict, *, package: Path | None = None, source_collection: str 
     for path in paths:
         files = list(path.rglob("*")) if path.is_dir() else [path]
         for item in files:
-            if item.is_file():
+            if item.is_file() and not item.is_symlink():
                 with item.open("rb") as data:
                     os.fsync(data.fileno())
         if path.is_dir():
-            for directory in sorted((p for p in path.rglob("*") if p.is_dir()), reverse=True):
+            for directory in sorted((p for p in path.rglob("*") if p.is_dir() and not p.is_symlink()), reverse=True):
                 _sync_dir(directory)
             _sync_dir(path)
         if path.exists():
@@ -4005,7 +4565,7 @@ def begin_cutover(record: dict) -> None:
     record.update(updated)
 
 
-def _finish_cutover_check(record: dict, outcome: str) -> None:
+def finish_cutover_check(record: dict, outcome: str) -> None:
     """Retire only the check; recovery data remains available for inspection."""
     updated = {**record, "cutover_pending": False, "cutover_checked": outcome}
     _write(updated)
@@ -4023,7 +4583,7 @@ def _check_tuning_cutover(record: dict, client) -> None:
         collection = client.collections.get(target)
         if telemetry.call("weaviate.config", collection.config.get).description != cutover_description(record):
             log.warning("Tuning target %r has another instance; preserved", target)
-            _finish_cutover_check(record, "other-instance")
+            finish_cutover_check(record, "other-instance")
             return
         def expected():
             for obj in telemetry.iterate(client.collections.get(staging).iterator, include_vector=True):
@@ -4035,14 +4595,14 @@ def _check_tuning_cutover(record: dict, client) -> None:
                 yield {"id": str(obj.uuid), "properties": dict(obj.properties or {}), "vector": vector}
         try:
             batch_write.verify(collection, expected, exact=True)
-            _finish_cutover_check(record, "complete")
+            finish_cutover_check(record, "complete")
             return  # Fully written target: no historical flag or deletion.
         except batch_write.BatchVerificationError:
             goldstandard.mark_stale(target, "interrupted tuning final write; verified recovery retained")
             log.warning("Incomplete owned tuning target %r; target and recovery %r preserved for inspection", target, staging)
     else:
         goldstandard.mark_stale(target, "interrupted tuning cutover; verified recovery retained")
-    _finish_cutover_check(record, "stale")
+    finish_cutover_check(record, "stale")
 
 
 def sidecar_reference(record: dict) -> str:
@@ -4265,7 +4825,8 @@ def _create_collection_sync(
 
     telemetry.call("weaviate.create", client.collections.create,
         name=name,
-        # Set only by import, to bind its in-progress marker to this instance.
+        # Set by import (rag-import:<token>) and tuning (rag-tune:<operation-id>)
+        # to bind the collection they create to their operation's record.
         description=description,
         vectorizer_config=vectorizer,
         vector_index_config=vector_index,
@@ -4855,6 +5416,7 @@ def _sample_chunks_sync(collection_name: str, limit: int, seed: int | None = Non
 ```python
 from __future__ import annotations
 from services import telemetry
+import re
 import time
 
 import httpx
@@ -4864,15 +5426,34 @@ from config import settings
 _BASE = f"http://{settings.ollama_host}:{settings.ollama_port}"
 
 
+def keep_alive() -> int | str:
+    """OLLAMA_KEEP_ALIVE as Ollama's `keep_alive` takes it (#673): whole seconds
+    (`300`, `-1`) as a JSON number, since Ollama reads a string as a Go duration,
+    which needs a unit; a duration with units (`5m`, `1h30m`) as a string."""
+    value = settings.ollama_keep_alive
+    return int(value) if re.fullmatch(r"-?[0-9]+", value) else value
+
+
 @telemetry.traced("ollama.embed")
 async def embed(text: str) -> list[float]:
+    """The query vector for `text`: `/api/embed`, the endpoint and input Weaviate's
+    text2vec-ollama uses (plus `keep_alive`, which doesn't change the vector), so it
+    is the unit-length vector Weaviate makes for the same string (#936): Weaviate
+    stores a document's vector for `content <text>` (the property name first) and
+    embeds a question bare, as its own `near_text` does. `/api/embeddings` returns
+    the model's raw vector, not unit length, which put `dot` and `l2-squared` scores
+    on another scale. An empty `embeddings` (an empty text) gives `[]`."""
+    # keep_alive only: the embedding model keeps its own context (num_ctx), as
+    # Weaviate's own embedding calls do (#673).
     async with httpx.AsyncClient(timeout=60.0) as client:
         resp = await client.post(
-            f"{_BASE}/api/embeddings",
-            json={"model": settings.embed_model, "prompt": text},
+            f"{_BASE}/api/embed",
+            json={"model": settings.embed_model, "input": text,
+                  "keep_alive": keep_alive()},
         )
         resp.raise_for_status()
-        return resp.json()["embedding"]
+        embeddings = resp.json()["embeddings"]
+        return embeddings[0] if embeddings else []
 
 
 async def _chat(model: str, system: str, user: str) -> str:
@@ -4886,6 +5467,9 @@ async def _chat(model: str, system: str, user: str) -> str:
                     {"role": "user", "content": user},
                 ],
                 "stream": False,
+                # In the request, never on the server, which may be shared (#673).
+                "options": {"num_ctx": settings.ollama_num_ctx},
+                "keep_alive": keep_alive(),
             },
         )
         resp.raise_for_status()
@@ -4904,14 +5488,24 @@ async def build_chat(system: str, user: str) -> str:
     return await _chat(settings.build_model, system, user)
 
 
-def _tagged(model: str) -> str:
-    """`name:tag`, with `:latest` for a name without a tag (after its last `/`)."""
+def tagged(model: str) -> str:
+    """`name:tag`, with `:latest` for a name without a tag (after its last `/`): the
+    one tag rule for comparing model names with what Ollama lists (#673)."""
     return model if ":" in model.rsplit("/", 1)[-1] else f"{model}:latest"
 
 
 def same_model(a: str, b: str) -> bool:
     """Whether two model names are one model: `x` and `x:latest` are."""
-    return _tagged(a) == _tagged(b)
+    return tagged(a) == tagged(b)
+
+
+def required_models() -> list[str]:
+    """The embedding, answer and build models, `name:tag`, each once, in that order."""
+    seen: list[str] = []
+    for model in (settings.embed_model, settings.answer_model, settings.build_model):
+        if tagged(model) not in seen:
+            seen.append(tagged(model))
+    return seen
 
 
 @telemetry.traced("ollama.models")
@@ -4923,9 +5517,47 @@ async def list_models() -> set[str]:
         return {m["name"] for m in resp.json().get("models", [])}
 
 
+async def missing_models() -> list[str] | None:
+    """The required models Ollama doesn't list, tag-exact (#673), or None when it
+    can't be asked."""
+    try:
+        reported = {tagged(name) for name in await list_models()}
+    except Exception:                                 # noqa: BLE001
+        return None
+    return [model for model in required_models() if model not in reported]
+
+
+@telemetry.traced("ollama.version")
+async def version() -> str | None:
+    """The running Ollama's version (`GET /api/version`), or None (#673)."""
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(f"{_BASE}/api/version")
+            resp.raise_for_status()
+            value = resp.json().get("version")
+            return value if isinstance(value, str) and value else None
+    except Exception:                                 # noqa: BLE001
+        return None
+
+
+@telemetry.traced("ollama.ps")
+async def loaded_models() -> list[dict]:
+    """What Ollama has loaded (`GET /api/ps`), for information only (#673).
+
+    The Ollama may be shared with other apps: nothing here, or anywhere in
+    rag-docker, unloads or changes another model."""
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        resp = await client.get(f"{_BASE}/api/ps")
+        resp.raise_for_status()
+        return [{key: m.get(key) for key in ("name", "size", "size_vram", "expires_at")}
+                for m in resp.json().get("models", []) if isinstance(m, dict)]
+
+
 @telemetry.traced("ollama.health")
-async def check_health() -> dict:
-    """`llm` is the answer model, `build_llm` the build model (#671)."""
+async def check_health(with_version: bool = True) -> dict:
+    """`llm` is the answer model, `build_llm` the build model (#671). A model is
+    present only when Ollama lists its exact `name:tag` (#673). `with_version`
+    adds `version` (`GET /api/version`), for /health/details."""
     answer, build = settings.answer_model, settings.build_model
     same = same_model(answer, build)
     start = time.monotonic()
@@ -4934,17 +5566,16 @@ async def check_health() -> dict:
             resp = await client.get(f"{_BASE}/api/tags")
             resp.raise_for_status()
             latency_ms = int((time.monotonic() - start) * 1000)
-            models = {m["name"].split(":")[0] for m in resp.json().get("models", [])}
+            models = {tagged(m["name"]) for m in resp.json().get("models", [])}
 
             def entry(model: str) -> dict:
-                ok = model.split(":")[0] in models
+                ok = tagged(model) in models
                 return {"status": "ok" if ok else "error", "latency_ms": latency_ms, "model": model}
 
             result = {"llm": entry(answer), "build_llm": entry(build),
                       "embed": entry(settings.embed_model), "same_model": same}
             if any(result[k]["status"] != "ok" for k in ("llm", "build_llm", "embed")):
                 telemetry.outcome("error")
-            return result
     except Exception as exc:
         telemetry.outcome("error", exc)
         latency_ms = int((time.monotonic() - start) * 1000)
@@ -4953,7 +5584,64 @@ async def check_health() -> dict:
             "build_llm": {"status": "error", "latency_ms": latency_ms, "model": build},
             "embed": {"status": "error", "latency_ms": latency_ms, "model": settings.embed_model},
             "same_model": same,
+            **({"version": None} if with_version else {}),
         }
+    # Information only: the version never decides the status (#673).
+    if with_version:
+        result["version"] = await version()
+    return result
+```
+
+### api/services/ollama_startup.py
+
+```python
+"""The start-up model check (#673): one log line per model Ollama doesn't have.
+
+Runs as a background task from the API's lifespan, so a slow or unreachable
+Ollama never delays the start. It only reads `/api/tags`; it never pulls.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from config import settings
+from services import ollama_client
+
+_log = logging.getLogger(__name__)
+_TIMEOUT = 10.0
+
+
+def missing_line(model: str) -> str:
+    """The log line for a missing `name:tag`, with the command for this mode."""
+    if settings.rag_external_ollama:
+        return f"Ollama model missing: {model}. On the Ollama host, run: ollama pull {model}"
+    return f"Ollama model missing: {model}. Run: docker compose exec ollama ollama pull {model}"
+
+
+def unreachable_line() -> str:
+    where = f"http://{settings.ollama_host}:{settings.ollama_port}"
+    if settings.rag_external_ollama:
+        return (f"Ollama at {where} could not be reached to check the models. "
+                "Run scripts/check-external-ollama.sh on the host.")
+    return f"Ollama at {where} could not be reached to check the models."
+
+
+async def log_missing_models() -> None:
+    try:
+        missing = await asyncio.wait_for(ollama_client.missing_models(), _TIMEOUT)
+    except asyncio.CancelledError:
+        raise
+    except Exception:                                 # noqa: BLE001 (a timeout included)
+        missing = None
+    try:
+        if missing is None:
+            _log.warning(unreachable_line())
+            return
+        for model in missing:
+            _log.warning(missing_line(model))
+    except Exception:                                 # noqa: BLE001
+        _log.exception("The start-up model check failed")
 ```
 
 ### api/services/chunker.py
@@ -6022,6 +6710,280 @@ def _parts(source: _Source, first: list[Unit], pending: Unit | None,
         raise PartError(number + 1, exc) from exc
 ```
 
+### api/services/ingest_estimate.py
+
+The ingest time estimate (#614, `SPECIFICATIONS.md` job status, "Time estimate"): the rate measured from stored parts and saved in `UPLOAD_DIR`, the per-file progress the job loop records, and the estimate fields the job status computes.
+
+```python
+"""How long ingesting a file will take on this machine (#614).
+
+Embedding is the slow step of ingest on a CPU-only host, so a running ingest job
+shows each file's chunk count once it is chunked, the embedding rate this
+instance has measured, and the time left for the file and the job.
+
+**The rate** comes from real ingests only, never a benchmark or a built-in
+default. One measurement is one stored part (a file stored whole is one part):
+the characters of the chunk texts handed to the store, and the seconds the
+store took, embedding and the insert check included. A failed store is not a
+measurement. The instance keeps its last RATE_WINDOW measurements, and the rate
+is their characters over their seconds, so a large part weighs more than a
+one-chunk file. They are saved in `<UPLOAD_DIR>/embedding-rate.json` (counts and
+times only), so a restart keeps the rate; the older `ingest-rate.json` is read
+until that file exists (#896). Until the first measurement there is no rate,
+and the job status says so ("no estimate yet"). A failed save is logged once.
+
+**The time left** counts only work already chunked and not yet stored. Files
+the job hasn't reached, the file it is still parsing (before its first chunks,
+`file_chunking`), and a split file's later parts (#621), aren't guessed:
+`files_not_chunked` counts the first two, and `seconds_left_is_minimum` says the
+job's time left is then a minimum. Inside a long part the time left counts down
+by the time the part has been storing (`storing_since`), never below 0. Only a
+running job has a time left; a queued, finished or interrupted one shows its
+counts alone.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+
+from config import settings
+from services import settings_store
+
+_log = logging.getLogger(__name__)
+
+RATE_WINDOW = 20
+# A ZIP can hold thousands of files, and the job store writes the whole record
+# up to once a second, so the record keeps the newest entries and counts the rest.
+FILE_PROGRESS_LIMIT = 100
+RATE_FILE = "embedding-rate.json"
+# The name before #896. It starts with `ingest-`, one of the startup sweep's
+# work-directory prefixes (importer._WORKDIR_PREFIXES), so the rate moved to
+# RATE_FILE; this one is read only while RATE_FILE doesn't exist yet.
+OLD_RATE_FILE = "ingest-rate.json"
+
+_lock = threading.Lock()
+_samples: list[tuple[int, float]] | None = None
+_warned = False
+_save_warned = False
+
+
+def _path() -> Path:
+    return Path(settings.upload_dir) / RATE_FILE
+
+
+def _old_path() -> Path:
+    return Path(settings.upload_dir) / OLD_RATE_FILE
+
+
+def _valid(characters, seconds) -> bool:
+    return (isinstance(characters, int) and not isinstance(characters, bool) and characters > 0
+            and isinstance(seconds, (int, float)) and not isinstance(seconds, bool)
+            and seconds > 0)
+
+
+def _read(path: Path) -> list[tuple[int, float]]:
+    """One rate file's valid measurements; raises FileNotFoundError when it is
+    missing, and another error when it is unreadable or malformed."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    samples = data["samples"]
+    if not isinstance(samples, list):
+        raise ValueError("samples is not a list")
+    kept = []
+    for sample in samples:
+        if not (isinstance(sample, list) and len(sample) == 2):
+            raise ValueError("a sample is not a [characters, seconds] pair")
+        if _valid(sample[0], sample[1]):
+            kept.append((sample[0], float(sample[1])))
+    return kept[-RATE_WINDOW:]
+
+
+def _load() -> list[tuple[int, float]]:
+    """The saved measurements: from RATE_FILE, or from OLD_RATE_FILE while
+    RATE_FILE doesn't exist; none when neither exists, or when the one read is
+    unreadable or malformed (logged once: the next measurement replaces it)."""
+    global _warned
+    for path in (_path(), _old_path()):
+        try:
+            return _read(path)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            if not _warned:
+                _log.warning("Ignoring the unreadable ingest rate file %s: %s", path, exc)
+                _warned = True
+            return []
+    return []
+
+
+def _loaded() -> list[tuple[int, float]]:
+    global _samples
+    if _samples is None:
+        _samples = _load()
+    return _samples
+
+
+def record(characters: int, seconds: float) -> None:
+    """Add one stored part's measurement and save the window. A failure to save
+    never fails the ingest, and the measurement still counts. The first failure
+    in the process is logged with its traceback, later ones only at DEBUG: a
+    process without a writable UPLOAD_DIR fails every save (#896)."""
+    global _save_warned
+    if not _valid(characters, seconds):
+        return
+    with _lock:
+        samples = _loaded()
+        samples.append((characters, float(seconds)))
+        del samples[:-RATE_WINDOW]
+        try:
+            settings_store.publish(_path(), {"samples": [list(s) for s in samples]})
+        except Exception:                               # noqa: BLE001
+            if not _save_warned:
+                _save_warned = True
+                _log.warning("Could not save the ingest rate to %s", _path(), exc_info=True)
+            else:
+                _log.debug("Could not save the ingest rate to %s", _path())
+
+
+def rate() -> float | None:
+    """The rolling rate in characters per second, or None before any measurement."""
+    with _lock:
+        samples = _loaded()
+        if not samples:
+            return None
+        return sum(c for c, _ in samples) / sum(s for _, s in samples)
+
+
+def _reset_for_tests() -> None:
+    global _samples, _warned, _save_warned
+    with _lock:
+        _samples = None
+        _warned = False
+        _save_warned = False
+
+
+# ── the job record ───────────────────────────────────────────────────────────
+# Each helper changes the record in one update and assigns a new list: the job
+# store doesn't see changes made in place to a nested list (jobstore.py).
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _entries(job: dict) -> list[dict]:
+    return [dict(entry) for entry in (job.get("file_progress") or [])]
+
+
+def file_started(job: dict) -> None:
+    """The job loop has reached a file, whether or not it makes chunks. Until
+    its first part is chunked it has no entry, and counts as not chunked (#896)."""
+    job.update({"files_started": (job.get("files_started") or 0) + 1, "file_chunking": True})
+
+
+def part_chunked(job: dict, label: str, chunks: int, characters: int, first: bool) -> None:
+    """A whole file, or one part of a split file, is chunked and about to be stored."""
+    entries = _entries(job)
+    omitted = job.get("file_progress_omitted") or 0
+    if first or not entries:
+        entries.append({"file": label, "chunks": chunks, "chunks_stored": 0,
+                        "characters": characters, "characters_stored": 0,
+                        "chunked": False, "failed": False})
+        if len(entries) > FILE_PROGRESS_LIMIT:
+            dropped = len(entries) - FILE_PROGRESS_LIMIT
+            entries = entries[dropped:]
+            omitted += dropped
+    else:
+        last = entries[-1]
+        last["chunks"] = last.get("chunks", 0) + chunks
+        last["characters"] = last.get("characters", 0) + characters
+    job.update({"file_progress": entries, "file_progress_omitted": omitted,
+                "storing_since": _now_iso(), "file_chunking": False})
+
+
+def part_stored(job: dict, chunks: int, characters: int, seconds: float) -> None:
+    """The part chunked last was stored in `seconds`: count it and measure it."""
+    entries = _entries(job)
+    if entries:
+        last = entries[-1]
+        last["chunks_stored"] = last.get("chunks_stored", 0) + chunks
+        last["characters_stored"] = last.get("characters_stored", 0) + characters
+    job.update({"file_progress": entries, "storing_since": None})
+    record(characters, seconds)
+
+
+def file_ended(job: dict, failed: bool, has_entry: bool = True) -> None:
+    """The file is finished: all chunked, or failed. With `has_entry` it is the
+    file with the last entry; without, it ended before any chunks (#896)."""
+    update = {"storing_since": None, "file_chunking": False}
+    entries = _entries(job)
+    if has_entry and entries:
+        last = entries[-1]
+        last["failed"] = bool(failed)
+        if not failed:
+            last["chunked"] = True
+        update["file_progress"] = entries
+    job.update(update)
+
+
+# ── the job status ───────────────────────────────────────────────────────────
+
+def _parse(stamp) -> datetime | None:
+    if not isinstance(stamp, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(stamp)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+_UNSET = object()
+
+
+def view(job: dict, now: datetime | None = None, current_rate=_UNSET) -> dict:
+    """The estimate fields of a job status, computed when it is read."""
+    entries = _entries(job)
+    started = job.get("files_started")
+    # The files not reached, and the one being parsed before its first chunks.
+    not_chunked = (max((job.get("files_total") or 0) - started, 0)
+                   + (1 if job.get("file_chunking") else 0)
+                   if isinstance(started, int) else None)
+    out = {"file_progress": entries,
+           "file_progress_omitted": job.get("file_progress_omitted") or 0,
+           "files_not_chunked": not_chunked,
+           "rate_characters_per_second": None,
+           "seconds_left": None,
+           "seconds_left_is_minimum": False}
+    for entry in entries:
+        entry["seconds_left"] = None
+    if job.get("status") != "running":
+        return out
+
+    speed = rate() if current_rate is _UNSET else current_rate
+    if speed is not None and speed > 0:
+        now = now or datetime.now(timezone.utc)
+        since = _parse(job.get("storing_since"))
+        elapsed = max((now - since).total_seconds(), 0.0) if since else 0.0
+        total = 0.0
+        for index, entry in enumerate(entries):
+            if entry.get("failed"):
+                left = 0.0
+            else:
+                left = max(entry.get("characters", 0) - entry.get("characters_stored", 0), 0) / speed
+                if index == len(entries) - 1:
+                    left = max(left - elapsed, 0.0)
+            entry["seconds_left"] = left
+            total += left
+        out["rate_characters_per_second"] = speed
+        out["seconds_left"] = total
+    out["seconds_left_is_minimum"] = bool(
+        (not_chunked or 0) > 0
+        or any(not e.get("chunked") and not e.get("failed") for e in entries))
+    return out
+```
+
 ### api/services/ingest_pipeline.py
 
 ```python
@@ -6037,19 +6999,21 @@ import mimetypes
 import os
 import posixpath
 import shutil
+import struct
 import tempfile
+import time
 import uuid
 import zipfile
 import zlib
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterator
+from typing import Any, Iterator, NamedTuple
 
 from services import batch_write, collection_writes, jobstore
 from config import settings
 from models.schemas import IngestConfig
 from services.chunker import MAX_TEXT_CHARACTERS, chunk as do_chunk
-from services import parts, sources, splitter
+from services import ingest_estimate, parts, sources, splitter
 from services import weaviate_client as wc
 
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md", ".csv", ".json", ".jsonl"}
@@ -6059,13 +7023,16 @@ SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md", ".csv", ".json", ".jsonl
 # MAX_GZIP_DECOMPRESSED_BYTES. The bounds are per file, so several gzipped
 # members could each reach them: a ZIP's members, their gzip output included,
 # are bounded together by settings.max_zip_expanded_bytes (#298). A directly
-# uploaded .jsonl.gz is bounded by its own limit alone.
+# uploaded .jsonl.gz is bounded by its own limit alone: 2 GiB, the same as the
+# ZIP expansion cap (#312). It is read a line at a time and stored part by part
+# (#621), so the bound limits work, not memory.
 GZIP_JSON_SUFFIX = ".json.gz"
 GZIP_JSONL_SUFFIX = ".jsonl.gz"
-MAX_GZIP_DECOMPRESSED_BYTES = 512 * 1024 * 1024
+MAX_GZIP_DECOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024
 # The most of one JSON Lines line that is read (#291). A line is parsed whole,
 # so this bounds the memory one record can take (a 10 MB line of small numbers
-# parses to about 230 MB). Files beyond the per-file limits are #312's subject.
+# parses to about 230 MB). A file over the per-file limits is split into parts
+# (#621).
 # It counts neither the line ending (`\n` or `\r\n`) nor line 1's byte-order
 # mark, so a CRLF file and an LF file behave the same (#314).
 MAX_JSONL_LINE_BYTES = 10_000_000
@@ -6144,11 +7111,19 @@ def _save_upload(src, dest: Path) -> None:
         shutil.copyfileobj(src, fh, length=1024 * 1024)
 
 
+def _size_text(size: int) -> str:
+    """A byte bound as the messages give it: `2 GiB` for a whole number of GiB,
+    otherwise in whole MB (`512 MB`)."""
+    gib = 1024 * 1024 * 1024
+    if size >= gib and size % gib == 0:
+        return f"{size // gib} GiB"
+    return f"{size // (1024 * 1024)} MB"
+
+
 def _gzip_too_large() -> ValueError:
     return ValueError(
-        f"decompresses to more than "
-        f"{MAX_GZIP_DECOMPRESSED_BYTES // (1024 * 1024)} MB, the limit for "
-        f"one compressed file; nothing from it was stored")
+        f"decompresses to more than {_size_text(MAX_GZIP_DECOMPRESSED_BYTES)}, "
+        f"the limit for one compressed file; nothing from it was stored")
 
 
 def _gunzip_bounded(src: Path, dest: Path) -> None:
@@ -6213,11 +7188,15 @@ MAX_JSON_INPUT_BYTES = 30_000_000
 # allows millions of tiny ones (`[[1],[1],...]`, 3 characters each with the
 # blank line between records). A file of more than this many records averages
 # under 8 characters a record; any other passes the text bound first.
-# It also bounds a JSON Lines file's lines (#314): every line counts, blank ones
-# and records with no text included, since those spend none of the text bound.
 # An element-schema file's items count too (#321): partition_json builds each
 # into an element, whatever its text.
 MAX_JSON_RECORDS = 1_000_000
+# The most lines one JSON Lines file may hold (#314): every line counts, blank
+# ones and records with no text included, since those spend none of the text
+# bound. Raised from the JSON record cap by #312; JSON Lines is read a line at a
+# time and stored part by part (#621), so this bounds work, not memory. Other
+# file types keep MAX_JSON_RECORDS.
+MAX_JSONL_LINES = 10_000_000
 
 
 def _json_input_too_large(verb: str) -> str:
@@ -6225,9 +7204,11 @@ def _json_input_too_large(verb: str) -> str:
             f"split the file or convert it to JSON Lines")
 
 
-def _too_many_records() -> str:
-    # One message for the JSON record cap and the JSON Lines line cap (#330).
-    return (f"has more than {MAX_JSON_RECORDS:,} records, the most one file can hold; "
+def _too_many_records(cap: int | None = None) -> str:
+    # One message for the JSON record cap and the JSON Lines line cap (#330),
+    # each with its own number (#312). The default is read when called.
+    cap = MAX_JSON_RECORDS if cap is None else cap
+    return (f"has more than {cap:,} records, the most one file can hold; "
             f"split the file")
 
 
@@ -6515,7 +7496,7 @@ def _iter_jsonl_values(stream: Any) -> Iterator[tuple[int, bytes, str, Any]]:
 
     Read one line at a time, at most MAX_JSONL_LINE_BYTES of it besides its line
     ending and line 1's byte-order mark, and stopped at the first bad line, at
-    the line past MAX_JSON_RECORDS, or at a record whose text passes the
+    the line past MAX_JSONL_LINES, or at a record whose text passes the
     per-record limit (#621), so memory is bounded by one line and one record,
     never by the file's size, and work by the line count.
     """
@@ -6527,9 +7508,9 @@ def _iter_jsonl_values(stream: Any) -> Iterator[tuple[int, bytes, str, Any]]:
         if not raw:
             break
         number += 1
-        if number > MAX_JSON_RECORDS:
+        if number > MAX_JSONL_LINES:
             # Every line counts, so lines with no text can't run on to the gzip bound.
-            raise _JsonlTooLarge(_too_many_records())
+            raise _JsonlTooLarge(_too_many_records(MAX_JSONL_LINES))
         if raw.endswith(b"\r\n"):
             raw = raw[:-2]
         elif raw.endswith(b"\n"):
@@ -6852,6 +7833,11 @@ def _process_job_sync(
         for index, path in enumerate(file_paths):
             name = logical[index]
             label = (labels or {}).get(path, name)
+            # The estimate's per-file progress (#614): an entry once the file's
+            # first chunks exist, ended below however the file ends. Until then
+            # the file counts as not chunked (#896).
+            ingest_estimate.file_started(job)
+            failed_before, has_entry = job["files_failed"], False
             try:
                 source_type = source_type_of(path)
                 settings = splitter.Settings(strategy, chunk_size, chunk_overlap,
@@ -6888,9 +7874,14 @@ def _process_job_sync(
                             }
                             for i, c in enumerate(chunks)
                         ]
+                        characters = sum(len(c) for c in chunks)
+                        ingest_estimate.part_chunked(job, label, len(chunks), characters,
+                                                     first=not has_entry)
+                        has_entry = True
                         # Insert first, then remove the earlier chunks, never the
                         # other way round: a failed insert leaves the earlier
                         # version whole.
+                        started = time.monotonic()
                         try:
                             _store_chunks(collection, weaviate_chunks)
                         except Exception as exc:
@@ -6900,6 +7891,9 @@ def _process_job_sync(
                         # later, a clean job would show its counts apart until
                         # then (#324).
                         _count_writes(job, len(chunks), len(chunks), len(chunks))
+                        # A stored part is the rate's measurement (#614).
+                        ingest_estimate.part_stored(job, len(chunks), characters,
+                                                    time.monotonic() - started)
                         stored += len(chunks)
                         del weaviate_chunks, chunks
                 except (_CollectionDeleted, _StaleMarkFailed, _StaleLookupFailed):
@@ -6918,13 +7912,14 @@ def _process_job_sync(
                 # chunked and stored. A file that fails any of those steps
                 # leaves no orphan source behind. replace=True releases the name
                 # from the version it replaces, so rechunk can't rebuild that.
+                # The file is passed by path and read in blocks, never whole (#312).
                 try:
                     # A gzipped file's bytes are gzip, whatever it decompresses to.
                     media_type, encoding = mimetypes.guess_type(name)
                     sources.store(
                         collection,
                         name,
-                        path.read_bytes(),
+                        path,
                         "application/gzip" if encoding else media_type,
                         replace=True,
                     )
@@ -6971,6 +7966,9 @@ def _process_job_sync(
                 job["files_failed"] += 1
                 job["errors"].append(f"{label}: {str(exc) or type(exc).__name__}")
                 _log.warning("ingest job %s: %r failed", job_id, label, exc_info=True)
+            finally:
+                ingest_estimate.file_ended(job, failed=job["files_failed"] > failed_before,
+                                           has_entry=has_entry)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         # Before the status turns terminal: a client that sees the job end
@@ -7063,10 +8061,12 @@ class _CountedMember:
     the member's compressed size after every block, as a backstop to the
     declared ratio check (#28). With CPython's zipfile it does not trigger:
     zipfile stops reading a member at its declared uncompressed size, so a
-    header that understates the size fails the member's CRC check and is
-    refused as damaged (ARCHIVE_UNREADABLE), not for its ratio. These are the
-    ZIP layer's bytes only: a gzipped member's output counts toward the total,
-    not toward its ratio.
+    header that understates the size usually fails the member's CRC check and
+    is refused as damaged (ARCHIVE_UNREADABLE), not for its ratio. A header
+    whose CRC matches the truncated data reads as a shorter member and isn't
+    refused, which is still safe: nothing beyond the declared size is
+    decompressed. These are the ZIP layer's bytes only: a gzipped member's
+    output counts toward the total, not toward its ratio.
     """
 
     def __init__(self, data: Any, budget: _ExpansionBudget,
@@ -7279,6 +8279,152 @@ def _declared_ratio_member(members: list[tuple[zipfile.ZipInfo, str | None]]) ->
     return None
 
 
+# The end-of-central-directory record and the ZIP64 records before it (#928),
+# and one central directory file header (#947).
+_EOCD = struct.Struct("<4s4H2LH")          # 22 bytes, signature PK\x05\x06
+_ZIP64_LOCATOR = struct.Struct("<4sLQL")   # 20 bytes, signature PK\x06\x07
+_ZIP64_EOCD = struct.Struct("<4sQ2H2L4Q")  # 56 bytes, signature PK\x06\x06
+_CENTRAL_HEADER = struct.Struct("<4s24x3H12x")  # 46 bytes, signature PK\x01\x02
+_MAX_ZIP_COMMENT = 0xFFFF
+
+
+class _ZipDirectory(NamedTuple):
+    """What a ZIP's end record says about its central directory (#928, #947)."""
+    entries: int  # the entry total it declares
+    start: int    # where zipfile reads the directory from (its start_dir)
+    size: int     # the directory's size in bytes
+
+
+class _BadDirectory(Exception):
+    """A ZIP's end record was found, but its ZIP64 records don't hold together."""
+
+
+def _zip_directory(path: Path) -> _ZipDirectory | None:
+    """Where a ZIP's central directory is and the entry total it declares,
+    read from the ZIP's end only (#928, #947), or None.
+
+    Finds the end-of-central-directory record as zipfile does: the last 22
+    bytes when the archive has no comment, otherwise the last occurrence of
+    its signature in the last 22 + 65,535 bytes. When a ZIP64 locator comes
+    just before it, the ZIP64 record's total, size and offset are used,
+    whatever the end record's fields say. The directory starts where zipfile
+    starts reading it: its size before the end record, or before the ZIP64
+    record, so data prepended to the archive is allowed for. The central
+    directory itself is never read.
+
+    The plain end record's directory offset field isn't read: zipfile takes
+    a gap between it and the directory's start as data prepended to the
+    archive, so a wrong offset can't be told from that here. zipfile's
+    member reads refuse it as ARCHIVE_UNREADABLE (#976;
+    test_a_directory_offset_that_doesnt_match_the_file_is_unreadable,
+    test_a_wrong_offset_doesnt_hide_an_understated_count).
+
+    None when there is no such record or the file can't be read: zipfile then
+    decides, as before. _BadDirectory when the record is there but its ZIP64
+    locator or record doesn't hold together, which zipfile refuses too.
+    """
+    try:
+        with open(path, "rb") as f:
+            size = f.seek(0, 2)
+            if size < _EOCD.size:
+                return None
+            f.seek(size - _EOCD.size)
+            record = f.read(_EOCD.size)
+            if record[:4] == b"PK\x05\x06" and record[-2:] == b"\x00\x00":
+                pos = size - _EOCD.size
+            else:
+                # An archive comment follows the record.
+                start = max(size - _EOCD.size - _MAX_ZIP_COMMENT, 0)
+                f.seek(start)
+                tail = f.read(size - start)
+                found = tail.rfind(b"PK\x05\x06")
+                if found < 0 or len(tail) - found < _EOCD.size:
+                    return None
+                pos = start + found
+                record = tail[found:found + _EOCD.size]
+            _, _, _, _, total, dir_size, _, _ = _EOCD.unpack(record)
+            plain = _ZipDirectory(total, pos - dir_size, dir_size)
+
+            if pos < _ZIP64_LOCATOR.size:
+                return plain
+            f.seek(pos - _ZIP64_LOCATOR.size)
+            locator = f.read(_ZIP64_LOCATOR.size)
+            if locator[:4] != b"PK\x06\x07":
+                return plain
+            _, disk, reloff, disks = _ZIP64_LOCATOR.unpack(locator)
+            if disk != 0 or disks > 1:
+                raise _BadDirectory
+            # Where the ZIP64 record sits when nothing comes between it and
+            # the locator.
+            place = pos - _ZIP64_LOCATOR.size - _ZIP64_EOCD.size
+            if reloff > place:
+                raise _BadDirectory
+            f.seek(reloff)
+            data = f.read(_ZIP64_EOCD.size)
+            extra = place - reloff
+            if data[:4] != b"PK\x06\x06" and reloff != place:
+                # Data prepended to the archive shifts every offset.
+                f.seek(place)
+                data = f.read(_ZIP64_EOCD.size)
+                extra = 0
+            if len(data) != _ZIP64_EOCD.size or data[:4] != b"PK\x06\x06":
+                raise _BadDirectory
+            (_, record_size, _, _, _, _, _, entries, dir_size,
+             dir_offset) = _ZIP64_EOCD.unpack(data)
+            if (dir_offset + dir_size != reloff
+                    or record_size + 12 != _ZIP64_EOCD.size + extra):
+                raise _BadDirectory
+            # The ZIP64 record's own position: at reloff, or at its place
+            # when data is prepended.
+            return _ZipDirectory(entries, place - extra - dir_size, dir_size)
+    except OSError:
+        return None
+
+
+def _counted_entries(path: Path, directory: _ZipDirectory, limit: int) -> int:
+    """The central directory's entries, counted as zipfile would load them,
+    stopping at the first one past limit (#947).
+
+    Walks the file headers from the directory's start as zipfile's own loop
+    does, while the bytes used are fewer than the directory's size, holding
+    one 46-byte header at a time and skipping its name, extra field and
+    comment by their lengths. So at most limit + 1 headers are read, however
+    many the directory holds or its record declares. A header that doesn't
+    fit in what is left of the directory, or has the wrong signature, is
+    damage: the count so far is returned and zipfile decides, as it does
+    when the file can't be read.
+    """
+    count = used = 0
+    try:
+        with open(path, "rb") as f:
+            f.seek(directory.start)
+            while used < directory.size and count <= limit:
+                if directory.size - used < _CENTRAL_HEADER.size:
+                    break
+                header = f.read(_CENTRAL_HEADER.size)
+                if len(header) != _CENTRAL_HEADER.size:
+                    break
+                signature, name, extra, comment = _CENTRAL_HEADER.unpack(header)
+                if signature != b"PK\x01\x02":
+                    break
+                count += 1
+                skip = name + extra + comment
+                used += _CENTRAL_HEADER.size + skip
+                f.seek(skip, 1)
+    except OSError:
+        pass
+    return count
+
+
+def _unreadable(safe_name: str, remedy: str) -> UploadRejected:
+    return _rejected(
+        "ARCHIVE_UNREADABLE",
+        f"'{safe_name}' is damaged and can't be read, so nothing from it was imported. "
+        f"It may be truncated (for example an incomplete download or copy) or corrupt. "
+        f"{remedy}",
+        safe_name)
+
+
 def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBudget) -> None:
     """Validate one uploaded ZIP, then queue its supported members.
 
@@ -7294,31 +8440,58 @@ def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBu
     in a worker thread: it can take seconds, and on the event loop it stalled
     every other request.
 
-    Before that, a ZIP with more than max_zip_members entries is refused (#28).
+    Before that, a ZIP with more than max_zip_members entries is refused (#28),
+    three times. First on its declared entry count, before zipfile opens it
+    and loads its central directory (#928). Then, still before zipfile opens
+    it, on the directory's own file headers, counted where zipfile would read
+    them and only until the count passes the cap, so a ZIP whose declared
+    entry count understates its entries is refused without the directory
+    being loaded either; a directory whose location doesn't fit the file is
+    refused as damaged (#947). Last, as a backstop, on the entries zipfile
+    loaded.
     After the declared total, each member's declared sizes are checked against
     the ratio cap, and while reading, the bytes it actually decompresses. Members
     whose path leaves the archive are validated and counted like the others, so
     a damaged one refuses the zip, but are never extracted: they are listed in
     skipped (#28).
+
+    This is the only reader of uploaded ZIPs: ingest and document preparation
+    both reach it through stage_uploads (#928).
     """
     remedy = "Re-create the zip and upload it again."
+    # The entry count, before zipfile loads the central directory, so an
+    # oversized list is refused without that memory. No end record (None):
+    # zipfile decides below, as before.
+    try:
+        directory = _zip_directory(dest)
+    except _BadDirectory:
+        raise _unreadable(safe_name, remedy) from None
+    if directory is not None:
+        # The declared entry count (#928).
+        if directory.entries > settings.max_zip_members:
+            raise _too_many_members(safe_name, directory.entries)
+        # A directory that would start before the file's first byte (#947).
+        if directory.start < 0:
+            raise _unreadable(safe_name, remedy)
+        # The directory's own headers, which the declared entry count may
+        # understate, counted only until they pass the cap (#947).
+        counted = _counted_entries(dest, directory, settings.max_zip_members)
+        if counted > settings.max_zip_members:
+            raise _too_many_members(safe_name, counted)
     try:
         archive = zipfile.ZipFile(dest, "r")
     except (zipfile.BadZipFile, OSError, ValueError) as exc:
         # ValueError: a member name flagged UTF-8 that isn't valid UTF-8 raises
         # UnicodeDecodeError while the directory is read. The archive can't be
         # read, and the codec's text is not sent (#657).
-        raise _rejected(
-            "ARCHIVE_UNREADABLE",
-            f"'{safe_name}' is damaged and can't be read, so nothing from it was imported. "
-            f"It may be truncated (for example an incomplete download or copy) or corrupt. "
-            f"{remedy}",
-            safe_name) from exc
+        raise _unreadable(safe_name, remedy) from exc
 
     with archive as z:
         entries = z.infolist()
         # Every entry counts, folders and members that are never extracted
-        # included, before anything is read (#28).
+        # included, before anything is read (#28). Checked again here, as a
+        # backstop: zipfile loads every entry the central directory holds, and
+        # the count above already stopped at the cap (#928, #947).
         if len(entries) > settings.max_zip_members:
             raise _too_many_members(safe_name, len(entries))
 
@@ -7531,6 +8704,12 @@ async def _admit_ingest_job(job_id: str, files: list[Any], collection: str, stra
             "chunks_replaced": 0,
             # Files over the per-file limits, stored as parts (#621).
             "split": [],
+            # Per-file progress for the time estimate (#614; ingest_estimate).
+            "file_progress": [],
+            "file_progress_omitted": 0,
+            "files_started": 0,
+            "file_chunking": False,
+            "storing_since": None,
             "errors": [],
             "skipped": skipped,
             # For the job lists (#617): where, what and who, as the client sent
@@ -7562,8 +8741,17 @@ async def _admit_ingest_job(job_id: str, files: list[Any], collection: str, stra
                 if job and job["status"] not in ("completed", "partial", "failed"):
                     # The error first: the status change is the write that saves
                     # the record (#23), and an in-place append is not seen alone.
-                    job["errors"].append(str(exc))
-                    job["status"] = "failed"
+                    if isinstance(exc, Exception):
+                        job["errors"].append(str(exc))
+                        job["status"] = "failed"
+                    else:
+                        # A cancellation (or another non-Exception) has no message of
+                        # its own; the files it stored count, as after a restart (#529).
+                        job["errors"].append(f"{type(exc).__name__}: the ingest was cancelled "
+                                             "before it finished. Re-upload the files to try again.")
+                        completed = job.get("files_completed")
+                        job["status"] = ("partial" if isinstance(completed, int) and completed > 0
+                                         else "failed")
 
     future = asyncio.get_running_loop().run_in_executor(
         None,
@@ -9807,6 +10995,7 @@ from models.schemas import SessionResponse, SessionValidity
 from services import ollama_client as ollama
 from services import weaviate_client as wc
 from services.collection_writes import aliases, end_job, register_job
+from services.folder_sync import sync_folder as _sync_directory  # shared helper (#488)
 
 GS_SYSTEM = (
     "You are creating evaluation data for a RAG system. Given a text chunk, generate one question "
@@ -9865,6 +11054,7 @@ def _now_iso() -> str:
 
 
 _ROLLBACK_FAILED_MESSAGE = "A stale marker from an aborted collection replacement could not be removed, so the session stays historical. Check local storage."
+_ROLLBACK_UNTIL_RESTART_MESSAGE = "A stale marker from an aborted collection replacement could not be rolled back, so the session is treated as historical only until restart. Check local storage."
 # Rollback bookkeeping for an aborted durable marking (#275): a field the
 # session didn't have, a pending marker the call didn't touch, and a pending
 # marker whose earlier content couldn't be read.
@@ -9989,14 +11179,6 @@ def _record_issue(path: Path, code: str, message: str | None = None) -> None:
     _diagnostics[str(path)] = {"filename": filename, "code": code, "message": message or messages[code]}
     if changed:
         log.error("Session persistence issue %s for %s", code, path.name)
-
-
-def _sync_directory(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def _replace_durably(path: Path, payload: str) -> None:
@@ -10451,7 +11633,19 @@ def _roll_back_markers(undo: list[dict]) -> None:
                     continue
                 log.exception("Could not roll back the stale marker of session %s", session_id)
                 if _diagnostics.get(str(key), {}).get("code", "SESSION_WRITE_FAILED") == "SESSION_WRITE_FAILED":
-                    _record_issue(key, "SESSION_WRITE_FAILED", _ROLLBACK_FAILED_MESSAGE)
+                    # Neither of this call's writes reached disk, so the marker
+                    # lives only in memory until restart (#571).
+                    # `not file_written` is defensive: an uncertain-durability
+                    # marking write records its own diagnostic, so the guard
+                    # above skips this message. It matters only if a concurrent
+                    # write for this session changed that diagnostic before the
+                    # rollback; the session file then holds the marker, so the
+                    # session stays historical across restart and the
+                    # rollback-failed message is the right one.
+                    until_restart = (entry["marker"] is _UNKNOWN and not entry["file_written"]
+                                     and not entry.get("marker_saved", True))
+                    _record_issue(key, "SESSION_WRITE_FAILED",
+                                  _ROLLBACK_UNTIL_RESTART_MESSAGE if until_restart else _ROLLBACK_FAILED_MESSAGE)
 
 
 def _flag_sessions(collection: str, flag: str, reason: str, *, require_durable: bool = False,
@@ -10500,6 +11694,7 @@ def _flag_sessions(collection: str, flag: str, reason: str, *, require_durable: 
             # completed delete/rebuild cannot export this session as a current
             # baseline. A pending marker carries it across restart; a later
             # successful session write persists it and removes the pending marker.
+            entry = None
             if undo is not None:
                 try:
                     earlier_marker = _pending_marker_text(session["session_id"])
@@ -10507,8 +11702,9 @@ def _flag_sessions(collection: str, flag: str, reason: str, *, require_durable: 
                     earlier_marker = _UNKNOWN
                 # An uncertain-durability write did replace the session file.
                 replaced = isinstance(exc, GoldStandardError) and exc.code == "SESSION_DURABILITY_UNCERTAIN"
-                undo.append({"session_id": session["session_id"], "previous": previous,
-                             "file_written": replaced, "marker": earlier_marker})
+                entry = {"session_id": session["session_id"], "previous": previous,
+                         "file_written": replaced, "marker": earlier_marker}
+                undo.append(entry)
             with _state_lock:
                 current = _sessions.get(session["session_id"])
                 if current is not None:
@@ -10519,6 +11715,8 @@ def _flag_sessions(collection: str, flag: str, reason: str, *, require_durable: 
             log.exception("Could not durably mark session %s %s", session["session_id"], flag)
             saved = _write_pending_marker(session["session_id"],
                                           {flag: True, f"{flag}_reason": reason, f"{flag}_at": now})
+            if entry is not None:
+                entry["marker_saved"] = saved
             with _state_lock:
                 key = _session_key(session["session_id"])
                 # An uncertain-durability report keeps its own wording.
@@ -11155,6 +12353,8 @@ from models.schemas import SEARCH_EF_MAX, SEARCH_EF_MIN
 from services import age_stream
 from services import goldstandard
 from services import ingest_config
+# One copy of the cap text, shared with the ZIP caps (#599).
+from services.ingest_pipeline import _limit_text
 from services import model_bundle
 from services import parts
 from services import retrieval_config
@@ -11342,17 +12542,22 @@ def _json_default(value: Any) -> Any:
 
 # ── Reading the collection (spec §4.5) ────────────────────────────────────────
 
-def read_chunks(collection: str, documents: dict | None = None) -> Iterator[dict]:
+def read_chunks(collection: str, documents: dict | None = None,
+                shipped: dict | None = None) -> Iterator[dict]:
     """One record per chunk, streamed. Never materialises the collection.
 
     A 100k-chunk corpus is roughly 880 MB of JSON, so nothing here accumulates.
-    `documents` is the retained sources the package ships, by digest; a chunk
-    links only to one of those (#509). None loads the whole index.
+    `documents` is the collection's whole source index, by digest (None loads
+    it), and `shipped` the retained sources the package ships, by digest (None:
+    all of `documents`). A chunk links only to a shipped digest, and only when
+    its name is listed under that one digest in the whole index (#509, #520).
     """
     client = wc.get_client()
     col = client.collections.get(collection)
     if documents is None:
         documents = sources.load_index(collection)["documents"]
+    if shipped is None:
+        shipped = documents
 
     # digests_for_filename() reloads the index on every call, which would be
     # O(chunks x documents). Build the reverse map once.
@@ -11380,8 +12585,9 @@ def read_chunks(collection: str, documents: dict | None = None) -> Iterator[dict
             "vector": vector,
             "properties": props,
             # More than one digest means the same filename was ingested with
-            # different content. Recording null is honest; picking one is not.
-            "source_sha256": digests[0] if len(digests) == 1 else None,
+            # different content. Recording null is honest; picking one is not,
+            # even when only one of those blobs is shipped (#520).
+            "source_sha256": digests[0] if len(digests) == 1 and digests[0] in shipped else None,
         }
 
 
@@ -11505,8 +12711,28 @@ def _export_retrieval_settings(collection: str, warnings: list[str]) -> tuple[di
 
 
 def _ingest_config(collection: str) -> dict | None:
-    """The collection's saved chunking settings, or None."""
-    return ingest_config.load(collection)
+    """The collection's saved chunking settings, checked as import check 4c does, or None.
+
+    Runs before any chunk is read, like the retrieval settings, so a package never
+    holds settings its import would refuse (#510, #515). They are packaged as
+    validated; chunk sizes from before the #53 bounds are kept as they are. A file
+    that can't be read or isn't JSON counts as none, as it does on the API.
+    """
+    saved = ingest_config.load(collection)
+    if saved is None:
+        return None
+    try:
+        return ingest_config.validate(saved, collection)
+    except ValidationError as exc:
+        problems = "; ".join(
+            f"{'.'.join(map(str, error['loc']))}: {error['msg']}" if error["loc"] else error["msg"]
+            for error in exc.errors())
+        cause = exc
+    except ValueError as exc:          # validate(): the saved JSON is not an object
+        problems, cause = "the settings file is not a JSON object", exc
+    raise ValueError(f"Saved ingest settings for '{collection}' are invalid: {problems}. "
+                     "Open the Chunking Configuration page, save this collection's settings, "
+                     "then export again.") from cause
 
 
 def _goldstandard_sessions(collection: str) -> list[dict]:
@@ -11635,6 +12861,7 @@ def build(
 
         # Settings first: a bad config fails before any chunk is streamed.
         retrieval_cfg, is_default = _export_retrieval_settings(collection, warnings)
+        ingest_cfg = _ingest_config(collection)
 
         collection_cfg = wc._collection_config_sync(collection)
         stored_model = collection_cfg.get("embedding_model")
@@ -11653,6 +12880,8 @@ def build(
         # chunk links and sources/ come from it (#509). The exporter holds the
         # writer guard, so no guarded writer changes it meanwhile. A blob missing
         # on disk is not shipped, and chunks naming it get a null source_sha256.
+        # The links are resolved against the whole index, so a name listed under
+        # more than one digest links nowhere, even when only one blob is on disk (#520).
         index = sources.load_index(collection)
         shipped = {}
         for digest, entry in index["documents"].items():
@@ -11671,14 +12900,14 @@ def build(
         def write_chunks(path: Path) -> None:
             nonlocal chunk_count, dimensions, first_props, unresolved
             with path.open("w", encoding="utf-8") as fh:
-                for record in read_chunks(collection, shipped):
+                for record in read_chunks(collection, index["documents"], shipped):
                     if dimensions is None and record["vector"]:
                         dimensions = len(record["vector"])
                     if first_props is None:
                         first_props = record["properties"]
                     if record["source_sha256"] is None:
                         unresolved += 1
-                    fh.write(json.dumps(record, default=_json_default))
+                    fh.write(json.dumps(record, sort_keys=True, default=_json_default))
                     fh.write("\n")
                     chunk_count += 1
                     if progress and chunk_count % 500 == 0:
@@ -11691,8 +12920,7 @@ def build(
         # 2. collection.json
         b.add_json("collection.json", collection_cfg)
 
-        # 3. configs
-        ingest_cfg = _ingest_config(collection)
+        # 3. configs, checked before the chunks were read
         if ingest_cfg is not None:
             b.add_json("ingest_config.json", ingest_cfg)
 
@@ -11972,12 +13200,14 @@ def listing_fields(manifest: dict) -> dict:
 
 
 def _check_member(member: tarfile.TarInfo, dest: Path, root: Path) -> None:
-    """Refuse a link, anything but a file or directory, a path outside dest, a path with a
-    `..` component, a negative size, or a sparse file.
+    """Refuse a link, anything but a file or directory, a path outside dest, an absolute
+    path, a path with a `..` component, a negative size, or a sparse file.
 
     tarfile makes a member's missing parent folders from its path as written, so a
     `..` lets a path that resolves inside dest name folders outside it, which would
-    be made and never removed (#597). No package this project writes has a `..`.
+    be made and never removed (#597). An absolute path that leads into dest names its
+    folders from `/`, not from dest (#911). No package this project writes has a `..`
+    or an absolute path.
 
     tarfile writes every chunk of a sparse file's map before it truncates the
     file to its size, so a sparse file's size doesn't bound what extracting it
@@ -11999,6 +13229,11 @@ def _check_member(member: tarfile.TarInfo, dest: Path, root: Path) -> None:
             "PACKAGE_UNREADABLE",
             f"Package contains a path outside the archive ('{member.name}').",
             {"member": member.name})
+    if member.name.startswith("/"):
+        raise PackageError(
+            "PACKAGE_UNREADABLE",
+            f"Package contains an absolute path ('{member.name}'), which is not allowed.",
+            {"member": member.name})
     if ".." in member.name.split("/"):
         raise PackageError(
             "PACKAGE_UNREADABLE",
@@ -12017,12 +13252,24 @@ def _check_member(member: tarfile.TarInfo, dest: Path, root: Path) -> None:
             {"member": member.name})
 
 
-def _limit_text(limit: int) -> str:
-    """A cap for a message: whole MiB as MB, anything else in bytes."""
-    mib = 1024 * 1024
-    if limit >= mib and limit % mib == 0:
-        return f"{limit // mib:,} MB"
-    return f"{limit:,} bytes"
+class _Folder:
+    """A folder in a package's folder tree, and whether a directory member has named it."""
+
+    __slots__ = ("children", "named")
+
+    def __init__(self) -> None:
+        self.children: dict[str, _Folder] = {}
+        self.named = False
+
+
+def _folder_parts(member: tarfile.TarInfo) -> list[str]:
+    """The folders a member's name leads through, as written, with empty and `.` parts skipped.
+
+    For a directory member the last is its own folder; for any other member they
+    are the folders before the name's last part.
+    """
+    parts = member.name.split("/")
+    return [part for part in (parts if member.isdir() else parts[:-1]) if part not in ("", ".")]
 
 
 class _Budget:
@@ -12032,29 +13279,43 @@ class _Budget:
     on. Every member is counted as its header is read, and so is every folder
     extraction would make for it that no earlier member made: tarfile makes
     the missing parent folders of each path, which no header counts. Folders
-    are read from the name as written, as os.makedirs makes them; a name with a
-    `..` component is refused before its folders are counted (#597). A member's
-    header size is added to a running total; for a member that isn't sparse
-    (sparse files are refused) it is exactly what extraction writes, so the
-    total bounds what is written. Equal to a cap is within it.
+    are read from the name as written, as os.makedirs makes them, with empty
+    and `.` parts skipped. The folder tree starts at the work directory: a name
+    with a `..` component or an absolute name is refused before its folders are
+    counted (#597), so no counted name leads out of it.
+
+    Each folder counts once (#599). A directory member's own folder is its
+    entry, so a directory member whose folder an earlier member's path already
+    counted, and that no directory member has named yet, adds nothing. Every
+    other member counts one entry, a repeated directory member included, so the
+    headers read stay within twice the member cap.
+
+    A member's header size is added to a running total; for a member that isn't
+    sparse (sparse files are refused) it is exactly what extraction writes, so
+    the total bounds what is written. Equal to a cap is within it.
     """
 
-    def __init__(self, archive_name: str, dest: Path):
+    def __init__(self, archive_name: str):
         self.archive_name = archive_name
         self.max_members = settings.max_package_members
         self.max_bytes = settings.max_package_expanded_bytes
         self.members = 0
         self.size = 0
-        # Folders as nested dicts, from the filesystem root. The work directory
-        # and its ancestors exist; every node added later has been counted, so
-        # the tree holds no more than the cap's entries.
-        self._root: dict = {}
-        self._work = [self._root]
-        for part in os.path.abspath(dest).split("/"):
-            if part:
-                self._work.append(self._work[-1].setdefault(part, {}))
+        # The work directory. Every folder added later has been counted, so the
+        # tree holds no more than the cap's entries.
+        self._root = _Folder()
 
     def count(self, member: tarfile.TarInfo) -> None:
+        """Count the member as one entry, unless it names a folder already counted as implied."""
+        if member.isdir():
+            folder = self._root
+            for part in _folder_parts(member):
+                folder = folder.children.get(part)
+                if folder is None:
+                    break
+            if folder is not None and folder is not self._root and not folder.named:
+                folder.named = True
+                return
         self._entry()
 
     def folders(self, member: tarfile.TarInfo) -> None:
@@ -12062,18 +13323,18 @@ class _Budget:
 
         A directory member's own folder is its entry, already counted.
         """
-        parts = member.name.split("/")
-        stack = [self._root] if member.name.startswith("/") else list(self._work)
+        parts = _folder_parts(member)
         last = len(parts) - 1
-        for i, part in enumerate(parts if member.isdir() else parts[:-1]):
-            if part in ("", "."):
-                continue
-            child = stack[-1].get(part)
+        folder = self._root
+        for i, part in enumerate(parts):
+            child = folder.children.get(part)
             if child is None:
-                child = stack[-1][part] = {}
-                if not (i == last and member.isdir()):
+                child = folder.children[part] = _Folder()
+                if i == last and member.isdir():
+                    child.named = True
+                else:
                     self._entry()
-            stack.append(child)
+            folder = child
 
     def _entry(self) -> None:
         self.members += 1
@@ -12114,10 +13375,11 @@ def _safe_extract(tar: tarfile.TarFile, dest: Path, name: str) -> None:
     3.12 has `filter="data"` for this; doing it explicitly keeps the guarantee
     on 3.11 and makes the refusal auditable. Headers are read one at a time and
     each is checked as it is read, so a refusal stops reading there, holds at
-    most the caps' worth of headers, and leaves dest empty (#317).
+    most twice the member cap's worth of headers, and leaves dest empty (#317,
+    #599).
     """
     root = dest.resolve()
-    budget = _Budget(name, dest)
+    budget = _Budget(name)
     for member in tar:
         _admit(member, dest, root, budget)
     tar.extractall(dest)
@@ -12132,7 +13394,7 @@ def _safe_extract_stream(tar: tarfile.TarFile, dest: Path, name: str) -> None:
     within the caps, and the job removes that directory.
     """
     root = dest.resolve()
-    budget = _Budget(name, dest)
+    budget = _Budget(name)
     for member in tar:
         _admit(member, dest, root, budget)
         tar.extract(member, dest)
@@ -12198,7 +13460,9 @@ def open_package(archive: Path, dest: Path, passphrase: str | None = None,
                 _safe_extract(tar, dest, archive.name)
     except PackageError:
         raise
-    except (tarfile.TarError, OSError, EOFError) as exc:
+    # os.makedirs recurses once per missing folder, so a path that needs about
+    # 1,000 of them at once raises RecursionError (#599).
+    except (tarfile.TarError, OSError, EOFError, RecursionError) as exc:
         raise PackageError("PACKAGE_UNREADABLE",
                            f"'{archive.name}' is not a readable "
                            f"{'encrypted ' if encrypted else ''}.tar.gz archive.",
@@ -13025,6 +14289,7 @@ from pathlib import Path
 
 from config import settings
 from services import audit
+from services.folder_sync import sync_folder as _sync_dir  # shared helper (#488)
 
 _log = logging.getLogger(__name__)
 
@@ -13423,14 +14688,6 @@ def _read_record(path: Path) -> dict:
     if "job_id" in data and data["job_id"] != path.stem:
         raise ValueError("its job_id doesn't match its name")
     return data
-
-
-def _sync_dir(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 ```
 
 ### api/services/job_lists.py
@@ -13612,6 +14869,10 @@ _starting: dict[str, asyncio.Future] = {}
 # write then gets EXPORT_STARTING instead of holding every later request (#338).
 START_WAIT = 30.0
 _lock = threading.Lock()
+# Export workers that have started, and jobs settled before their worker
+# could start (#529): whichever comes first wins, under _lock.
+_started: set[str] = set()
+_abandoned: set[str] = set()
 
 
 class ExportStartingError(Exception):
@@ -13731,6 +14992,18 @@ def _run(job_id: str, collection: str, include_models: bool,
                 del _active[collection]
 
 
+def _worker(job_id: str, collection: str, include_models: bool,
+            passphrase: str | None = None, encryption: str | None = None) -> None:
+    """The export task's worker: runs `_run` unless the task has already settled
+    the job, because it ended before this worker could start (#529)."""
+    with _lock:
+        if job_id in _abandoned:
+            _abandoned.discard(job_id)
+            return
+        _started.add(job_id)
+    _run(job_id, collection, include_models, passphrase, encryption)
+
+
 async def start_export_job(collection: str, include_models: bool = False,
                            passphrase: str | None = None, owner: dict | None = None,
                            encryption: str | None = None) -> str:
@@ -13821,10 +15094,58 @@ async def start_export_job(collection: str, include_models: bool = False,
     # to_thread keeps the blocking Weaviate iteration off the event loop, so an
     # export does not stall the API: queries and other collections carry on, and
     # only guarded writes to this collection wait for it (spec §6.1, #509).
-    task = asyncio.create_task(asyncio.to_thread(telemetry.admitted(_run), job_id, collection, include_models,
-                                         passphrase, encryption))
-    # _run ends it first; this also covers a task that never ran its worker.
-    task.add_done_callback(lambda _task: collection_writes.end_job("export", job_id))
+    # The task marks itself when its coroutine first runs, before it hands the
+    # worker to the executor (#926). A task that ends unmarked was cancelled
+    # before its first step: its worker can never run, so its job needs no
+    # _abandoned entry. A marked task whose worker hasn't started keeps one, so
+    # a worker whose thread starts late finds its job settled (#529). An entry
+    # can still stay when a marked task's queued executor item is cancelled
+    # before a thread runs it, or when to_thread itself raises (as at executor
+    # shutdown): the worker never comes to clear it. Set and read on the loop.
+    submitted = False
+
+    async def _submit() -> None:
+        nonlocal submitted
+        submitted = True
+        await asyncio.to_thread(telemetry.admitted(_worker), job_id, collection,
+                                include_models, passphrase, encryption)
+
+    task = asyncio.create_task(_submit())
+
+    def _done(task: asyncio.Task) -> None:
+        # _run ends the registration first; this also covers a task that never
+        # ran its worker. Such a task (cancelled before its thread started, #529)
+        # settles the job here: registration, then slot, then status (#40), so a
+        # client that sees it fail can delete the collection or export again.
+        collection_writes.end_job("export", job_id)
+        with _lock:
+            if job_id in _started:
+                # The worker ran, or is running: it settles its own job.
+                _started.discard(job_id)
+                return
+            if submitted:
+                _abandoned.add(job_id)
+            if _active.get(collection) == job_id:
+                del _active[collection]
+        # Retrieving the exception keeps asyncio from reporting it again; the
+        # warning carries its traceback instead (#926).
+        exc = None if task.cancelled() else task.exception()
+        if exc is None:
+            _log.warning("Export of %r cancelled before it started", collection)
+        else:
+            _log.warning("Export of %r failed before it started", collection, exc_info=exc)
+        job = _jobs.get(job_id)
+        # This write stays on the event loop, as ingest's done callback's does
+        # (#309): a done callback is synchronous and saves one small record.
+        # error_code stays null, as for a build that is cancelled (#529); an
+        # error other than a cancellation records its own type and message, as
+        # _run records an unexpected failure (#926).
+        if job is not None and job.get("status") not in jobstore.TERMINAL:
+            error = ("CancelledError: the export was cancelled before it finished. "
+                     "Start the export again." if exc is None else f"{type(exc).__name__}: {exc}")
+            job.update(status="failed", error=error)
+
+    task.add_done_callback(_done)
     return job_id
 ```
 
@@ -13863,9 +15184,9 @@ changes only that function.
 its own, with the package's finish time and collection. It follows the same
 rules by its own name: a full download of it deletes it and only it, a full
 download of the package leaves it, and expiry deletes whichever of the two is
-still there. It is recorded in the same write as its package (#860), so one is
-never recorded without the other. So it is not a companion: deleting it with the package would lose
-the key of a package downloaded first.
+still there. So it is not a companion: deleting it with the package would lose
+the key of a package downloaded first. It is recorded in the same write as its
+package (#860), so one is never recorded without the other.
 
 **The record.** Each entry is `{"finished_at": ..., "collection": ...}`: the
 collection is the one exported, so an encrypted package exported here follows
@@ -14305,6 +15626,14 @@ _active: set[str] = set()
 # imports never build, mark or clean up one collection at once (#391).
 _targets: dict[str, str] = {}
 _lock = threading.Lock()
+# A cancelled import's error (#871); its code is IMPORT_FAILED, as for an
+# unexpected failure.
+_CANCELLED = ("CancelledError: the import was cancelled before it finished. "
+              "Start the import again.")
+# Import workers that have started, and jobs settled before their worker
+# could start (#871): whichever comes first wins, under _lock.
+_started: set[str] = set()
+_abandoned: set[str] = set()
 
 # Weaviate capitalises the first character of a collection name and rejects
 # anything outside [A-Za-z0-9_]. Both were confirmed against the live server.
@@ -14686,12 +16015,18 @@ def _ollama_reports(model: str) -> bool | None:
     missing would send the user to pull one they may already have.
     """
     from services import ollama_client
-    want = model if ":" in model.rsplit("/", 1)[-1] else f"{model}:latest"
+    want = ollama_client.tagged(model)
     try:
         return want in asyncio.run(ollama_client.list_models())
     except Exception as exc:                      # noqa: BLE001
         _log.warning("Could not list Ollama models: %s", exc)
         return None
+
+
+# A model tag split_ref() refuses because the startup sweep would take it for an
+# interrupted install's temporary manifest copy (#982); worded on its own (#992).
+_TEMP_TAG = ("tag has the shape of an interrupted install's temporary copy "
+             "(<tag>.<8 characters>.partial)")
 
 
 def _ensure_models(pkg: Path, manifest: dict) -> list[str]:
@@ -14702,9 +16037,12 @@ def _ensure_models(pkg: Path, manifest: dict) -> list[str]:
     Absent, bundled       -> install, then verify Ollama actually reports it.
     Absent, unbundled     -> EMBEDDING_MODEL_MISSING.
     Namespaced name       -> ask Ollama; it can't be checked or installed here.
+    Temporary-copy tag    -> the same, worded as such: use another tag (#992).
     The LLM is this instance's answer model; the build model is neither checked
     nor installed (#671).
     """
+    if settings.rag_external_ollama:
+        return _ensure_models_external(pkg, manifest)
     notes: list[str] = []
     if not model_bundle.store_available():
         # Nothing can be installed or checked; say so rather than guess.
@@ -14723,27 +16061,55 @@ def _ensure_models(pkg: Path, manifest: dict) -> list[str]:
             # `user/model` and the like have no path in the store layout that
             # bundles use. Refusing every import over the name would block
             # packages that don't bundle models at all, so defer to Ollama.
+            temp = model_bundle.has_temporary_copy_tag(model)
             reported = _ollama_reports(model)
             if reported:
+                if temp:
+                    notes.append(f"model '{model}' reported by Ollama; its {_TEMP_TAG}, "
+                                 "so its files weren't checked: use another tag for it")
+                    continue
                 notes.append(f"model '{model}' reported by Ollama; a namespaced "
                              "model's files can't be checked, so they weren't")
                 continue
             if reported is None:
                 if not required:
+                    if temp:
+                        notes.append(f"model '{model}' wasn't checked: Ollama couldn't be "
+                                     f"reached to confirm it is there; its {_TEMP_TAG}: "
+                                     "use another tag for it")
+                        continue
                     notes.append(f"model '{model}' wasn't checked: Ollama couldn't be "
                                  "reached to confirm it is there")
                     continue
+                if temp:
+                    raise PackageError(
+                        "IMPORT_FAILED",
+                        f"Couldn't reach Ollama to confirm the embedding model '{model}' is "
+                        f"there. Its {_TEMP_TAG}: use another tag for it. Check that the "
+                        f"ollama service is running, then import again.",
+                        {"model": model})
                 raise PackageError(
                     "IMPORT_FAILED",
                     f"Couldn't reach Ollama to confirm the embedding model '{model}' is "
                     f"there. A namespaced model can only be checked through Ollama. "
                     f"Check that the ollama service is running, then import again.",
                     {"model": model})
+            if not required and temp:
+                notes.append(f"model '{model}' is absent; its {_TEMP_TAG}, which can't be "
+                             "installed from a package: use another tag for it before querying")
+                continue
             if not required:
                 notes.append(f"model '{model}' is absent; a namespaced model can't be "
                              "installed from a package, so pull it before querying")
                 continue
             pkg_model = (manifest.get("embedding") or {}).get("model")
+            if temp:
+                raise PackageError(
+                    "EMBEDDING_MODEL_MISSING",
+                    f"This instance does not have the embedding model '{model}'. Its "
+                    f"{_TEMP_TAG}, which can't be installed from a package. Use another "
+                    f"tag for it.",
+                    {"model": model, "package_model": pkg_model, "bundled": bundled})
             raise PackageError(
                 "EMBEDDING_MODEL_MISSING",
                 f"This instance does not have the embedding model '{model}'. It is "
@@ -14752,35 +16118,36 @@ def _ensure_models(pkg: Path, manifest: dict) -> list[str]:
                 {"model": model, "package_model": pkg_model, "bundled": bundled})
 
         name = model_bundle.split_ref(model)[0]
+        ref = model_bundle.model_ref(model)  # name:tag in every message (#487, #498)
         state = model_bundle.installed_state(model)
         if state == "present":
-            notes.append(f"model '{name}' already present; left untouched")
+            notes.append(f"model '{ref}' already present; left untouched")
             continue
         if state == "corrupt":
             # Installing over it could break other models that share the
             # blobs, so restoring it stays an owner action (§6.3).
             if not required:
-                notes.append(f"model '{name}' is installed but its files don't match "
+                notes.append(f"model '{ref}' is installed but its files don't match "
                              "their checksums; restore or re-pull it before querying")
                 continue
             raise PackageError(
                 "MODEL_INTEGRITY_FAILED",
-                f"The embedding model '{name}' is installed, but its files don't "
+                f"The embedding model '{ref}' is installed, but its files don't "
                 f"match their checksums. Restore it, or re-pull it with "
-                f"`docker compose exec ollama ollama pull {name}`, then import again.",
+                f"`docker compose exec ollama ollama pull {ref}`, then import again.",
                 {"model": name})
-        if model_bundle.model_ref(model) not in bundled:
+        if ref not in bundled:
             if not required:
-                notes.append(f"model '{name}' is absent and not bundled; "
+                notes.append(f"model '{ref}' is absent and not bundled; "
                              "queries will fail until it is pulled")
                 continue
             pkg_model = (manifest.get("embedding") or {}).get("model")
             raise PackageError(
                 "EMBEDDING_MODEL_MISSING",
-                f"This instance does not have the embedding model '{name}' and the "
+                f"This instance does not have the embedding model '{ref}' and the "
                 f"package does not bundle it. The vectors in this package were "
                 f"produced by '{pkg_model}', so nothing can embed a query against "
-                f"them. Pull it with `docker compose exec ollama ollama pull {name}`, "
+                f"them. Pull it with `docker compose exec ollama ollama pull {ref}`, "
                 f"or import a package exported with include_models=true.",
                 {"model": name, "package_model": pkg_model, "bundled": bundled})
         try:
@@ -14788,23 +16155,68 @@ def _ensure_models(pkg: Path, manifest: dict) -> list[str]:
         except (OSError, ValueError) as exc:
             raise PackageError(
                 "EMBEDDING_MODEL_MISSING" if required else "IMPORT_FAILED",
-                f"Could not install bundled model '{name}': {exc}",
+                f"Could not install bundled model '{ref}': {exc}",
                 {"model": name}) from exc
         # Spec §6.3: confirm through Ollama itself, not the files just written (#390).
         reported = _ollama_reports(model)
         if reported is None:
             raise PackageError(
                 "IMPORT_FAILED",
-                f"Installed '{name}' from the package but couldn't reach Ollama to "
+                f"Installed '{ref}' from the package but couldn't reach Ollama to "
                 f"confirm it is there. Check that the ollama service is running, "
                 f"then import again.",
                 {"model": name})
         if not reported:
             raise PackageError(
                 "EMBEDDING_MODEL_MISSING" if required else "IMPORT_FAILED",
-                f"Installed '{name}' from the package but Ollama does not report it.",
+                f"Installed '{ref}' from the package but Ollama does not report it.",
                 {"model": name})
-        notes.append(f"model '{name}' installed from the package")
+        notes.append(f"model '{ref}' installed from the package")
+    return notes
+
+
+def _ensure_models_external(pkg: Path, manifest: dict) -> list[str]:
+    """Spec §6.3 with an external Ollama (#673): check, never install.
+
+    The models are asked of the external Ollama (`/api/tags`, tag-exact); no
+    model store is read or written, and models a package bundles are left in it.
+    The embedding model decides the import; the answer model is a note.
+    """
+    from services import ollama_client
+    notes: list[str] = []
+    try:
+        bundled = model_bundle.bundled_models(pkg, manifest)
+    except OSError:
+        bundled = []
+    if bundled:
+        notes.append("the package bundles models; with an external Ollama they are not installed")
+    embed_ref = ollama_client.tagged(settings.embed_model)
+    reported = _ollama_reports(settings.embed_model)
+    if reported is None:
+        raise PackageError(
+            "IMPORT_FAILED",
+            f"Couldn't reach the external Ollama to confirm the embedding model "
+            f"'{embed_ref}' is there. Run scripts/check-external-ollama.sh, then import again.",
+            {"model": embed_ref})
+    if not reported:
+        pkg_model = (manifest.get("embedding") or {}).get("model")
+        raise PackageError(
+            "EMBEDDING_MODEL_MISSING",
+            f"This instance uses an external Ollama, which does not have the embedding "
+            f"model '{embed_ref}'. On the Ollama host, run `ollama pull {embed_ref}`, "
+            f"then import again.",
+            {"model": embed_ref, "package_model": pkg_model, "bundled": bundled})
+    notes.append(f"model '{embed_ref}' reported by the external Ollama")
+    answer_ref = ollama_client.tagged(settings.answer_model)
+    answer = _ollama_reports(settings.answer_model)
+    if answer is None:
+        notes.append(f"model '{answer_ref}' wasn't checked: the external Ollama couldn't "
+                     "be reached to confirm it is there")
+    elif answer:
+        notes.append(f"model '{answer_ref}' reported by the external Ollama")
+    else:
+        notes.append(f"model '{answer_ref}' is absent from the external Ollama; pull it "
+                     f"there with `ollama pull {answer_ref}` before querying")
     return notes
 
 
@@ -15076,11 +16488,16 @@ def _build(target: str, pkg: Path, manifest: dict, progress, instance: str | Non
     _create_from_package(target, pkg, instance)
     try:
         return _insert_chunks(target, pkg, manifest, progress)
-    except Exception as original:
-        # Spec §6.5: a failure part-way leaves no partial collection.
+    except (Exception, asyncio.CancelledError) as original:
+        # Spec §6.5: a failure part-way leaves no partial collection, and so does
+        # a cancellation (#871).
         try:
             telemetry.call("weaviate.delete", wc.get_client().collections.delete, target)
         except Exception as cleanup:
+            if isinstance(original, asyncio.CancelledError):
+                # Re-raised as it is: _run finds the target still there and
+                # keeps its marker for the startup sweep.
+                raise original
             raise PackageError("IMPORT_FAILED", f"{type(original).__name__}: {original}; "
                                f"partial target cleanup failed ({cleanup})",
                                {"collection": target, "cleanup_pending": True}) from original
@@ -15196,11 +16613,13 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
         validated_retrieval = _read_retrieval_config(pkg, original, retrieval_notes)
         validated_ingest = _read_ingest_config(pkg, original)
 
+        # One import per target, whatever its conflict mode, claimed before any
+        # model is installed and before the existence check, so a refused import
+        # changes nothing, and held until the job ends (#391, #492).
+        _claim_target(job_id, target)
+
         model_notes = _ensure_models(pkg, manifest)                 # spec §6.3
 
-        # One import per target, whatever its conflict mode, claimed before the
-        # existence check and held until the job ends (#391).
-        _claim_target(job_id, target)
         # Hold one target guard across conflict check, replacement, and sidecars.
         with (collection_writes.guard(target) if on_conflict == "replace" else nullcontext()):
             # Before the existence check: a target the delete hasn't removed yet
@@ -15304,6 +16723,23 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
                             f"'{temp_collection}'.")
             job["error_detail"] = {"recovered_as": temp_collection,
                                    "sidecar_snapshots": collection_recovery.sidecar_reference(ownership)}
+    except asyncio.CancelledError:
+        # A cancellation still ends the job (#871), with the code of an
+        # unexpected failure. _build removed a partial target; one it could not
+        # remove (or that Weaviate can't confirm gone) keeps its marker for the
+        # startup sweep. A retained replace copy is reported as on the failure
+        # paths. Re-raised so it propagates; `traced` records the outcome.
+        detail: dict = {}
+        if marked and not built and exists_fail_closed(marked):
+            detail.update(collection=marked, cleanup_pending=True)
+        error = _CANCELLED
+        if staged and temp_collection:
+            error += f" The imported data is available as '{temp_collection}'."
+            detail.update(recovered_as=temp_collection,
+                          sidecar_snapshots=collection_recovery.sidecar_reference(ownership))
+        finish(status="failed", error_code="IMPORT_FAILED", error=error,
+               error_detail=detail or None)
+        raise
     finally:
         # A handled failure already removed the partial collection, so the
         # marker has nothing left to describe. Only a hard kill leaves one
@@ -15340,6 +16776,47 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
         with _lock:
             _active.discard(_package_key(filename))
         _release_targets(job_id)
+
+
+def _worker(job_id: str, filename: str, on_conflict: str, passphrase: str | None = None,
+            identity: "age_stream.Identity | None" = None) -> None:
+    """The import task's worker: runs `_run` unless the task has already settled
+    the job, because it ended before this worker could start (#871)."""
+    with _lock:
+        if job_id in _abandoned:
+            _abandoned.discard(job_id)
+            return
+        _started.add(job_id)
+    if identity is not None:
+        _run(job_id, filename, on_conflict, None, identity)
+    else:
+        _run(job_id, filename, on_conflict, passphrase)
+
+
+def _settle_unstarted(job_id: str, name: str, task: asyncio.Task) -> None:
+    """A done callback: settles a job whose task ended before its worker could
+    start (#871), freeing the package claim before the status turns terminal,
+    so a client that sees it fail can import or download the package again. A
+    cancelled task reads the cancelled message; one that ended with another
+    error reads that error's type and message, and the warning carries its
+    traceback (#932). A worker that started settles its own job."""
+    with _lock:
+        if job_id in _started:
+            _started.discard(job_id)
+            return
+        _abandoned.add(job_id)
+        _active.discard(name)
+    # Retrieving the exception keeps asyncio from reporting it again (#932).
+    exc = None if task.cancelled() else task.exception()
+    if exc is None:
+        _log.warning("Import of %r cancelled before it started", name)
+    else:
+        _log.warning("Import of %r failed before it started", name, exc_info=exc)
+    job = _jobs.get(job_id)
+    # A small write on the event loop, as ingest's done callback makes (#309).
+    if job is not None and job.get("status") not in jobstore.TERMINAL:
+        job.update(status="failed", error_code="IMPORT_FAILED",
+                   error=_CANCELLED if exc is None else f"{type(exc).__name__}: {exc}")
 
 
 def package_kind(name: str) -> str | None:
@@ -15435,11 +16912,13 @@ async def start_import_job(filename: str, on_conflict: str, passphrase: str | No
         _release_package(name)
         raise
     if identity is not None:
-        asyncio.create_task(asyncio.to_thread(telemetry.admitted(_run), job_id, filename, on_conflict,
-                                              None, identity))
+        task = asyncio.create_task(asyncio.to_thread(telemetry.admitted(_worker), job_id, filename,
+                                                     on_conflict, None, identity))
     else:
-        asyncio.create_task(asyncio.to_thread(telemetry.admitted(_run), job_id, filename, on_conflict,
-                                              passphrase))
+        task = asyncio.create_task(asyncio.to_thread(telemetry.admitted(_worker), job_id, filename,
+                                                     on_conflict, passphrase))
+    # A task cancelled before its worker starts still ends its job (#871).
+    task.add_done_callback(lambda done: _settle_unstarted(job_id, name, done))
     return job_id
 ```
 
@@ -15474,6 +16953,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 import logging
 from pathlib import Path
@@ -15488,6 +16968,13 @@ DEFAULT_TAG = "latest"
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _READ_SIZE = 1024 * 1024
+# The name _publish() gives a blob's temporary copy: the blob's name, a dot,
+# mkstemp's 8 characters from a-z0-9_, then ".partial" (#945).
+_BLOB_PARTIAL = re.compile(r"sha256-[0-9a-f]{64}\.[a-z0-9_]{8}\.partial")
+# The name _publish() gives a manifest's temporary copy, beside the manifest in
+# its model's folder: the tag (a _COMPONENT), a dot, the same 8 characters, then
+# ".partial" (#969).
+_MANIFEST_PARTIAL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.[a-z0-9_]{8}\.partial")
 
 
 def _root() -> Path:
@@ -15500,6 +16987,11 @@ def split_ref(model: str) -> tuple[str, str]:
     tag = tag or DEFAULT_TAG
     if not _COMPONENT.fullmatch(name) or not _COMPONENT.fullmatch(tag):
         raise ValueError("Model name and tag must be simple path components")
+    # The startup sweep removes a manifest with such a name as a killed install's
+    # temporary copy, so a model under that tag would be uninstalled (#982).
+    if _MANIFEST_PARTIAL.fullmatch(tag):
+        raise ValueError("Model tag has the shape of an interrupted install's temporary "
+                         "copy (<tag>.<8 characters>.partial)")
     return name, tag
 
 
@@ -15521,7 +17013,13 @@ def blob_path(digest: str) -> Path:
 
 
 def store_available() -> bool:
-    """False when the model store is not mounted, e.g. an older compose file."""
+    """False when the model store is not mounted, e.g. an older compose file.
+
+    Always False with an external Ollama (#673): its models are its own, and
+    rag-docker never reads or writes a model store it doesn't run, whatever is
+    mounted."""
+    if settings.rag_external_ollama:
+        return False
     return _root().is_dir()
 
 
@@ -15580,6 +17078,17 @@ def supports_name(model: str) -> bool:
     return True
 
 
+def has_temporary_copy_tag(model: str) -> bool:
+    """Whether split_ref() refuses the model for its tag's shape alone.
+
+    Its name is a simple component and its tag has the shape of an interrupted
+    install's temporary manifest copy (<tag>.<8 characters>.partial, #982). The
+    importer words that refusal on its own rather than as a namespaced model (#992).
+    """
+    name, _, tag = model.partition(":")
+    return bool(_COMPONENT.fullmatch(name) and _MANIFEST_PARTIAL.fullmatch(tag or DEFAULT_TAG))
+
+
 def installed_state(model: str) -> str:
     """'present', 'absent' or 'corrupt'.
 
@@ -15617,8 +17126,8 @@ def export_model(model: str, dest: Path) -> list[tuple[str, Path]]:
     """Files to place under `models/<name>/<tag>/`, as (relative path, source).
 
     Each tag has its own folder, so two tags of one name never overwrite each
-    other's manifest (#487). Returns them rather than copying so the caller can digest each file into the
-    package manifest as it is written.
+    other's manifest (#487). Returns them rather than copying so the caller can
+    digest each file into the package manifest as it is written.
     """
     mp = manifest_path(model)
     if not mp.is_file():
@@ -15713,6 +17222,74 @@ def _publish(path: Path, write, *, replace: bool = True) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _remove_partial(entry: Path, pattern: re.Pattern) -> int | None:
+    """Remove `entry` when its name is `pattern` and it is a regular file.
+
+    Returns its size, or None when it was kept: another name, not a regular
+    file (a link is never followed), or a removal that failed (logged)."""
+    if not pattern.fullmatch(entry.name):
+        return None
+    try:
+        info = entry.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        entry.unlink()
+    except OSError:
+        _log.exception("Could not remove %s", entry)
+        return None
+    return info.st_size
+
+
+def sweep_interrupted_installs() -> list[str]:
+    """Remove the temporary copies that installs killed before publishing left.
+
+    A hard kill skips `_publish()`'s cleanup. It leaves a full-size
+    `<blob>.<random>.partial` in the live blobs folder (#945), or a small
+    `<tag>.<random>.partial` beside the manifest in a model's folder under
+    `manifests/registry.ollama.ai/library/` (#969). Startup only, before any
+    import can install (RAG_EXPORT_SPECIFICATIONS.md §6.5.1). Only those exact
+    names at the top of those folders, only regular files, and never through a
+    link; real blobs and manifests, Ollama's other files, other registries and
+    namespaces, and anything in a sub-folder are kept. rag-docker refuses a tag
+    spelled like a temporary name (split_ref, #982), so it never installs a
+    manifest this would remove; one Ollama itself wrote under such a tag would
+    still be removed. Nothing is read or removed with an external Ollama or an
+    unmounted store, and a missing folder is not created. A linked blobs or
+    manifests folder is refused (ValueError) before anything is removed, and a
+    linked model folder is not entered. A model folder that can't be read is
+    logged and skipped, and the others are still swept (#982).
+    """
+    removed: list[str] = []
+    if not store_available():
+        return removed
+    blobs = _contained(_root(), "blobs")
+    library = _contained(_root(), "manifests", REGISTRY, NAMESPACE)
+    if blobs.is_dir():
+        for entry in sorted(blobs.iterdir()):
+            size = _remove_partial(entry, _BLOB_PARTIAL)
+            if size is not None:
+                removed.append(f"{entry.name} ({size // (1024 * 1024)} MB)")
+    if library.is_dir():
+        try:
+            folders = sorted(library.iterdir())
+        except OSError:
+            _log.exception("Could not list %s", library)
+            folders = []
+        for folder in folders:
+            try:
+                if not stat.S_ISDIR(folder.lstat().st_mode):
+                    continue
+                entries = sorted(folder.iterdir())
+            except OSError:
+                _log.exception("Could not list %s", folder)
+                continue
+            for entry in entries:
+                size = _remove_partial(entry, _MANIFEST_PARTIAL)
+                if size is not None:
+                    removed.append(f"{folder.name}/{entry.name} ({size // (1024 * 1024)} MB)")
+    return removed
+
+
 def install_model(pkg: Path, model: str, package_manifest=None) -> None:
     """Verify all referenced bytes before publishing the captured manifest.
 
@@ -15778,6 +17355,12 @@ starts, a verified recovery copy and its sidecars survive failure and restart.
 Identity-changing operations flag retained evaluations before replacement;
 failed reindex cutovers flag them when exact identity cannot be verified.
 
+**Memory.** Re-embedding from stored chunk text and reindexing read and copy the
+collection a page at a time; a reindex verifies every copy against a disk-backed
+fingerprint snapshot of the original, never decoded records in memory (#583).
+Re-chunking, and re-embedding with chunking parameters, stage the new chunks one
+file part at a time as each retained original is read (#312).
+
 **Gold standard.** Anything that changes chunk identity marks every session for
 the collection `stale`, with a reason and a timestamp. Sessions are never
 deleted and never remapped (spec §7.3).
@@ -15786,6 +17369,7 @@ from __future__ import annotations
 from services import telemetry
 
 import asyncio
+import contextlib
 import copy
 import logging
 import math
@@ -15793,6 +17377,7 @@ import shutil
 import tempfile
 import threading
 import uuid
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
@@ -15818,12 +17403,46 @@ def get_job(job_id: str) -> dict | None:
     return _jobs.get(job_id)
 
 
+_CANCELLED = "the tuning job was cancelled before it finished"
+
+
+def _cause(exc: BaseException) -> str:
+    """How a job error names what ended it. A cancellation has no message (#870)."""
+    if isinstance(exc, asyncio.CancelledError):
+        return f"{type(exc).__name__}: {_CANCELLED}"
+    return f"{type(exc).__name__}: {exc}"
+
+
 # ── Reading the collection's own chunks ───────────────────────────────────────
 
-def _existing_chunks(collection: str) -> list[dict]:
+class _StoredChunks:
+    """Stored properties, without vectors, read a page at a time (#583).
+
+    Re-iterable: every pass walks the collection again, so the batch writer's
+    preflight, write and resend passes stream it instead of holding it. The
+    collection writer guard keeps the walks identical. The count is Weaviate's
+    aggregate, taken once.
+    """
+
+    def __init__(self, collection: str) -> None:
+        self.collection = collection
+        self._count: int | None = None
+
+    def __iter__(self):
+        col = wc.get_client().collections.get(self.collection)
+        return (dict(o.properties or {}) for o in telemetry.iterate(col.iterator))
+
+    def __len__(self) -> int:
+        if self._count is None:
+            col = wc.get_client().collections.get(self.collection)
+            self._count = telemetry.call("weaviate.aggregate", col.aggregate.over_all,
+                                         total_count=True).total_count or 0
+        return self._count
+
+
+def _existing_chunks(collection: str) -> _StoredChunks:
     """Stored properties, without vectors. Used when re-embedding chunk text."""
-    col = wc.get_client().collections.get(collection)
-    return [dict(o.properties or {}) for o in telemetry.iterate(col.iterator)]
+    return _StoredChunks(collection)
 
 
 def _existing_records(collection: str) -> list[dict]:
@@ -15832,7 +17451,8 @@ def _existing_records(collection: str) -> list[dict]:
 
 
 def _iter_existing_records(collection: str):
-    seen = set()
+    # Duplicate UUIDs are refused by the snapshot's unique key (_snapshot), so
+    # nothing here grows with the collection (#583).
     col = wc.get_client().collections.get(collection)
     for obj in telemetry.iterate(col.iterator, include_vector=True):
         identity = str(obj.uuid)
@@ -15845,38 +17465,105 @@ def _iter_existing_records(collection: str):
                 or any(isinstance(value, bool) or not isinstance(value, (int, float))
                        or not math.isfinite(value) for value in vector)):
             raise RuntimeError(f"Reindex cannot preserve the stored vector for {identity}")
-        if identity in seen:
-            raise RuntimeError(f"Reindex received duplicate stored UUID {identity}")
-        seen.add(identity)
         yield {"id": identity, "vector": copy.deepcopy(vector),
                "properties": copy.deepcopy(dict(obj.properties or {}))}
 
 
-def _write_records(collection: str, records: list[dict]) -> None:
-    """Supply exact records, drain the batch, then compare backend readback."""
-    col = wc.get_client().collections.get(collection)
-    with telemetry.span("weaviate.batch"):
-        with col.batch.dynamic() as batch:
-            for record in records:
-                batch.add_object(properties=copy.deepcopy(record["properties"]),
-                                 uuid=record["id"], vector=copy.deepcopy(record["vector"]))
-        if batch.number_errors:
-            raise RuntimeError(f"{batch.number_errors} error(s) copying reindex records")
-    _verify_records(collection, records)
+class _RecordSnapshot:
+    """A reindex's fixed expectation and where to read the records it copies.
+
+    `expected` holds the original's UUIDs and property/float32-vector
+    fingerprints on disk (batch_write.ExpectedRecords, spec §6.5); `read()`
+    streams records from one collection. The snapshot never changes, so a check
+    after cutover still compares against the original (#583).
+    """
+
+    def __init__(self, expected, read) -> None:
+        self.expected = expected
+        self.read = read
+
+    def __len__(self) -> int:
+        return self.expected.count
+
+    def reading(self, collection: str) -> "_RecordSnapshot":
+        return _RecordSnapshot(self.expected, lambda: _iter_existing_records(collection))
+
+    def close(self) -> None:
+        self.expected.__exit__(None, None, None)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
 
 
-def _verify_records(collection: str, records: list[dict]) -> None:
-    expected = {record["id"]: record for record in records}
-    seen = set()
-    for record in _iter_existing_records(collection):
-        if record != expected.get(record["id"]):
-            raise RuntimeError("Reindex backend readback changed UUIDs, properties or vectors")
-        seen.add(record["id"])
-    if seen != expected.keys():
-        raise RuntimeError("Reindex backend readback changed UUIDs, properties or vectors")
+def _snapshot(records) -> _RecordSnapshot:
+    """Fingerprint a reusable record source once: a zero-argument callable
+    returning an iterator, or a list."""
+    read = records if callable(records) else (lambda: iter(records))
+    expected = batch_write.ExpectedRecords()
+    try:
+        expected.capture(read)
+    except BaseException as exc:
+        expected.__exit__(None, None, None)
+        # Recognised by its type, not its wording (#890).
+        if isinstance(exc, batch_write.DuplicateRecordError):
+            raise RuntimeError(f"Reindex received duplicate stored UUID {exc.key}") from exc
+        raise
+    return _RecordSnapshot(expected, read)
+
+
+def _record_snapshot(collection: str) -> _RecordSnapshot:
+    """The reindex snapshot of the stored collection, read a page at a time."""
+    return _snapshot(lambda: _iter_existing_records(collection))
+
+
+def _as_snapshot(records) -> tuple[_RecordSnapshot, bool]:
+    """A snapshot, and whether the caller made it and must close it."""
+    if isinstance(records, _RecordSnapshot):
+        return records, False
+    return _snapshot(records), True
+
+
+def _write_records(collection: str, records) -> None:
+    """Copy a snapshot's records a page at a time, drain the batch, then compare
+    backend readback with the snapshot."""
+    snapshot, owned = _as_snapshot(records)
+    try:
+        col = wc.get_client().collections.get(collection)
+        with telemetry.span("weaviate.batch"):
+            with col.batch.dynamic() as batch:
+                for record in snapshot.read():
+                    batch.add_object(properties=copy.deepcopy(record["properties"]),
+                                     uuid=record["id"], vector=copy.deepcopy(record["vector"]))
+            if batch.number_errors:
+                raise RuntimeError(f"{batch.number_errors} error(s) copying reindex records")
+        _verify_records(collection, snapshot)
+    finally:
+        if owned:
+            snapshot.close()
+
+
+def _verify_records(collection: str, records) -> None:
+    """Stream the collection against the snapshot: every UUID once, nothing
+    else, the same property and float32 vector fingerprints."""
+    snapshot, owned = _as_snapshot(records)
+    try:
+        snapshot.expected.verify(wc.get_client().collections.get(collection), exact=True)
+    except batch_write.BatchVerificationError as exc:
+        raise RuntimeError("Reindex backend readback changed UUIDs, properties or vectors") from exc
+    finally:
+        if owned:
+            snapshot.close()
 
 
 _MISSING_CHUNK_INDEX = object()
+
+# How many uncovered names a coverage refusal keeps in
+# error_detail.uncovered_source_files, which the job API returns;
+# uncovered_source_files_omitted counts the rest (#208), as #28 caps members.
+_MAX_NAMED_UNCOVERED = 10
 
 
 def _source_coverage(collection: str, documents: dict) -> tuple[list[str], set[str]]:
@@ -15892,7 +17579,11 @@ def _source_coverage(collection: str, documents: dict) -> tuple[list[str], set[s
     seen: dict[str, set] = {}
     uncovered = set()
     stored = set()
-    for obj in telemetry.iterate(wc.get_client().collections.get(collection).iterator):
+    # Only the two properties the rule reads, and no vector: not each chunk's
+    # text, on every GET /tune (#258).
+    for obj in telemetry.iterate(wc.get_client().collections.get(collection).iterator,
+                                 include_vector=False,
+                                 return_properties=["source_file", "chunk_index"]):
         props = obj.properties or {}
         filename = props.get("source_file")
         if not isinstance(filename, str) or not filename:
@@ -15965,7 +17656,9 @@ def _source_index_invalid(collection: str) -> PackageError:
 def _has_stored_listed_name(collection: str, documents: dict) -> bool:
     """Whether any name the index lists has stored chunks; stops at the first."""
     names = _listed_names(documents)
-    for obj in wc.get_client().collections.get(collection).iterator():
+    # Only the property the check reads, not each chunk's text (#888, as #258).
+    for obj in wc.get_client().collections.get(collection).iterator(
+            include_vector=False, return_properties=["source_file"]):
         filename = (obj.properties or {}).get("source_file")
         # A part counts for its original (#621).
         if isinstance(filename, str) and parts.resolve(filename, names) is not None:
@@ -16026,15 +17719,32 @@ def rechunk_refusal(collection: str) -> str | None:
     return RECHUNK_NOT_COVERED if uncovered else None
 
 
+def _missing_source(collection: str, digest: str) -> PackageError:
+    return PackageError(
+        "SOURCES_REQUIRED",
+        f"Retained source {digest[:12]} is missing from disk, so "
+        f"'{collection}' cannot be rebuilt from its originals.",
+        {"collection": collection, "digest": digest})
+
+
 @telemetry.traced("rag.chunk")
 def _chunks_from_sources(collection: str, strategy: str, chunk_size: int,
                          chunk_overlap: int, similarity_threshold: float,
-                         min_chunk_size: int) -> list[dict]:
-    """Re-parse and re-chunk every retained original.
+                         min_chunk_size: int) -> "_SourceChunks":
+    """Check that every retained original can be re-parsed and re-chunked, and
+    return a reader that re-chunks them one file part at a time (#312).
 
-    Everything is parsed before the collection is touched: parsing is the
-    failure-prone step, and discovering a bad file after the rebuild has started
-    would cost the collection.
+    Every check that needs no parsing runs here, before any collection is
+    created. Parsing, the failure-prone step, runs as the rebuild consumes the
+    reader: each part is staged before the next is read, so the collection is
+    never held in memory, and a bad file found then fails the rebuild while the
+    live collection is still untouched (it is only replaced once staging
+    succeeds). `list(reader)` gives every chunk, in order.
+
+    Its `rag.chunk` span covers only these checks and the reader's creation
+    (#893): the parsing and chunking run as the rebuild consumes the reader,
+    inside `rag.rebuild`, where the chunker's own `rag.chunk` spans appear per
+    part.
     """
     index = sources.load_index(collection)
     documents = index.get("documents") or {}
@@ -16069,80 +17779,161 @@ def _chunks_from_sources(collection: str, strategy: str, chunk_size: int,
             "Cannot change chunk boundaries: some stored chunks have missing or "
             "ambiguous retained originals. Re-embed without chunking parameters "
             "or re-index to preserve the existing chunks.",
-            {"collection": collection, "uncovered_source_files": uncovered})
+            {"collection": collection,
+             "uncovered_source_files": uncovered[:_MAX_NAMED_UNCOVERED],
+             "uncovered_source_files_omitted": max(0, len(uncovered) - _MAX_NAMED_UNCOVERED)})
+    # Every blob is checked before anything is parsed or staged (#312), in the
+    # order the reader reaches them.
+    for digest in sorted(documents):
+        if not sources.blob_path(collection, digest).is_file():
+            raise _missing_source(collection, digest)
+    return _SourceChunks(collection, documents, stored, splitter.Settings(
+        strategy, chunk_size, chunk_overlap, similarity_threshold, min_chunk_size))
 
-    out: list[dict] = []
-    now = datetime.now(timezone.utc).isoformat()
-    work = Path(tempfile.mkdtemp(prefix="rechunk-", dir=settings.upload_dir))
-    try:
-        slots = 0
-        for digest, entry in sorted(documents.items()):
-            blob = sources.blob_path(collection, digest)
-            if not blob.is_file():
-                raise PackageError(
-                    "SOURCES_REQUIRED",
-                    f"Retained source {digest[:12]} is missing from disk, so "
-                    f"'{collection}' cannot be rebuilt from its originals.",
-                    {"collection": collection, "digest": digest})
-            for filename in entry["filenames"]:
-                if filename not in stored:
-                    continue
-                # Parsers dispatch on the file extension, so the original name
-                # has to be restored before parsing; each pair is staged in a
-                # directory of its own, so a/report.txt and b/report.txt can't
-                # collide.
-                slots += 1
-                slot = work / str(slots)
-                slot.mkdir()
-                staged = slot / PurePosixPath(filename).name
-                shutil.copyfile(blob, staged)
 
-                source_type = source_type_of(staged)
-                # Split as ingest splits it (#621): a file over the per-file
-                # limits under the new settings is rebuilt as parts, however
-                # many parts it had before.
-                number = 0
-                split_settings = splitter.Settings(strategy, chunk_size, chunk_overlap,
-                                                   similarity_threshold, min_chunk_size)
-                try:
-                    for kind, chunks in splitter.split_file(staged, split_settings, _parse_file, do_chunk):
-                        number += 1
-                        source = filename if kind == "whole" else parts.part_name(filename, number)
-                        out.extend({
-                            "content": c,
-                            "source_file": source,
-                            "source_type": source_type,
-                            "chunk_index": i,
-                            "chunk_strategy": strategy,
-                            "chunk_size": chunk_size,
-                            "chunk_overlap": chunk_overlap,
-                            "created_at": now,
-                        } for i, c in enumerate(chunks))
-                except splitter.PartError as exc:
-                    raise ValueError(f"{filename}: part {exc.number}: {exc}") from exc.cause
-                except splitter.StoredTextTooLarge as exc:
-                    # The same cap as ingest (PR #630): the re-chunk fails whole,
-                    # before the collection is touched.
-                    raise ValueError(f"{filename}: {exc}") from exc
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+class _SourceChunks:
+    """A re-chunk's new chunks, read from the retained originals one file part
+    at a time (#312).
 
-    if not out:
-        raise PackageError(
-            "SOURCES_REQUIRED",
-            f"Re-chunking '{collection}' produced no chunks; check the chunking "
-            "parameters.", {"collection": collection})
-    return out
+    `parts()` yields each part's chunks as a list, parsing the next part only
+    when asked, so whoever stages a part before asking for the next holds one
+    part (at most the per-file limits) whatever the collection's size. It reads
+    the originals once per call. Iterating gives every chunk in turn.
+
+    `start()` reads the first part ahead, before any collection is created, so
+    a re-chunk that produces no chunks, or whose first file can't be read,
+    fails before the rebuild starts, as it did when everything was parsed first;
+    the next `parts()` begins with that part. `close()` ends a started read.
+    """
+
+    def __init__(self, collection: str, documents: dict, stored: set[str],
+                 split_settings: splitter.Settings) -> None:
+        self.collection = collection
+        self.documents = documents
+        self.stored = stored
+        self.settings = split_settings
+        # One created_at for the whole rebuild.
+        self.now = datetime.now(timezone.utc).isoformat()
+        self._started = None
+        self._first = None
+
+    def start(self) -> None:
+        reading = self._read()
+        # An empty read raises the no-chunks error here (see _read).
+        self._first = next(reading)
+        self._started = reading
+
+    def close(self) -> None:
+        if self._started is not None:
+            self._started.close()
+            self._started = self._first = None
+
+    def parts(self):
+        if self._started is None:
+            yield from self._read()
+            return
+        reading, first = self._started, self._first
+        self._started = self._first = None
+        try:
+            yield first
+            del first
+            yield from reading
+        finally:
+            reading.close()
+
+    def _read(self):
+        collection, split_settings = self.collection, self.settings
+        produced = 0
+        work = Path(tempfile.mkdtemp(prefix="rechunk-", dir=settings.upload_dir))
+        try:
+            slots = 0
+            for digest, entry in sorted(self.documents.items()):
+                blob = sources.blob_path(collection, digest)
+                if not blob.is_file():
+                    # Removed since _chunks_from_sources checked it.
+                    raise _missing_source(collection, digest)
+                for filename in entry["filenames"]:
+                    if filename not in self.stored:
+                        continue
+                    # Parsers dispatch on the file extension, so the original name
+                    # has to be restored before parsing; each pair is staged in a
+                    # directory of its own, so a/report.txt and b/report.txt can't
+                    # collide.
+                    slots += 1
+                    slot = work / str(slots)
+                    slot.mkdir()
+                    staged = slot / PurePosixPath(filename).name
+                    shutil.copyfile(blob, staged)
+
+                    source_type = source_type_of(staged)
+                    # Split as ingest splits it (#621): a file over the per-file
+                    # limits under the new settings is rebuilt as parts, however
+                    # many parts it had before.
+                    number = 0
+                    try:
+                        for kind, chunks in splitter.split_file(staged, split_settings,
+                                                                _parse_file, do_chunk):
+                            number += 1
+                            source = filename if kind == "whole" else parts.part_name(filename, number)
+                            part = [{
+                                "content": c,
+                                "source_file": source,
+                                "source_type": source_type,
+                                "chunk_index": i,
+                                "chunk_strategy": split_settings.strategy,
+                                "chunk_size": split_settings.chunk_size,
+                                "chunk_overlap": split_settings.chunk_overlap,
+                                "created_at": self.now,
+                            } for i, c in enumerate(chunks)]
+                            del chunks
+                            if part:
+                                produced += len(part)
+                                yield part
+                            # Dropped before the next part is read, so only one
+                            # part is held at a time.
+                            del part
+                    except splitter.PartError as exc:
+                        raise ValueError(f"{filename}: part {exc.number}: {exc}") from exc.cause
+                    except splitter.StoredTextTooLarge as exc:
+                        # The same cap as ingest (PR #630): the re-chunk fails whole,
+                        # before the collection is replaced.
+                        raise ValueError(f"{filename}: {exc}") from exc
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+        if not produced:
+            raise PackageError(
+                "SOURCES_REQUIRED",
+                f"Re-chunking '{collection}' produced no chunks; check the chunking "
+                "parameters.", {"collection": collection})
+
+    def __iter__(self):
+        for part in self.parts():
+            yield from part
 
 
 # ── Rebuilding ────────────────────────────────────────────────────────────────
 
 @telemetry.traced("rag.rebuild")
 @collection_writes.serialized("collection")
-def _rebuild(collection: str, properties: list[dict], index_type: str | None,
-             distance_metric: str | None, progress, *, records: list[dict] | None = None,
-             source_collection: str | None = None, before_replace=None) -> int:
-    """Stage and verify, then replace the live collection under its writer guard."""
+def _rebuild(collection: str, properties: Iterable[dict], index_type: str | None,
+             distance_metric: str | None, progress, *, records: _RecordSnapshot | list[dict] | None = None,
+             source_collection: str | None = None, before_replace=None, staged=None,
+             cancelled=None) -> int:
+    """Stage and verify, then replace the live collection under its writer guard.
+
+    `properties` is a list, a _StoredChunks (re-embed from stored text), a
+    _SourceChunks (re-chunk) or, for a reindex, the _RecordSnapshot itself.
+    Reindex `records` are a fingerprint snapshot of the original (a list is
+    snapshotted here); nothing holds the collection in memory (#583). A
+    re-chunk's `properties` is a _SourceChunks reader: each part is inserted
+    into staging before the next is read, and `staged(n)` is told the running
+    count (#312). Other properties are inserted in one write.
+
+    A cancellation (`asyncio.CancelledError`) runs the same recovery steps as a
+    failure. `cancelled` is then called with the failure's `PackageError`, or
+    None when there is none, and the cancellation is re-raised as it is (#870).
+    """
     source_collection = source_collection or collection
     collection = collection_writes.canonical(collection)
     if records is not None:
@@ -16155,9 +17946,14 @@ def _rebuild(collection: str, properties: list[dict], index_type: str | None,
     ownership = collection_recovery.begin(collection, "tune", client)
     staging = ownership["staging"]
     cutover_started = False
+    replace_ready = False
+    history_marked = False
     completed = False
     original_intact = False
+    owned_records = False
     try:
+        if records is not None:
+            records, owned_records = _as_snapshot(records)
         wc._create_collection_sync(staging, new_index, new_distance, hnsw, preserve_hnsw=True)
         if records is not None:
             _write_records(staging, records)
@@ -16165,38 +17961,52 @@ def _rebuild(collection: str, properties: list[dict], index_type: str | None,
             # backend writers are detected by comparing the source again.
             _verify_records(collection, records)
         else:
-            wc._insert_chunks_sync(staging, properties)
+            produce = getattr(properties, "parts", None)
+            if produce is not None:
+                expected = 0
+                with contextlib.closing(produce()) as produced:
+                    for part in produced:
+                        wc._insert_chunks_sync(staging, part)
+                        expected += len(part)
+                        del part
+                        if staged:
+                            staged(expected)
+            else:
+                wc._insert_chunks_sync(staging, properties)
+                expected = len(properties)
             staged_count = telemetry.call("weaviate.aggregate", client.collections.get(staging).aggregate.over_all, total_count=True).total_count
-            if staged_count != len(properties):
-                raise RuntimeError(f"staged {staged_count} chunks but expected {len(properties)}")
+            if staged_count != expected:
+                raise RuntimeError(f"staged {staged_count} chunks but expected {expected}")
         if source_collection != collection:
             collection_recovery.retain(ownership, source_collection=source_collection)
         else:
             collection_recovery.retain(ownership)
         if before_replace:
             before_replace()
+        replace_ready = True
         collection_recovery.begin_cutover(ownership)
         cutover_started = True
         telemetry.call("weaviate.delete", client.collections.delete, collection)
         wc._create_collection_sync(collection, new_index, new_distance, hnsw, preserve_hnsw=True,
                                    description=collection_recovery.cutover_description(ownership))
         if records is not None:
-            _write_records(collection, records)
+            # The original is gone: copy the verified staging collection.
+            _write_records(collection, records.reading(staging))
             written = len(records)
         else:
-            def staged():
+            def staged_records():
                 return (
                     {"id": str(obj.uuid), "vector": (obj.vector or {}).get("default"),
                      "properties": dict(obj.properties or {})}
                     for obj in telemetry.iterate(client.collections.get(staging).iterator, include_vector=True)
                 )
-            written = batch_write.insert(client.collections.get(collection), staged,
-                                         expected_count=len(properties))
+            written = batch_write.insert(client.collections.get(collection), staged_records,
+                                         expected_count=expected)
         if progress:
             progress(written)
         completed = True
         return written
-    except Exception as exc:
+    except (Exception, asyncio.CancelledError) as exc:
         if records is not None and cutover_started:
             try:
                 _verify_records(collection, records)
@@ -16206,24 +18016,49 @@ def _rebuild(collection: str, properties: list[dict], index_type: str | None,
             if not original_intact:
                 try:
                     goldstandard.mark_stale(source_collection, "reindex replacement failed after cutover began; exact record preservation was not verified")
+                    history_marked = True
                 except Exception:
                     _log.exception("Could not mark evaluation historical after failed reindex")
         elif cutover_started:
             try:
                 goldstandard.mark_stale(source_collection, "collection replacement failed after cutover began; retained pairs require historical review")
+                history_marked = True
             except Exception:
                 _log.exception("Could not mark evaluation historical after failed rebuild")
+        if history_marked:
+            # History is already marked: record the decision so that a restart
+            # doesn't check and flag again; only a hard kill leaves it pending (#263).
+            try:
+                collection_recovery.finish_cutover_check(ownership, "stale")
+            except Exception:
+                _log.exception("Could not record the cutover decision for %r; startup will check it", staging)
+        failure = None
         if cutover_started and not original_intact and ownership["state"] == "recovery":
-            raise PackageError(
-                "TUNE_FAILED", f"{type(exc).__name__}: {exc}. Verified data is retained as '{staging}'.",
+            failure = PackageError(
+                "TUNE_FAILED", f"{_cause(exc)}. Verified data is retained as '{staging}'.",
                 {"recovered_as": staging,
-                 "sidecar_snapshots": collection_recovery.sidecar_reference(ownership)}) from exc
-        if not cutover_started and ownership["state"] == "recovery":
-            # Only before_replace runs between retain and cutover. The original
-            # was never deleted, so the copy is discarded below.
-            raise PackageError(
-                "TUNE_FAILED", f"{type(exc).__name__}: {exc}. Gold-standard sessions could not be "
-                "marked stale before replacement, so the original collection is unchanged.") from exc
+                 "sidecar_snapshots": collection_recovery.sidecar_reference(ownership)})
+        elif not cutover_started and ownership["state"] == "recovery":
+            # Between retain and cutover run before_replace (stale marking) and
+            # begin_cutover (the cutover record). The original was never deleted,
+            # so the copy is discarded below.
+            if not replace_ready:
+                failure = PackageError(
+                    "TUNE_FAILED", f"{_cause(exc)}. Gold-standard sessions could not be "
+                    "marked stale before replacement, so the original collection is unchanged.")
+            else:
+                marked = " Gold-standard sessions were already marked stale." if before_replace else ""
+                failure = PackageError(
+                    "TUNE_FAILED", f"{_cause(exc)}. The cutover record could not be "
+                    f"written, so the original collection is unchanged.{marked}")
+        if isinstance(exc, asyncio.CancelledError):
+            # The job reports what a failure would; the cancellation itself
+            # propagates unchanged (#870).
+            if cancelled:
+                cancelled(failure)
+            raise
+        if failure is not None:
+            raise failure from exc
         raise
     finally:
         # Before cutover the original is intact, so a retained copy is not needed.
@@ -16232,6 +18067,8 @@ def _rebuild(collection: str, properties: list[dict], index_type: str | None,
                 collection_recovery.discard(ownership, client)
             except Exception:
                 _log.exception("Could not remove owned staging collection %r", staging)
+        if owned_records:
+            records.close()
 
 
 @telemetry.traced("rag.tuning")
@@ -16253,11 +18090,18 @@ def _run(job_id: str, collection: str, operation: str, params: dict, *, source_c
         collection_writes.end_job("tune", job_id)
         job.update(fields)
 
+    records = None
+    properties = None
+    failure_on_cancel = None
+
+    def cancelled(failure: PackageError | None) -> None:
+        nonlocal failure_on_cancel
+        failure_on_cancel = failure
+
     try:
         needs_sources = operation == "rechunk" or (
             operation == "reembed" and params.get("chunking") is not None)
         has_sources = sources.has_sources(source_collection) if needs_sources else False
-        records = None
 
         if operation == "rechunk":
             if not has_sources:
@@ -16291,23 +18135,33 @@ def _run(job_id: str, collection: str, operation: str, params: dict, *, source_c
                           "so its vectors changed")
 
         elif operation == "reindex":
-            records = _existing_records(collection)
-            properties = [record["properties"] for record in records]
+            records = _record_snapshot(collection)
+            properties = records     # its len() is the snapshot's count
             reason = None            # exact UUID/vector/property copy is verified
         else:
             raise PackageError("TUNE_UNSUPPORTED", f"Unknown operation '{operation}'.")
 
-        job["chunks_total"] = len(properties)
+        # A re-chunk's reader counts its chunks only as they are staged (#312):
+        # its total starts at 0 and follows staging. Its first part is read
+        # now, so a re-chunk with no chunks fails before any collection exists.
+        streaming = hasattr(properties, "parts")
+        if streaming and hasattr(properties, "start"):
+            properties.start()
+        job["chunks_total"] = 0 if streaming else len(properties)
         stale_count = 0
 
         def mark_before_replace() -> None:
             nonlocal stale_count
             stale_count = goldstandard.mark_stale(source_collection, reason, require_durable=True)
 
+        def staged(n: int) -> None:
+            job["chunks_total"] = n
+
         written = _rebuild(
             collection, properties, params.get("index_type"), params.get("distance_metric"),
             progress, records=records, source_collection=source_collection,
-            before_replace=mark_before_replace if reason else None)
+            before_replace=mark_before_replace if reason else None, cancelled=cancelled,
+            **({"staged": staged} if streaming else {}))
 
         notes = []
         if reason:
@@ -16328,7 +18182,23 @@ def _run(job_id: str, collection: str, operation: str, params: dict, *, source_c
         _log.exception("Tuning %r on %r failed", operation, collection)
         finish(status="failed", error_code="TUNE_FAILED",
                error=f"{type(exc).__name__}: {exc}")
+    except asyncio.CancelledError as exc:
+        # A cancellation still ends the job, and one after cutover reports the
+        # retained copy as a failure does (#870). Re-raised so it propagates;
+        # `traced` records the outcome.
+        _log.warning("Tuning %r on %r cancelled", operation, collection)
+        failure = failure_on_cancel
+        if failure is not None:
+            finish(status="failed", error_code=failure.code, error=failure.message,
+                   error_detail=failure.detail)
+        else:
+            finish(status="failed", error_code="TUNE_FAILED", error=f"{_cause(exc)}.")
+        raise
     finally:
+        if isinstance(records, _RecordSnapshot):
+            records.close()
+        if isinstance(properties, _SourceChunks):
+            properties.close()
         collection_writes.end_job("tune", job_id)
         with _lock:
             _active.discard(collection)
@@ -16448,6 +18318,16 @@ def memory_info(recommended_gb: float) -> dict:
             "Docker Desktop -> Settings -> Resources -> Memory."
         )
     return info
+
+
+def external_memory_info() -> dict:
+    """The memory report with an external Ollama (#673): the LLM isn't in Docker,
+    so there is no recommendation to compare Docker's memory with."""
+    return {
+        "status": "external",
+        "note": ("The LLM runs in the external Ollama, outside Docker, so Docker's "
+                 "memory isn't compared with RECOMMENDED_MEMORY_GB."),
+    }
 ```
 
 ### api/routers/health.py
@@ -16474,8 +18354,12 @@ router = APIRouter()
 # AI Engineers the full report, with the same 200/503 rule.
 
 
-async def _report() -> tuple[bool, dict]:
-    """Whether every dependency is ok, and the full report."""
+async def _report(details: bool = True) -> tuple[bool, dict]:
+    """Whether every dependency is ok, and the full report.
+
+    `details` False is the public route's: it leaves out the reads that only
+    inform (the Ollama version and, with an external Ollama, what it has
+    loaded), so the container healthcheck waits on nothing it doesn't use (#673)."""
     results = {}
     overall_ok = True
 
@@ -16495,7 +18379,7 @@ async def _report() -> tuple[bool, dict]:
     if not ok:
         overall_ok = False
 
-    ollama_result = await ollama.check_health()
+    ollama_result = await ollama.check_health(with_version=details)
     results["ollama"] = ollama_result
     # `same_model` is a flag, not a service: it never decides the status (#671).
     if any(v["status"] != "ok" for v in ollama_result.values() if isinstance(v, dict)):
@@ -16506,6 +18390,17 @@ async def _report() -> tuple[bool, dict]:
     # requests; failing the endpoint would mark the api container unhealthy and
     # take the whole stack down over a tuning warning.
     resources = {"memory": system_info.memory_info(settings.recommended_memory_gb)}
+    if settings.rag_external_ollama and details:
+        # The LLM runs in the external Ollama, outside Docker, so Docker's memory
+        # isn't compared with the recommendation; what that Ollama has loaded,
+        # other apps' models included, is reported and never acted on (#673).
+        resources = {"memory": system_info.external_memory_info()}
+        try:
+            resources["ollama_loaded"] = await ollama.loaded_models()
+        except Exception:                             # noqa: BLE001
+            resources["ollama_loaded"] = None
+            resources["ollama_loaded_note"] = (
+                "Couldn't read what the external Ollama has loaded (/api/ps).")
 
     return overall_ok, {
         "status": "ok" if overall_ok else "degraded",
@@ -16516,7 +18411,7 @@ async def _report() -> tuple[bool, dict]:
 
 @router.get("/health")
 async def health_check():
-    overall_ok, _ = await _report()
+    overall_ok, _ = await _report(details=False)
     return JSONResponse(status_code=200 if overall_ok else 503,
                         content={"status": "ok" if overall_ok else "degraded"})
 
@@ -16611,6 +18506,7 @@ from models.schemas import (
 from services import audit
 from services import weaviate_client as wc
 from services.collection_writes import CollectionInUseError, aliases
+from services.folder_sync import sync_folder as _sync_folder  # shared helper (#488)
 from utils import api_error, collection_check_unavailable
 
 router = APIRouter(prefix="/collections")
@@ -16649,15 +18545,6 @@ def _load_registry() -> dict:
     if not isinstance(reg, dict):
         raise _RegistryUnreadable(f"{p} isn't a JSON object")
     return reg
-
-
-def _sync_folder(path: Path) -> None:
-    """fsync a folder, so a rename into it survives a power loss (#445)."""
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def _save_registry(reg: dict) -> None:
@@ -16934,7 +18821,7 @@ from pydantic import ValidationError
 from models.schemas import (CollectionName, IngestConfig, IngestConfigResponse,
                             IngestJobEntry, IngestJobList, IngestUploadResponse,
                             JobStatusResponse)
-from services import audit, ingest_config, job_lists
+from services import audit, ingest_config, ingest_estimate, job_lists
 from services import ingest_pipeline
 from services import weaviate_client as wc
 from services.collection_writes import CollectionDeletingError, canonical
@@ -17049,7 +18936,10 @@ async def job_status(job_id: str, request: Request = None):
     # A job on a collection the caller may not use answers as a missing one (#606).
     if job is None or (job.get("collection") and not await access.check(request, job["collection"], "JOB_NOT_FOUND")):
         return api_error(404, "JOB_NOT_FOUND", f"Job '{job_id}' not found.")
-    return JobStatusResponse(**job)
+    # The time estimate (#614) is computed as the status is read; its first
+    # read of the saved rate is a file read, so it runs off the event loop.
+    estimate = await asyncio.to_thread(ingest_estimate.view, job)
+    return JobStatusResponse(**{**job, **estimate})
 
 
 @router.get("/config/{collection}", response_model=IngestConfigResponse)
@@ -17670,6 +19560,13 @@ async def start_export(body: ExportRequest, request: Request = None):
         return api_error(400, "ENCRYPTION_REQUIRED",
                          "LAN mode exports only encrypted packages: use a new key (the default) "
                          "or a passphrase.")
+    # With an external Ollama rag-docker reads no model store, so it has no
+    # model files to put in a package (#673).
+    if settings.rag_external_ollama and body.include_models:
+        return api_error(400, "MODELS_NOT_EXPORTABLE",
+                         "This instance uses an external Ollama, whose model files rag-docker "
+                         "doesn't read. Export without models, and pull the models on the "
+                         "machine that imports the package.")
     # A collection the caller may not use answers as one that doesn't exist (#606).
     if not await access.check(request, body.collection):
         return api_error(404, "COLLECTION_NOT_FOUND", f"Collection '{body.collection}' not found.")
@@ -23230,6 +25127,7 @@ async def lifespan(app: FastAPI):
     app.state.telemetry = runtime
     flusher = None
     sweeper = None
+    checker = None
     try:
         import logging
         from services import goldstandard, metrics
@@ -23245,6 +25143,23 @@ async def lifespan(app: FastAPI):
             await asyncio.to_thread(collection_routes.remove_interrupted_saves)
         except Exception:                                 # noqa: BLE001
             log.exception("Startup sweep of interrupted collection registry writes failed")
+        # Settings saves a crash interrupted leave temporary files beside the
+        # saved settings (#488). Each folder's sweep failing is logged alone.
+        try:
+            from services import ingest_config
+            await asyncio.to_thread(ingest_config.remove_interrupted_saves)
+        except Exception:                                 # noqa: BLE001
+            log.exception("Startup sweep of interrupted ingest settings writes failed")
+        try:
+            from services import retrieval_config
+            await asyncio.to_thread(retrieval_config.remove_interrupted_saves)
+        except Exception:                                 # noqa: BLE001
+            log.exception("Startup sweep of interrupted retrieval settings writes failed")
+        try:
+            from services import sources
+            await asyncio.to_thread(sources.remove_interrupted_saves)
+        except Exception:                                 # noqa: BLE001
+            log.exception("Startup sweep of interrupted source-index writes failed")
         try:
             abandoned = await wc.sweep_staging()
             if abandoned:
@@ -23274,6 +25189,16 @@ async def lifespan(app: FastAPI):
                             "exports folder: %s", len(leftovers), ", ".join(leftovers))
         except Exception:                                 # noqa: BLE001
             log.exception("Startup sweep of interrupted exports failed")
+        # A killed bundled-model install's blob copies and manifest copy, in the
+        # Ollama store (#945, #969).
+        try:
+            from services import model_bundle
+            copies = await asyncio.to_thread(model_bundle.sweep_interrupted_installs)
+            if copies:
+                log.warning("Removed %d copy(ies) left in the Ollama model store by an "
+                            "interrupted model install: %s", len(copies), ", ".join(copies))
+        except Exception:                                 # noqa: BLE001
+            log.exception("Startup sweep of interrupted model installs failed")
         # Job records survive a restart (#23). After the sweeps, so a job interrupted
         # mid-import is reported failed and its half-built collection already swept.
         # No worker from the previous process is alive, so any job still queued or
@@ -23316,11 +25241,17 @@ async def lifespan(app: FastAPI):
         # Writes the count records of repeated failed logins as their windows
         # close; the open ones are written at shutdown, below (#577).
         flusher = asyncio.create_task(audit.login_flusher())
+        # One line per model Ollama doesn't have, with the exact pull command
+        # (#673); in the background, so an unreachable Ollama doesn't delay start.
+        from services import ollama_startup
+        checker = asyncio.create_task(ollama_startup.log_missing_models())
         yield
     finally:
         try:
             if sweeper is not None:
                 sweeper.cancel()
+            if checker is not None:
+                checker.cancel()
             if flusher is not None:
                 flusher.cancel()
                 from services import audit
@@ -23439,7 +25370,7 @@ CMD ["serve", "-s", "dist", "-l", "3000"]
 ```json
 {
   "name": "rag-ui",
-  "version": "1.3.1",
+  "version": "1.4.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -23452,8 +25383,8 @@ CMD ["serve", "-s", "dist", "-l", "3000"]
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-markdown": "^9.0.1",
-    "react-router-dom": "^7.18.5",
-    "recharts": "^3.10.1",
+    "react-router-dom": "^7.18.7",
+    "recharts": "^3.11.1",
     "remark-gfm": "^4.0.0"
   },
   "devDependencies": {
@@ -23462,7 +25393,7 @@ CMD ["serve", "-s", "dist", "-l", "3000"]
     "@types/react": "^18.3.5",
     "@types/react-dom": "^18.3.0",
     "@vitejs/plugin-react": "^6.3.0",
-    "postcss": "^8.5.32",
+    "postcss": "^8.5.33",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
     "vite": "^8.3.8"
@@ -24274,6 +26205,14 @@ export interface Group { name: string; created_at: string; users: string[]; serv
 export interface CreateCollectionBody {
   name: string; index_type: string; distance_metric: string; hnsw_config: { efConstruction: number; maxConnections: number; ef: number }
 }
+// One file of an ingest job, for its time estimate (#614).
+export interface FileProgress {
+  file: string; chunks: number; chunks_stored: number; characters: number; characters_stored: number
+  // False while a split file may still have more parts.
+  chunked: boolean; failed: boolean
+  // Null when no rate has been measured yet, and whenever the job isn't running.
+  seconds_left?: number | null
+}
 export interface JobStatus {
   job_id: string; status: string; files_total: number; files_completed: number; files_failed: number; chunks_stored: number; errors: string[]
   // Files that could not be parsed at all, or that a later file with the same
@@ -24287,6 +26226,16 @@ export interface JobStatus {
   // written before the fields existed. chunks_stored counts the checked ones.
   chunks_submitted?: number | null
   chunks_accepted?: number | null
+  // The time estimate (#614): each file's chunk count once it is chunked (the
+  // newest 100; file_progress_omitted counts the rest), the instance's measured
+  // rate and the time left, null until a part has been measured and whenever the
+  // job isn't running. The job's time left counts only work already chunked.
+  file_progress?: FileProgress[]
+  file_progress_omitted?: number
+  files_not_chunked?: number | null
+  rate_characters_per_second?: number | null
+  seconds_left?: number | null
+  seconds_left_is_minimum?: boolean
 }
 export interface IngestConfig {
   collection: string; chunking_strategy: string; chunk_size: number; chunk_overlap: number; similarity_threshold: number | null; min_chunk_size: number; is_default: boolean
@@ -24438,15 +26387,22 @@ export interface HealthResult {
       build_llm: { status: string; latency_ms: number; model: string }
       embed: { status: string; latency_ms: number; model: string }
       same_model: boolean
+      // The running Ollama's version, or null when it can't be read (#673).
+      version?: string | null
     }
   }
   resources?: {
+    // With an external Ollama (#673) the status is "external" and there is no
+    // recommendation or allocated figure.
     memory: {
       status: string
-      allocated_gb: number | null
-      recommended_minimum_gb: number
+      allocated_gb?: number | null
+      recommended_minimum_gb?: number
       note?: string
     }
+    // External Ollama only (#673): what it has loaded, for information.
+    ollama_loaded?: Array<{ name: string | null; size: number | null; size_vram: number | null; expires_at: string | null }> | null
+    ollama_loaded_note?: string
   }
 }
 
@@ -24742,7 +26698,30 @@ export default function CitationsPanel({ citations }: { citations: Citation[] })
 ### ui/src/components/ProgressPanel.tsx
 
 ```typescript
-import { JobStatus } from '../api/client'
+import { FileProgress, JobStatus } from '../api/client'
+
+// A time left as people read it, never more precise than a minute (#614).
+function formatDuration(seconds: number): string {
+  if (seconds < 60) return 'under a minute'
+  const minutes = Math.round(seconds / 60)
+  if (minutes < 60) return `${minutes} min`
+  const hours = Math.floor(minutes / 60)
+  const rest = minutes % 60
+  return rest ? `${hours} h ${rest} min` : `${hours} h`
+}
+
+// "about 5 min left", but "under a minute left" without "about" (#896).
+function timeLeft(seconds: number): string {
+  return seconds < 60 ? 'under a minute left' : `about ${formatDuration(seconds)} left`
+}
+
+function fileState(f: FileProgress, running: boolean): string {
+  if (f.failed) return 'failed'
+  const stored = `${f.chunks_stored.toLocaleString()} stored`
+  if (f.chunked && f.chunks_stored >= f.chunks) return `${stored} · done`
+  if (running && typeof f.seconds_left === 'number') return `${stored} · ${timeLeft(f.seconds_left)}`
+  return stored
+}
 
 export default function ProgressPanel({ job }: { job: JobStatus }) {
   const pct = job.files_total > 0 ? Math.round((job.files_completed / job.files_total) * 100) : 0
@@ -24751,6 +26730,14 @@ export default function ProgressPanel({ job }: { job: JobStatus }) {
   const counted = typeof job.chunks_submitted === 'number' && typeof job.chunks_accepted === 'number'
   const writesDiffer = counted &&
     !(job.chunks_submitted === job.chunks_stored && job.chunks_accepted === job.chunks_stored)
+  // The time estimate (#614): only while the job runs; the per-file counts stay.
+  const running = job.status === 'running'
+  const files = job.file_progress ?? []
+  const omitted = job.file_progress_omitted ?? 0
+  const rate = job.rate_characters_per_second
+  const hasRate = typeof rate === 'number'
+  const left = job.seconds_left
+  const notChunked = job.files_not_chunked ?? 0
   return (
     <div className="mt-4 p-4 border rounded bg-gray-50">
       <div className="flex justify-between text-sm mb-1">
@@ -24763,6 +26750,42 @@ export default function ProgressPanel({ job }: { job: JobStatus }) {
       <div className="w-full bg-gray-200 rounded h-2">
         <div className="bg-blue-500 h-2 rounded transition-all" style={{ width: `${pct}%` }} />
       </div>
+      {running && (
+        <div className="mt-2 text-xs text-gray-700" data-testid="ingest-estimate">
+          <p>
+            {hasRate
+              ? `Embedding rate: ${Math.round(rate!).toLocaleString()} characters/s`
+              : 'No estimate yet: the rate is measured when the first part is stored'}
+          </p>
+          {hasRate && typeof left === 'number' && (
+            <p className="font-medium">
+              {job.seconds_left_is_minimum
+                ? `At least ${formatDuration(left)} left (${notChunked > 0
+                    ? `${notChunked} file${notChunked === 1 ? '' : 's'} not chunked yet`
+                    : 'more parts may follow'})`
+                : left < 60 ? 'Under a minute left' : `About ${formatDuration(left)} left`}
+            </p>
+          )}
+        </div>
+      )}
+      {files.length > 0 && (
+        // Each file's chunk count once it is chunked, and its time left (#614).
+        <div className="mt-2 text-xs text-gray-700 max-h-48 overflow-y-auto" data-testid="file-progress">
+          {omitted > 0 && (
+            <p className="text-gray-500">{omitted} earlier file{omitted === 1 ? '' : 's'} not shown</p>
+          )}
+          <ul className="space-y-1">
+            {files.map((f, i) => (
+              <li key={i} className="flex justify-between gap-2">
+                <span className="truncate">{f.file}</span>
+                <span className={`whitespace-nowrap ${f.failed ? 'text-red-600' : ''}`}>
+                  {f.chunks.toLocaleString()} chunk{f.chunks === 1 ? '' : 's'}{f.chunked ? '' : ' so far'} · {fileState(f, running)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {writesDiffer && (
         <p className="mt-2 text-xs text-gray-600">
           Submitted {job.chunks_submitted} · accepted {job.chunks_accepted} · stored {job.chunks_stored}
@@ -25387,6 +27410,8 @@ import JobList, { newestToOpen, useJobList } from '../components/JobList'
 
 // Statuses an ingest job never leaves; polling stops at any of them.
 const TERMINAL = ['completed', 'failed', 'partial', 'cancelled']
+// The wait before each status lookup, counted from the previous answer.
+const POLL_MS = 3000
 const ingestRunning = (j: { status: string }) => !TERMINAL.includes(j.status)
 const loadIngestJobs = () => api.listIngestJobs().then(r => r.jobs)
 
@@ -25449,22 +27474,34 @@ export default function ImportPage() {
     })
   }, [])
 
+  // Polls the job shown while it runs, on one chain: each lookup starts 3 s
+  // after the previous one answered, so two are never in flight together. The
+  // chain ends when its job finishes, another job is opened, an upload is
+  // accepted or the page unmounts; an answer that arrives after that changes
+  // nothing and schedules nothing, so a late answer, or one for a job no longer
+  // shown, never replaces a newer state (#316).
   useEffect(() => {
     if (!pollId) return
-    const interval = setInterval(async () => {
-      try {
-        const j = await api.getJobStatus(pollId)
+    let current = true
+    let timer: number | undefined
+    const poll = () => {
+      api.getJobStatus(pollId).then(j => {
+        if (!current) return
         setJob(j)
         setPollError('')
-        if (!ingestRunning(j)) {
-          clearInterval(interval)
-          jobs.reload()
-        }
-      } catch (e: unknown) {
+        if (ingestRunning(j)) timer = window.setTimeout(poll, POLL_MS)
+        else jobs.reload()
+      }, (e: unknown) => {
+        if (!current) return
         setPollError(`Could not check the import's progress: ${e instanceof Error ? e.message : String(e)}`)
-      }
-    }, 3000)
-    return () => clearInterval(interval)
+        timer = window.setTimeout(poll, POLL_MS)
+      })
+    }
+    timer = window.setTimeout(poll, POLL_MS)
+    return () => {
+      current = false
+      window.clearTimeout(timer)
+    }
     // jobs.reload is stable
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pollId])
@@ -27783,6 +29820,7 @@ export default function TransferPage() {
             <p className="text-gray-600">
               {exportJob.status === 'completed' ? 'Done.' :
                exportJob.status === 'failed' ? 'Failed.' :
+               exportJob.status === 'queued' ? 'Queued: waiting for another job on this collection to finish.' :
                `Writing… ${exportJob.chunks_written} chunks so far.`}
             </p>
             {exportJob.status === 'completed' && exportJob.filename && (
@@ -29255,6 +31293,9 @@ RAG_SKIP_SLOW=1 bash scripts/verify/stack.sh run    # skip LLM work, ~8 min, sta
 bash scripts/verify/stack.sh run 02 04              # only the named suites
 bash scripts/verify/stack.sh run --lan              # LAN mode, TLS on loopback only (#26)
 bash scripts/verify/stack.sh run --query-only       # query-only mode on a second instance (#670)
+bash scripts/verify/stack.sh run --external-ollama  # a native Ollama on this host (#673)
+bash scripts/verify/stack.sh run --external-ollama all  # every suite in external-Ollama mode (#954)
+RAG_VERIFY_OLLAMA_PORT=11435 bash scripts/verify/stack.sh run --external-ollama all  # a native Ollama on another port
 ```
 
 Exits non-zero if any check fails.
@@ -29373,8 +31414,9 @@ and 4 min 10 s in a full run (the Prepare case about 25 s), most of it the large
 26.5 min, which is why it uses `fixed` with the merge.
 
 `23_llm_split.sh` checks that each task uses its own LLM (#671): preparation and gold standard
-generation the build model, query the answer model. It runs only in a full run (`RAG_SKIP_SLOW`
-unset); every other check stays on one model. It ingests the fixtures' `policies.txt` into
+generation the build model, query the answer model. Its host test runs in every run but an
+external-Ollama one (below), and its model checks only in a full run (`RAG_SKIP_SLOW` unset or
+`0`); every other check stays on one model. In a full run it ingests the fixtures' `policies.txt` into
 `VfyLlmSplit`, then runs `llm_split.py` in the api container with `BUILD_LLM_MODEL=qwen2.5:0.5b`
 set for that process only, the answer model left as compose sets it, so neither the API nor the
 compose settings change. `llm_split.py` pulls `qwen2.5:0.5b` into the verify project's Ollama, then
@@ -29383,7 +31425,16 @@ prepares a short text (`preparation.prepare_document`, with the chat and model l
 one query (`rag_pipeline.run_query`) on the collection, recording the model Ollama reports in each
 chat reply. The checks: preparation and gold standard were answered only by `qwen2.5:0.5b`, query
 only by the answer model. Preparation writes to a temporary folder and the pair isn't stored; the
-small model is deleted from Ollama and the collection dropped at the end.
+small model is deleted from Ollama and the collection dropped at the end. The pull is tried again
+when Ollama answers with a 5xx, up to 3 attempts with waits of 5 s and 10 s; a pull that still
+fails, or fails another way, is one failed check, "the build model is pulled into the verify
+project's Ollama", with the model checks skipped, rather than a failure of each (#922).
+`../tests/test_llm_split.py` checks both on the host, in every run but an external-Ollama one.
+In external-Ollama mode (`RAG_VERIFY_EXTERNAL_OLLAMA=1`, #673) the suite skips before it touches
+the stack: that Ollama is the host's own, shared with other apps, and rag-docker never pulls or
+deletes a model in it. `llm_split.py` refuses there too (exit 2, before any request), in case it
+is run by hand. `test_verify_stack.py`'s `ExternalOllamaNoModelWritesTests` fails any suite that
+pulls, deletes, creates, copies or pushes a model, itself or through a helper, without that check.
 
 `24_query_only.sh` checks query-only mode (#670, SPECIFICATIONS.md §2.6 and §10.11). In every run:
 `query_only_config.py` resolves `docker-compose.yml` with and without `docker-compose.query-only.yml` through
@@ -29403,6 +31454,32 @@ routes (`403 QUERY_ONLY`), a Developer's delete (`FORBIDDEN`) and no session (`4
 End User's question with an answer and citations, and an export and the package list. The project is removed when
 the run ends. Two stacks never run at once, so Docker's memory holds one answer model.
 
+`25_weaviate_upgrade.sh` checks the Weaviate upgrade path (#805): data written by the previous Weaviate opens on
+the checkout's, and a restart after a Raft snapshot works on the upgraded data. Weaviate is bumped by hand, so a
+bump's full run includes it. It runs in full runs only (maintainer decision, 2026-11-26): a `RAG_SKIP_SLOW=1` run,
+CI's among them, skips it. It upgrades from `RAG_WEAVIATE_FROM` (a plain `X.Y.Z` tag) or, when that is unset, from
+the tag in `origin/main`'s `docker-compose.yml`, the last release, read with `git show` and never fetched; it
+upgrades to the tag of the checkout's resolved configuration. A tag that isn't `X.Y.Z`, an unreadable `origin/main`
+with no `RAG_WEAVIATE_FROM`, or a previous tag newer than the checkout's is one failed check and nothing is started.
+When both tags are the same, as while `main` and `develop` pin one version, every step still runs on that version.
+It runs only on the verify project as `stack.sh` sets it up (the condition of removing its volumes, #465); anywhere
+else it fails with the reason and creates nothing. `weaviate_upgrade.py` then, on the host, creates a throwaway
+container, volume and `--internal` network named `rag-verify-wvup-<hex>` and labelled
+`com.docker.compose.project=rag-verify` and `rag-verify.check=weaviate-upgrade`, publishes nothing, and runs the
+previous tag (pulled if missing) on the fresh volume with the `weaviate` service's environment from the resolved
+configuration, except `RAFT_SNAPSHOT_THRESHOLD=8` and `RAFT_SNAPSHOT_INTERVAL=2`. From one-off containers of the
+verify project's api image on that network, with the API's own `weaviate-client`, it creates `VfyUpgrade` as the
+API creates a collection (its properties, `text2vec-ollama`, HNSW with cosine distance) and writes 12 objects with
+explicit vectors, so no model is called. It reads back the schema (class, properties, vectorizer, index type and
+distance), the count, every object with its vector, and a nearVector query's ids, order and distances; stops the
+container (60 s grace); starts the checkout's tag on the same volume; checks `/v1/meta`'s version and the same
+read-back; creates and deletes 12 throwaway collections and waits up to 180 s for a new Raft snapshot (a
+`meta.json` under `snapshots` in the volume); restarts and checks the read-back again and that the throwaway
+collections are gone. Each start must be ready within 300 s. The first failure ends the steps, with the container's
+state and last log lines, or the volume's `raft` listing; the container, volume and network are removed at the end
+in every case, and `stack.sh down` removes anything a killed run leaves. It removes no image: the previous tag may
+be the one the live stack runs.
+
 ## Entry point and verify project
 
 `stack.sh` runs everything on compose project `rag-verify`, a disposable copy of
@@ -29413,8 +31490,8 @@ against" below).
 
 | Command | What it does |
 |---|---|
-| `stack.sh run [--checkout DIR] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only] [suite ...]` | `up`, then that checkout's `all.sh` (only the named suites, if given; `RAG_SKIP_SLOW` and `RAG_ALLOW_RESTART` pass through), then `down`, always, even on failure or Ctrl-C. Exits with `all.sh`'s status, or 2 if the project didn't come up. |
-| `stack.sh up [--checkout DIR] [--pull] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only]` | Brings the project up and leaves it running, then prints the `export` lines that point `docker compose` and the suites at it. `--pull` pulls newer base images for the build. `--telemetry` brings it up in the same telemetry configuration as `run --telemetry` (see "Optional Collector acceptance") and also prints `COMPOSE_PROFILES`, `RAG_VERIFY_HARNESS`, `RAG_VERIFY_CHECKOUT`, `RAG_VERIFY_OTEL_ENABLED` and `RAG_VERIFY_TELEMETRY_PIN`. `--telemetry-pin FILE` supplies a reviewed collector pin (see "Evaluating a collector pin change"). |
+| `stack.sh run [--checkout DIR] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama] [suite ...]` | `up`, then that checkout's `all.sh` (only the named suites, if given; `RAG_SKIP_SLOW` and `RAG_ALLOW_RESTART` pass through), then `down`, always, even on failure or Ctrl-C. With `--external-ollama`, no suite names runs `26_external_ollama` only and the one name `all` runs every suite (#954); `all` is refused anywhere else. Exits with `all.sh`'s status, or 2 if the project didn't come up. |
+| `stack.sh up [--checkout DIR] [--pull] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama]` | Brings the project up and leaves it running, then prints the `export` lines that point `docker compose` and the suites at it. `--pull` pulls newer base images for the build. `--telemetry` brings it up in the same telemetry configuration as `run --telemetry` (see "Optional Collector acceptance") and also prints `COMPOSE_PROFILES`, `RAG_VERIFY_HARNESS`, `RAG_VERIFY_CHECKOUT`, `RAG_VERIFY_OTEL_ENABLED` and `RAG_VERIFY_TELEMETRY_PIN`. `--telemetry-pin FILE` supplies a reviewed collector pin (see "Evaluating a collector pin change"). `--external-ollama` also prints `RAG_VERIFY_OLLAMA_PORT`, the native Ollama's port (#954). |
 | `stack.sh down` | Removes the project: its containers, network, volumes, images and exports folder. |
 | `stack.sh query-only-mode --package NAME [--checkout DIR]` | Only for `24_query_only.sh`, under the inherited lock of a `run --query-only` (#670): keeps package NAME aside, removes the project's containers, network and volumes (not its images or the model copy), puts the package back alone in an empty exports folder, and starts the project again from the checkout's `docker-compose.query-only.yml`, after the configuration check and without a build, as a second instance on another machine would be. |
 
@@ -29565,13 +31642,73 @@ configuration check and both refusals, with Docker replaced by a stub, so it
 needs no stack. Two of its tests read `docker-compose.yml` with PyYAML, so they
 need PyYAML on the host; without it they are skipped.
 
+`26_external_ollama.sh` checks external-Ollama mode (#673, SPECIFICATIONS.md §2.7 and §10.12). In every run
+`../tests/test_external_ollama.py` runs in the API image with no network (the settings, the request bodies in both
+modes and the embedding endpoint (`/api/embed` only, #936), the tag-exact check, `/health/details`, the start-up lines, import and export,
+`python -m ollama_check`, the overlay and `install-offline.sh --external-ollama`). The rest needs
+`stack.sh run --external-ollama`, which runs this suite alone, on a host whose native Ollama is set up as the main
+README's "External Ollama (native)" says, with its models already pulled: `stack.sh` first runs
+`scripts/check-external-ollama.sh --host-only --port <port>` from the harness (Ollama listening only on loopback, or on
+Linux the `docker0` address; a warning fails the run) and asks the host's Ollama for `/api/version`, before any Docker
+command;
+it never installs Ollama or pulls a model, and the model copy isn't used. The guard then allows `extra_hosts` and a
+network alias only on the `ollama-relay` (#966), exactly as the overlay sets them (`nginx:1.29-alpine`,
+`host.docker.internal` at `host-gateway`, the alias `ollama` on `rag-internal`), none on api and weaviate, and refuses
+a configuration that still has an ollama service. The relay is the name `ollama` inside the project: Ollama on
+loopback refuses `Host: ollama`, so it forwards rag-docker's calls (`/api/chat`, `/api/embed`, `/api/tags`,
+`/api/version`, `/api/ps`) to the host as `host.docker.internal` and refuses any other path, model management
+included, with 403 (#972). The suite
+checks that no ollama service runs and the relay does, that api and weaviate resolve `ollama` to the relay alone
+(a contained `ollama` container left running would answer to it too, #966), that the relay passes `/api/version`,
+`/api/tags` and `/api/ps` and answers other paths (`/`, `/api/embeddings`, `/api/show`, model management) with its
+own 403 (#972), `python -m ollama_check` in the api
+container, `/health/details` (the version, memory `external`, `ollama_loaded`), an ingest (Weaviate embeds through the host's Ollama), the refused export with
+models and an export without them imported back, a reindex, and outside `RAG_SKIP_SLOW=1` `hnsw` and `semantic`
+questions with citations. Its first real run is the tests reviewer's: the fix agent ran only host tests.
+
+The native Ollama's port is `RAG_VERIFY_OLLAMA_PORT` (#954), default 11434, read only with `--external-ollama`: a port
+number from 1 to 65535, other than 8080 and the verify project's own `RAG_VERIFY_PORT`, or the run stops before any
+Docker command. `stack.sh run --external-ollama all` needs it set, to a port other than 11434, the shared native
+Ollama that verify runs must not use (#959); `up` and a run with no or named suites keep the default. It reaches the
+listener check (`--port`), the `/api/version` probe and, through the harness overlay
+`docker-compose.external-ollama.verify.yml` loaded last, the api's `OLLAMA_PORT`, weaviate's
+`TEXT2VEC_OLLAMA_APIENDPOINT` and the relay's `OLLAMA_RELAY_PORT` (it listens on and forwards to that port): without
+the overlay the containers would reach port 11434 whatever the setting. That lets a test-only native Ollama on its own port serve
+verify runs while the shared one on 11434 is left alone. `up --external-ollama` prints the setting with its other
+`export` lines; the overlay refuses to resolve without it. `stack.sh run --external-ollama all` runs every suite in
+external-Ollama mode. The checks that need the ollama container skip there, each with an "external-Ollama mode:"
+reason, and the before-release container run covers them: `01_infrastructure`'s exact service inventory (and its
+repeats after the opt-in restarts; suite 26 checks that no ollama service runs), `05_transfer`'s E30 mismatch exports
+(they ask for models, which external mode refuses first), its #452 install-then-report check (no ollama container
+mounts the model copy), its `model_integrity.py` check and its E26/E27 models-on-import block (the api mounts no model
+store), and all of `23_llm_split`. `01_infrastructure`'s two checks of the default-mode memory report (the 12.0 GB
+recommended minimum, and the status against the allocation) skip there too, since `/health/details` reports memory
+`external` with no allocation or recommendation (#673): the suite checks that external report in their place, and its
+override checks still run, with the allocation taken from the API container's own report (#981). The rest of each
+suite runs.
+
+How the project's evaluations use it (#954, CLAUDE.md "Verification"): the rag-pr-review tests reviewer's per-PR
+full run is `RAG_VERIFY_OLLAMA_PORT=11500 stack.sh run --external-ollama all`, against a test-only native Ollama on
+127.0.0.1:11500 with its own model folder, never the shared one on 11434. A PR that changes anything under `ollama/`,
+a `docker-compose*.yml` file, `install-offline.sh`, `package-offline.sh`, `api/services/model_bundle.py`,
+`api/services/ollama_startup.py`, `proxy/ollama-relay.conf.template` (the relay's config, the only thing that keeps an
+external-Ollama run on the test-only Ollama, #972) or a check that skips in external-Ollama mode (above) gets a
+container-mode full run instead, and so does every cross-repository PR, whatever it changes (#1001), and any PR in
+doubt. One full container-mode `stack.sh run` on the `develop` → `main` release PR's head before each release, again
+if that head moves, covers the skipped checks and the LLM checks CI skips. The trial on macOS (develop bc29b49) took
+65m49s in external-Ollama mode with every suite passing, against 73m11s for #949's container-mode run.
+
 ## Continuous integration
 
 `.github/workflows/verify.yml` runs the suite on GitHub Actions for every pull
 request to `develop` or `main` (#24), on `ubuntu-latest`, with `RAG_SKIP_SLOW=1`.
 It uses the same verify project as a local run and never sets
 `RAG_VERIFY_LIVE`; nothing in it changes the refusals above. The badge at the
-top of the main `README.md` shows its result on `develop`.
+top of the main `README.md` shows its result on `develop`. A second job,
+`external-ollama` (#673), installs the pinned native Ollama (v0.40.18) from its
+release's install script, checked by sha256, binds it to the `docker0` address,
+pulls the models (cached by release and names) and runs
+`stack.sh up --external-ollama` and suite 26 with `RAG_SKIP_SLOW=1`.
 
 - **Up, suites, logs, down.** `stack.sh run` removes the project before its
   logs could be saved, so the workflow takes the `up` route: `stack.sh up`
@@ -29611,7 +31748,13 @@ With API dependencies installed, run
 retrieval save contention, unique temporary paths, first-save directory races,
 failed serialization/create/write/close/replace preservation, and the folder
 fsync after the replacement, including import publication and a failed folder
-fsync (#445). The test also
+fsync (#445). It also checks (#488) that the temporary file is fsynced before the
+replacement and that a failed fsync of it keeps the old value; that the startup
+sweep removes only the `.<name>.json.<8 random>.tmp` files of interrupted saves (a
+link without following it), keeps the saved settings, look-alike names and
+sub-folders, logs and keeps one it can't remove and doesn't create a missing
+folder; and that a real lifespan run (in a child process, backend sweeps mocked)
+removes them in both `ingest_configs/` and `retrieval_configs/`. The test also
 checks affected embedded sources against `IMPLEMENTATION.md`. It uses disposable
 directories and does not connect to Weaviate or Ollama.
 
@@ -29631,9 +31774,9 @@ Run `python3 scripts/tests/test_session_implementation.py` from the repository r
 
 Suite 05 also runs `scripts/tests/test_batch_implementation.py` on the host (Python and bash).
 
-`05_transfer.sh` registers the ten controlled regressions (`test_session_import.py`, `test_source_index_boundary.py`, `test_export_snapshot.py`, `test_retrieval_import.py`, `test_import_embedding.py`, `test_import_guard.py`, `test_batch_recovery.py`, `test_package_listing.py`, `test_export_encryption.py` and `test_package_download.py`) and the source-contract check, so `all.sh` runs them. Its E23 live checks use digest-valid synthetic packages to verify malformed metadata is refused before replacement and valid metadata is restored on rename. The retained-source boundary group checks import refusal before backend/model work, valid digest identity, and export refusal of unsafe paths and links. It also checks (#509) that export writes a `null` `source_sha256` for a chunk whose retained blob is missing on disk, and that import check 3a refuses a chunk whose non-null `source_sha256` isn't a digest of the package's source index (with or without `sources/`) as `PACKAGE_CORRUPT`, `detail` `{"file": "chunks.jsonl", "line": n}`, before the embedding check and any backend work.
+`05_transfer.sh` registers the ten controlled regressions (`test_session_import.py`, `test_source_index_boundary.py`, `test_export_snapshot.py`, `test_retrieval_import.py`, `test_import_embedding.py`, `test_import_guard.py`, `test_batch_recovery.py`, `test_package_listing.py`, `test_export_encryption.py` and `test_package_download.py`) and the source-contract check, so `all.sh` runs them. Its E23 live checks use digest-valid synthetic packages to verify malformed metadata is refused before replacement and valid metadata is restored on rename. The retained-source boundary group checks import refusal before backend/model work, valid digest identity, and export refusal of unsafe paths and links. It also checks (#509) that export writes a `null` `source_sha256` for a chunk whose retained blob is missing on disk, and that import check 3a refuses a chunk whose non-null `source_sha256` isn't a digest of the package's source index (with or without `sources/`) as `PACKAGE_CORRUPT`, `detail` `{"file": "chunks.jsonl", "line": n}`, before the embedding check and any backend work. Since #520 it checks that a name the index lists under two digests, one of them missing on disk, exports `null` for its chunks and its parts while a unique name still links; that check 3a refuses a `chunks.jsonl` line that isn't valid JSON, naming its line, and leaves blank lines and non-object records to the insert-time checks; and that bad ingest settings (check 4c) are still refused when the chunks resolve, while a package failing both names `chunks.jsonl`, before models or any backend call.
 
-`scripts/tests/test_export_snapshot.py` (#509, API container) drives `exporter._run` with the real `packager.build` and retained-source store and a mocked Weaviate backend whose iterator reads the stored chunks one at a time. A re-ingest that tries to commit new chunks and a new `doc.txt` source after the first chunk is streamed waits for the export: the package holds the old chunk text and the old source bytes and index, every chunk's `source_sha256` names a blob in `sources/`, and the re-ingest lands after the build. During an export, gold-standard generation preparation answers `COLLECTION_BUSY` (409) and a guarded chunk insert waits; an export started while another writer holds the guard reads `queued` until it is released; and the guard is free again after an export that succeeds, is refused (`PackageError`), fails or is cancelled. An export whose build is cancelled, or ended by another non-`Exception`, reads `failed` with an `error` naming the exception and saying it was cancelled, and the exception still propagates (#521). Orderings use events and the guard's waiter count. On the code before #509 the re-ingest, generation, insert, queued and guard-held checks fail; on the code before #521 the cancelled-status checks fail.
+`scripts/tests/test_export_snapshot.py` (#509, API container) drives `exporter._run` with the real `packager.build` and retained-source store and a mocked Weaviate backend whose iterator reads the stored chunks one at a time. A re-ingest that tries to commit new chunks and a new `doc.txt` source after the first chunk is streamed waits for the export: the package holds the old chunk text and the old source bytes and index, every chunk's `source_sha256` names a blob in `sources/`, and the re-ingest lands after the build. During an export, gold-standard generation preparation answers `COLLECTION_BUSY` (409) and a guarded chunk insert waits; an export started while another writer holds the guard reads `queued` until it is released; and the guard is free again after an export that succeeds, is refused (`PackageError`), fails or is cancelled. An export whose build is cancelled, or ended by another non-`Exception`, reads `failed` with an `error` naming the exception and saying it was cancelled, and the exception still propagates (#521). Such an export also frees its one-export slot and its delete registration, and the registration has ended when the status turns terminal (#529). Orderings use events and the guard's waiter count. On the code before #509 the re-ingest, generation, insert, queued and guard-held checks fail; on the code before #521 the cancelled-status checks fail. Since #520 it also checks that an export blocks only its own collection, so its first-character alias is refused busy and another collection's writer goes ahead; that a replace-import started mid-export waits on the guard and reaches its conflict (existence) check only after the build; and that a query (`rag_pipeline.run_query`, Ollama mocked) completes during the export.
 
 `scripts/tests/test_session_import.py` exercises the real package reader and
 evaluation persistence with disposable fixtures. Model and database mutation
@@ -29668,7 +31811,13 @@ regressions. Its `IngestImportTests` do the same for `ingest_config.json`
 (E35, #510): malformed ingest settings are refused `PACKAGE_CORRUPT` in every
 conflict mode before any live change, and valid ones, including chunk sizes from
 before the #53 bounds, are restored from the checked snapshot and read back
-through `GET /ingest/config`. Run it with the same API dependencies as the session import test.
+through `GET /ingest/config`. They also check (#518) that `chunk_size` 1 and
+`min_chunk_size` 0 are accepted, that a symlinked `ingest_config.json` is refused,
+and that the retrieval-settings check runs before the ingest-settings one; and
+(E52, #515) that an export refuses invalid saved ingest settings before any chunk
+is read, naming the failing field and the Chunking Configuration page, packages
+valid ones as validated, pre-#53 sizes unchanged, and leaves out a file that isn't
+JSON. Run it with the same API dependencies as the session import test.
 `05_transfer.sh` registers it and `retrieval_settings.py` (E28), which submits
 15 malformed settings imports across abort/rename/replace and verifies live
 collection counts and saved settings are unchanged. The normal rename import
@@ -29676,7 +31825,13 @@ also checks all saved retrieval fields round-trip. `legacy_retrieval.py` (E28,
 #184) writes a legacy `ef` and other invalid saved settings into the API
 container, then checks through the real API that a legacy `ef` exports and
 imports as `null` with a warning or note, and that other invalid saved settings
-fail the export early with an actionable error and publish nothing. Crafted
+fail the export early with an actionable error and publish nothing.
+`ingest_settings_export.py` (E52, #919) does the same for saved ingest settings: it
+writes a saved file that isn't a JSON object, one with a wrong-typed `chunk_size` and
+one with an invalid `chunk_size` into the API container, and checks through the real
+export job that each export fails with an error naming the collection, the field and
+the Chunking Configuration page, publishes nothing and leaves the saved file as it
+was written (#932); it restores the saved file afterwards. Crafted
 packages are written under a `.part` name and renamed into place, because on
 Docker Desktop the API can read a freshly written bind-mounted file as empty. Controlled tests complement,
 and do not replace, this live acceptance.
@@ -29690,10 +31845,14 @@ top-level directories, and a package with no manifest, a manifest that isn't JSO
 `package_format` (`PACKAGE_FORMAT_UNSUPPORTED`). It also checks that a member with a `..`
 component that resolves inside the package, whether or not it names a folder outside the work
 directory, is refused `PACKAGE_UNREADABLE` for a `.tar.gz` and a `.tar.gz.age` package without
-any of its folders being made, and that dots within a component are allowed (#597). Through
-`importer._run`, with Weaviate and the
-model checks mocked, a digest-valid package naming a collection Weaviate can't use is
-`PACKAGE_FORMAT_UNSUPPORTED` before any lookup, and one with a `chunks.jsonl` line that isn't
+any of its folders being made, and that dots within a component are allowed (#597). A
+directory member with a `..` component (`TOP/d1/../d2`, `TOP/d1/..`) is refused the same way,
+and a member with an absolute name that leads into the work directory is refused
+`PACKAGE_UNREADABLE` and not written, while one outside it keeps the outside-path message
+(#911). Through `importer._run`, with Weaviate and the model checks mocked, the #597 case
+fails `PACKAGE_UNREADABLE` for both package kinds and leaves no `evil` folder in the upload
+directory and no work directory; a digest-valid package naming a collection Weaviate can't use
+is `PACKAGE_FORMAT_UNSUPPORTED` before any lookup, and one with a `chunks.jsonl` line that isn't
 JSON, a bad UUID, properties that aren't an object, a missing or short vector, or a chunk count
 above or below the manifest's is `PACKAGE_CORRUPT` before any collection is created, with
 `abort` and `rename`. `scripts/tests/test_package_limits.py` (API container, with caps of
@@ -29702,12 +31861,20 @@ checks that a `.tar.gz` and a `.tar.gz.age` package exactly at each cap open, an
 or one byte over is refused `PACKAGE_TOO_MANY_MEMBERS` or `PACKAGE_TOO_LARGE` with the exact
 message and `detail`; a negative-size entry before an over-cap file is refused
 `PACKAGE_UNREADABLE`; a sparse file in each of the four formats (old GNU `S`, PAX 0.0, 0.1,
-1.0) is refused `PACKAGE_UNREADABLE`; folders implied by a file's path count as entries
-(at the cap it opens, one folder over is refused `PACKAGE_TOO_MANY_MEMBERS`), while a name with
-a `..` component is refused `PACKAGE_UNREADABLE` before its folders are counted and a folder with
-its own entry counts once; a `.tar.gz` refusal extracts nothing and reads no header past the refusing
-entry, a `.tar.gz.age` refusal leaves at most the cap's bytes, and through `importer._run` each
-refusal fails the job with no collection created and no work directory left. The suite then
+1.0) is refused `PACKAGE_UNREADABLE`, and so is a negative size from a PAX `size` record on a
+directory (on a regular file the file after it is never extracted); folders implied by a file's
+or a directory's path count as entries (at the cap it opens, one folder over is refused
+`PACKAGE_TOO_MANY_MEMBERS`), `.` and empty path parts aren't folders, while a name with a `..`
+component, `../<work dir>/…` included, or an absolute name that leads into the work directory
+(#911), is refused `PACKAGE_UNREADABLE` before its folders are counted; a folder counts once, whether its own entry comes before or after a file inside it and
+for a name like `d/.`, while a repeated directory entry counts each time (#599); the checks run
+in §6.2's order (count, check, folders, size); a path needing more folders at once than the
+recursion limit allows is refused `PACKAGE_UNREADABLE`, not `IMPORT_FAILED` (#599); a `.tar.gz`
+refusal extracts nothing and reads no header past the refusing entry, a `.tar.gz.age` refusal
+leaves at most the cap's bytes, and through `importer._run` each refusal, for both package kinds,
+fails the job with no collection created and no work directory left, a `.tar.gz.age` refused
+after members were extracted included. It also checks the code defaults (16 GiB, 100,000) and
+that a cap below 1 stops the settings (#599). The suite then
 checks that `docker-compose.yml`'s values (16 GiB, 100,000) reach the API.
 `scripts/tests/test_transfer_paths.py` (API container, through the app)
 checks that a missing, `null` or unknown `on_conflict` is 422 `INVALID_PARAMETER`, a second
@@ -29736,7 +31903,12 @@ the cleanup with `Directory not empty` (#696). The excluded files are planted un
 in a real checkout, so the tests show `git archive` leaves them out, a top-level
 `.env.<suffix>` such as `.env.local` included (SPECIFICATIONS.md section 11.2 excludes
 `.env*`). Its
-`install-offline.sh` wait test records that the wait counts running services, not healthy ones.
+`install-offline.sh` wait test checks that the wait counts running services (compose has
+already waited for the healthchecked ones) and that the script fails, naming how many are
+running, when one is still missing after 60 polls (#490). It also runs
+`transfer_packages.py` on small packages of its own: an absolute name, a `..`, a symbolic or a
+hard link is refused with nothing written, on every Python, and a safe package is damaged
+(#490).
 
 The live checks: unknown job ids, `on_conflict` 422s, `GET /packages` with a junk
 `ragpkg-*.tar.gz`, seventeen crafted copies of the suite's package written by
@@ -29771,9 +31943,18 @@ frees the original. With the target created at the start of the build, as Weavia
 does, a second `abort`, `rename` or `replace` import is still refused
 `IMPORT_IN_PROGRESS`, so the claim is checked to come before the existence check; a
 refused job's `POST /import` answers 202 and registers nothing against the
-collection; a target is free again after its import fails; and a start whose first
-job record can't be stored releases the package name. `05_transfer.sh` runs it in
-the verify project's API container.
+collection; a target is free again after its import fails; a refused import leaves
+the claim with its holder, so a third import of the target is refused too; the claim
+comes before the `COLLECTION_DELETING` check; a refused import never reaches model
+installation, the target stays claimed while its holder installs models, and a
+target is free again after a failed model installation (#492); a start whose
+first job record can't be stored releases the package name; and an import whose task
+is cancelled before its worker runs frees the package name, then reads `failed`
+`IMPORT_FAILED` with the cancelled message and logs a warning, a worker that starts late
+runs nothing, and one that started is left to settle its own job (#871); one whose task
+fails before its worker runs frees the package name, then reads `failed` `IMPORT_FAILED`
+with the error's own type and message, logged with its traceback (#932). `05_transfer.sh` runs it
+in the verify project's API container.
 
 `scripts/tests/test_ingest_errors.py` (#290) checks that damaged or unreadable ZIPs are
 refused as a whole with readable 400s naming their unreadable members (truncated archive,
@@ -29820,24 +32001,33 @@ the one that tells off-loop from on-loop work). Cases there that use a large mem
 repeated byte only to reach the total store it uncompressed, so the ratio cap (#28) doesn't
 refuse it first.
 
-`scripts/tests/test_zip_limits.py` (#28) checks the member-count and compression-ratio caps
-with a member cap of 20 set through `MAX_ZIP_MEMBERS` (`02_ingest.sh` passes it to the
-container; the test sets it when absent): the settings and their 5,000 and 200 defaults, 20
-entries accepted and 21 refused before any member is read, folders, unsupported files, macOS
-metadata and members leaving the archive all counted, the count per ZIP and winning over
-damage, 5,001 entries refused at the default; the ratio rule (under 1 MiB exempt, exactly the
-ratio accepted), a declared ratio refused before anything is read, a stored member and gzip
-output not counted toward the ratio, a member refused while read within a block of passing the
-ratio, the expansion cap winning over the ratio and the ratio over an earlier unreadable member;
-the count winning over the declared total, and the total over the ratio while a member is read
-(#534); members whose path leaves the archive validated (a corrupt one refuses the ZIP, an
-encrypted one makes it `ARCHIVE_UNSUPPORTED`), counted, never staged and listed in `skipped`;
-and `detail.members` bounded to the ten members the message names, with `members_omitted`
-(0 at exactly ten). `02_ingest.sh` runs it in the API container, checks
-that the API takes `MAX_ZIP_MEMBERS` 5,000 and `MAX_ZIP_MEMBER_RATIO` 200 from
-`docker-compose.yml`, then sends `zip_many_members.zip` (5,001 entries) and
-`zip_high_ratio.zip` (2 MiB of zeros, Deflate) through the proxy and checks each is refused
-with `ARCHIVE_TOO_MANY_MEMBERS` or `ARCHIVE_RATIO_TOO_HIGH` and the exact message and `detail`.
+`scripts/tests/test_zip_limits.py` (#28) checks the member-count and compression-ratio caps with
+a member cap of 20 set through `MAX_ZIP_MEMBERS` (`02_ingest.sh` passes it to the container; the
+test sets it when absent): the settings and their 5,000 and 200 defaults, 20 entries accepted
+and 21 refused before any member is read, folders, unsupported files, macOS metadata and members
+leaving the archive all counted, the count per ZIP and winning over damage, 5,001 entries
+refused at the default; the count the ZIP declares in its end-of-central-directory record (after
+an archive comment, or in the ZIP64 record) refused before zipfile opens it, and winning over a
+damaged central directory, a missing record still `ARCHIVE_UNREADABLE`, and the record reader's
+results, zipfile's own ZIP64 output and `stage_uploads` included (#928); the central directory's
+own headers counted where zipfile reads them (after an archive comment, in the ZIP64 layout,
+with data prepended, folders, extra fields and member comments) and only until they pass the
+cap, so a record that understates the count is refused before zipfile opens it, 2,000 entries
+declaring one stopping at the 21st header and 20 declaring one accepted, a directory starting
+before the file and a broken ZIP64 record refused `ARCHIVE_UNREADABLE` before zipfile opens it,
+and a damaged header within the cap left to zipfile (#947); the ratio rule (under 1 MiB exempt,
+exactly the ratio accepted), a declared ratio refused before anything is read, a stored member
+and gzip output not counted toward the ratio, a member refused while read within a block of
+passing the ratio, the expansion cap winning over the ratio and the ratio over an earlier
+unreadable member; the count winning over the declared total, and the total over the ratio while
+a member is read (#534); members whose path leaves the archive validated (a corrupt one refuses
+the ZIP, an encrypted one makes it `ARCHIVE_UNSUPPORTED`), counted, never staged and listed in
+`skipped`; and `detail.members` bounded to the ten members the message names, with
+`members_omitted` (0 at exactly ten). `02_ingest.sh` runs it in the API container, checks that
+the API takes `MAX_ZIP_MEMBERS` 5,000 and `MAX_ZIP_MEMBER_RATIO` 200 from `docker-compose.yml`,
+then sends `zip_many_members.zip` (5,001 entries) and `zip_high_ratio.zip` (2 MiB of zeros,
+Deflate) through the proxy and checks each is refused with `ARCHIVE_TOO_MANY_MEMBERS` or
+`ARCHIVE_RATIO_TOO_HIGH` and the exact message and `detail`.
 
 `scripts/tests/test_json_ingest.py` (#295) checks that ordinary JSON becomes readable
 `key: value` text: dotted and indexed paths, scalar arrays on one line, file key order,
@@ -29875,8 +32065,9 @@ the line ending nor line 1's byte-order mark (#314): it is checked at and one pa
 with `\n` and `\r\n` endings, with and without the mark, and a CRLF file gives the same
 errors as an LF one. Lines 1 to 5 bytes over the limit, at the edge of the read window, fail
 on their own line with `\n`, `\r\n` or no ending, with and without the mark. The
-1,000,000-line cap (#314) is checked at and one past its edge, with
-blank lines and lines with no text counting, and reading stops at the line past it. Gzip: the
+10,000,000-line cap (#314, #312) is checked at and one past its edge, with
+blank lines and lines with no text counting, and reading stops at the line past it; a
+`.json` file still keeps at most 1,000,000 records. Gzip: the
 same text as plain, the `was decompressed, but` prefix (line, line-limit, text-limit and cap
 errors), corrupt, truncated and over-size data. It also checks `source_type` `jsonl`, a job
 that stores nothing for a bad file beside a good one, job-level outcomes (#314: empty files
@@ -29885,8 +32076,50 @@ fails and stores nothing, `context_aware` keeps one chunk per record), and rechu
 retained `.jsonl.gz`. `02_ingest.sh` runs it in the API container, then ingests a direct
 `records.jsonl` and `records.jsonl.gz` through the proxy and reads their records back, checks
 that `bad.jsonl` (malformed line 2) fails naming the line and stores nothing, and that
-`jsonl_many_records.jsonl.gz` (1,000,001 `{}` lines, a few KB gzipped) fails with the
-record-cap message and stores nothing.
+`jsonl_many_records.jsonl.gz` (10,000,001 `{}` lines, about 30 KB gzipped) fails with the
+line-cap message and stores nothing.
+
+`scripts/tests/test_large_corpus.py` (#312) checks, with Weaviate mocked, that retention
+hashes and copies a file passed by path in blocks (its digest, size and bytes, a traced peak
+that doesn't grow with the file, replace, a file that changes while it is copied
+publishing nothing, and a `str` refused with `TypeError`, writing nothing (#893)), that a
+48 MiB retained original goes through export and the import's source restore byte for byte
+in bounded memory, that the re-chunk reader gives the chunks a
+re-chunk gave, reads a later file only when its part is asked for, keeps a flat traced peak
+over 10 and 40 files, refuses a missing blob before reading anything and keeps its messages,
+and that `chunks_total` follows staging. `02_ingest.sh` runs it in the API image; in full runs
+it then ingests a `.jsonl.gz` of 9,000,005 lines (576 MB decompressed, about 1.7 MB gzipped)
+through the proxy, checks its retained original byte for byte in the API container,
+re-chunks it (`chunks_total` = `chunks_written` = the collection's count) and replaces it with
+a smaller file (`chunks_replaced` is the re-chunk's count; the index lists only the new
+original, the large blob removed). That is #690's acceptance (a re-chunk of a collection larger
+than the API container's memory budget completes) shown by proxy, not a memory-limit test: the
+bound comes from the traced-memory tests above (the re-chunk reader's traced peak doesn't grow
+with the number of files), while the full-run corpus is 576 MB decompressed but almost all `{}`
+padding, so its re-chunk holds little text, and the API container has no memory limit in
+`docker-compose.yml`.
+
+`scripts/tests/test_ingest_estimate.py` (#614) checks, with Weaviate mocked and the rate file
+in a temporary upload folder, the ingest time estimate: the rate (characters over seconds of
+the last 20 stored parts, weighted by size) saved and read back after a restart, a malformed
+file read as no rate and replaced, ignored and unsaved measurements, the file named outside
+the startup sweep's prefixes with the older `ingest-rate.json` read until it exists, and a
+failed save logged once (#896); the time left a job status computes (none before a measurement,
+a countdown inside the part being stored never below 0, a failed file's 0, the "at least" flag
+for files not reached, a file still being parsed (#896) and split files with more parts,
+nothing for a job that isn't running, old records); and the per-file progress the job loop
+records for a whole file, a split file (chunked only after its last part, one measurement a
+part), a failed store (not a measurement), a file failing before any chunks (also as the last
+file), a one-file job read before its first part (#896), and the cap on entries. `02_ingest.sh`
+runs it in the API image with no network. On the stack, `02_ingest.sh` then checks that the
+six-type job's finished status lists each file's chunk and character counts, all stored, with
+no rate or time left, and that the real store left valid measurements in the API's
+`UPLOAD_DIR/embedding-rate.json`.
+`browser/ui_criteria.js` (suite 06) stubs job responses to check the Import page's progress
+panel: "No estimate yet" before a measurement, the rate and "About ... left" ("Under a minute
+left" without "about", #896), "At least ... left" for files not chunked yet and for a split
+file with more parts, and a finished job's per-file counts (failed, done, earlier files not
+shown) with no estimate.
 `browser/ui_criteria.js` (suite 06) checks that the Import page's file picker accepts
 `.jsonl` and `.jsonl.gz` and that its hint names JSONL.
 
@@ -29940,7 +32173,9 @@ times; the Engineer sees both; the Developer's export and import are listed for 
 Engineer, not the key. `browser/ui_criteria.js` (suite 06) checks the pages' Running and recent
 jobs lists: a real ingest found again after leaving the Import page, then stubbed lists for a
 running ingest, generation and export that open by themselves, survive leaving the page and show
-their result, row switching, one job per Transfer panel, and the Engineer's owner column.
+their result, row switching, one job per Transfer panel, the Import page's late poll answers
+(#316: two answers in reverse order, a stale failure after success, a change of job and leaving
+the page, each with a lookup held in flight), and the Engineer's owner column.
 
 `scripts/tests/test_jobstore.py` (#23) checks the job store that keeps ingest, export, import
 and tune job records across an API restart: an unbound store (no lifespan) is a plain dict
@@ -29962,6 +32197,18 @@ exports of other collections never wait. The wait is bounded (#338): past it, th
 start gives up holding nothing and the route answers `409 EXPORT_STARTING` with no job id.
 The bound counts once, from the second start's first wait: when the first start's write fails
 and another start takes the slot, waiting again on that one doesn't restart it (#347).
+An export task cancelled before its worker starts frees the collection's export slot and its
+delete registration, then reads `failed` with the cancelled message and `error_code` `null`;
+cancelled before its first step, it keeps no bookkeeping, and one cancelled once its worker
+waits in the executor keeps an `_abandoned` entry, so a worker that starts late does nothing
+(#926). One whose task fails before its worker starts is settled the same way, with the error's
+own type and message, logged with its traceback (#926); one whose worker has started is left
+to the worker, and one that ends normally leaves no bookkeeping behind (#529). Two rare cases
+still leave an `_abandoned` entry that no worker comes to clear (documented, not fixed, #926): a task that
+had run its first step whose queued executor item is cancelled before a thread takes it, and
+one whose `to_thread` call itself raises (as at executor shutdown). An error that escapes the ingest worker is saved with the `failed` status, and a
+cancellation that escapes it is named in `errors` and reads `partial` when files completed,
+otherwise `failed` (#529).
 `02_ingest.sh` runs it in the API container. With
 `RAG_ALLOW_RESTART=1`, `02_ingest.sh` also restarts the API
 (`docker compose restart --timeout 0 api`) while two uploads are part-way and checks that a
@@ -29986,7 +32233,9 @@ anything in a sub-folder are kept. A symlink is never followed, at the top or in
 removed directory, and sizes don't count what links point at. A failed removal is logged and
 not reported as removed, and a missing exports folder is not created. A real lifespan run in a
 child process removes both kinds and logs them by name and size. A second one, whose export
-sweep fails, logs the error and still starts, with the ingest staging removed (#423).
+sweep fails, logs the error and still starts, with the ingest staging removed (#423). The
+first run also removes a source-index save a crash interrupted
+(`SOURCES_DIR/<collection>/index.json.<16 hex>.tmp`) and keeps the index beside it (#882).
 `02_ingest.sh` runs it in the API container. With `RAG_ALLOW_RESTART=1`, `02_ingest.sh` checks
 that its two killed ingests' `ingest-*` staging existed before its restart and is gone after it
 (#423), and `05_transfer.sh` checks after its export restart that the interrupted export's staging
@@ -30018,7 +32267,23 @@ chunks are deleted or counted among word matches such as `a/report.pdf`, `Report
 a name has chunks only when stored exactly, and a non-default rule selects what it accepts;
 the deletion by ID in batches of at most 10,000, never empty, and its bound, refused before
 deleting; the precondition and final count,
-retention releasing the name (also when the blob write fails, keeping shared digests), and
+retention releasing the name (also when the blob write fails, keeping shared digests), the
+release saved before the new blob and entry (#880: a failed final save leaves the name
+released, a failed release save keeps the index and logs that a re-chunk could rebuild the
+earlier version, nothing to release still saves once; `sources.release` drops the name and an
+orphan, keeps a shared digest, writes nothing for an unlisted name and refuses an unreadable
+index; an ingest whose re-upload can't be read for retention still counts the file and leaves
+the name listed by no digest, and when even that release can't be saved it is logged and the
+file still counts), the
+retained index's updates (#52: an unreadable index, invalid JSON, invalid UTF-8 or a read
+error, is refused and left unchanged, and a store into it writes nothing; two threads storing
+into one collection both keep their entries; index saves use unique temporary files and a
+failed save keeps the previous index; an imported index is published with an atomic replace),
+the #882 follow-ups (a new blob is published and fsynced, an existing one isn't rewritten;
+`delete` drops the collection's lock and a later store makes a new one; the startup sweep
+removes only `*.<16 hex>.tmp` leftovers in collection folders, skips a linked folder, logs and
+keeps one it can't remove, logs a collection folder it can't list and sweeps the others (#892),
+and needs no sources folder), and
 rechunk coverage and per-(digest, name) rebuilds, rebuilding only names with stored chunks
 while a missing blob is still refused (#311), also for one blob under 50 names with one
 stored and a digest with none (only the stored name is parsed). A collection whose retained
@@ -30026,8 +32291,8 @@ names have no stored chunks is refused as having nothing to rebuild, before stag
 a rechunk or a re-embed with chunking parameters, before any job is created, with the route
 answering 409 (#328). That check runs only for those two, after the `TUNE_IN_PROGRESS` and
 `COLLECTION_DELETING` guards; a re-index and a collection with a stored listed name still
-start a job. An invalid retained source index (a non-digest key, a non-object document or a
-linked index) refuses those two before any job is created, with 409 `SOURCE_INDEX_INVALID`,
+start a job. An invalid retained source index (a non-digest key, a non-object document, a
+linked index, or one that isn't JSON or valid UTF-8, #52) refuses those two before any job is created, with 409 `SOURCE_INDEX_INVALID`,
 the guards released and Weaviate never read, while a re-index and a re-embed without chunking
 parameters still start; the guards answer first, leaving the other tune's guard held. These
 are checked over HTTP through the app (#389). A Weaviate error during the check answers 503
@@ -30053,7 +32318,10 @@ ZIP (it completes with no errors, stores only its file and lists the AppleDouble
 that ingesting a new name leaves the session current and a replacing re-ingest marks it
 stale, naming the file. Two concurrent uploads of one name must leave exactly one job's
 version, whole: its chunk set, its digest, and `chunks_replaced` equal to the other job's
-chunks. Replacing a name touches only that name (#622): with `a/report.pdf` (in a ZIP) and
+chunks. Two uploads of different files started together into one collection must both keep
+their retained entries, and with the retained index replaced by text that isn't JSON,
+`GET /tune/{collection}` answers 409 `SOURCE_INDEX_INVALID` and an ingest completes leaving
+the index and the retained files unchanged; the index is then restored (#52). Replacing a name touches only that name (#622): with `a/report.pdf` (in a ZIP) and
 `Report.PDF` stored, uploading `report.pdf` replaces nothing and uploading it again replaces
 only its first set, and the other two keep exactly their chunks; the first upload leaves a
 planted gold-standard session current. `exact_source.py` then checks the same selection in
@@ -30185,8 +32453,8 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_package_archives.py` | host-side: `package.sh` and `package-offline.sh` in a scratch git repository with `docker` stubbed hold exactly the tracked files of `HEAD`, and refuse outside a git top level (#384), run in a checkout reached through a symlink, and ignore the user's system and global git config (#447); embedded copies; registered by suite 01 |
 | `../tests/test_health.py` | controlled `/health/details` 503 body for a missing model and an unreachable Ollama or Weaviate, alone or together (#375, #415), and advisory memory (#415); the public `/health`'s status-only body and who may read the details (#750), registered by suite 01 |
 | `../tests/test_installed_authlib.py` | the Authlib installed in the built API image is the version `api/requirements.txt` pins (#565), run in the image with no network; registered by suite 01 |
-| `../tests/test_collection_registry.py` | controlled collection-registry regressions (#388, #445): atomic save, a failed save keeps the old file, an unreadable registry is kept and logged, the folder is fsynced after the replace, startup removes interrupted saves' temporary files; registered by suite 01 |
-| `memory_override.py` | helper for suite 01, on the host: the in-process `RECOMMENDED_MEMORY_GB` its memory checks raise past the allocation, derived from the `allocated_gb` `/health/details` reports, so the status flips to `below_recommended` on any host (#536) |
+| `../tests/test_collection_registry.py` | controlled collection-registry regressions (#388, #445): atomic save, a failed save keeps the old file, an unreadable registry is kept and logged, the folder is fsynced after the replace, startup removes interrupted saves' temporary files, and a failed startup sweep is logged and startup carries on (#488); registered by suite 01 |
+| `memory_override.py` | helper for suite 01, on the host: the in-process `RECOMMENDED_MEMORY_GB` its memory checks raise past the allocation, derived from the `allocated_gb` `/health/details` reports (in external-Ollama mode, which reports none, from the API container's own `system_info.memory_info()` report, #981), so the status flips to `below_recommended` on any host (#536) |
 | `../tests/test_memory_override.py` | host-side, standard library: the derived override makes `system_info.memory_info` report `below_recommended` with a note for allocations below and above the 12.35 GB a fixed 13 GB could flip, and no override without a usable allocation (#536); embedded copies; registered by suite 01 |
 | `17_auth.sh` | §10.6 — authentication (#25): the endpoint/role matrix, sessions, origin rules, throttling, the operator command, account administration, service API keys, two-step verification (#607), per-collection access (#606); registers `../tests/test_auth.py`, `../tests/test_collection_access.py`, `../tests/test_auth_enforcement.py` and `../tests/test_verify_auth.py`; opt-in restart check |
 | `auth_setup.py` | the test accounts and their credentials file, and a role's login into a cookie jar; run by `lib.sh` (#25) |
@@ -30200,14 +32468,16 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `lan_stack.py` | the stack checks of `18_lan.sh` in a `--lan` run, one per subcommand (#26) |
 | `../tests/test_lan_mode.py` | API image, no network: `RAG_LAN_MODE` parsing, the startup refusal (also through `import main`), the certificate step, both nginx configurations, `lan_stack.py`'s rate-limit check against faked answers (#598), embedded copies (#26) |
 | `docker-compose.lan.verify.yml` | the harness overlay of a `--lan` run: TLS on loopback at the verify port, the verify image for `tls-init`, reserved test names (#26) |
+| `docker-compose.external-ollama.verify.yml` | the harness overlay of an `--external-ollama` run, loaded last: the api's `OLLAMA_PORT`, weaviate's `TEXT2VEC_OLLAMA_APIENDPOINT` and the ollama-relay's `OLLAMA_RELAY_PORT` at `RAG_VERIFY_OLLAMA_PORT`, the native Ollama's port (#954, #966) |
 | `16_api_paths.sh` | ingest, query, metrics and health API paths (#399), run last by suite 01: `NO_SUPPORTED_FILES`, `JOB_NOT_FOUND`, schema rules, the proxy's `/api/` timeouts, `/metrics/latency`, a default query and its metric (LLM); opt-in restart and first-start checks |
-| `../tests/test_api_paths.py` | controlled ingest error, `/query` default, §6 prompt, query metric, retrieval-config file, `/metrics/latency` and `/health` probe regressions (#399), registered by `16_api_paths.sh` |
+| `../tests/test_api_paths.py` | controlled ingest error, `/query` default, §6 prompt, query metric, retrieval-config file, ingest-config file (#515), `/metrics/latency` and `/health` probe regressions (#399), registered by `16_api_paths.sh` |
 | `../tests/test_ollama_entrypoint.py` | `ollama/entrypoint.sh` with stub commands, on the host: skip present models, timed pull, retries (#399), registered by `16_api_paths.sh` |
-| `02_ingest.sh` | §10.1 — six types, ZIP, unreadable archives and `.json.gz` members, the ZIP expansion cap, ordinary JSON text and its input, record and text limits, JSON Lines, five strategies, merge rule, partial failure |
+| `02_ingest.sh` | §10.1 — six types, ZIP, unreadable archives and `.json.gz` members, the ZIP expansion cap, ordinary JSON text and its input, record and text limits, JSON Lines, five strategies, merge rule, partial failure; in full runs, a large JSON Lines corpus ingested, retained, re-chunked and replaced (#312) |
 | `03_query.sh` | §10.2 — four retrieval modes, citations, latencies, answer style |
 | `../tests/test_metrics.py` | controlled metrics-file regressions (#374): a failed write keeps the answer, the bound, crash-safe compaction, reload after a restart; registered by suite 03 |
 | `../tests/test_citation_score.py` | controlled citation-score regressions (#376): each metric's distance-to-score conversion, best first, missing values and unknown metrics as `null`, a failed metric read as the 503, the metric read on every query; registered by suite 03 |
 | `citation_score.py` | helper for suite 03 (#376), run in the API container: citation scores of known vectors on a real Weaviate for each distance metric, and after a collection is recreated with another metric |
+| `query_embedding.py` | helper for suite 03 (#936), run in the API container: Ollama's two embedding endpoints compared for one text, the API's query vector against Weaviate's stored one, and `dot` and `l2-squared` collections citing their own fixture with the `semantic` mode's scores |
 | `08_overlap.sh` | called by suite02 (and thus all.sh); runs `test_overlap_chunks.py` in the API image with the repository mounted read-only and no network; real parser/ingest/Weaviate text-storage check on an owned fixture with vectorization disabled; optional `RAG_OVERLAP_REAL_EMBEDDING=1` model acceptance |
 | `overlap_chunks.py` | helper for suite08; asserts nonempty text/windows, exact coverage/overlap, tail bounds, and a file over the output limits stored as parts inside them (#621) |
 | `../tests/test_overlap_chunks.py` | controlled overlap-window, per-file limit, ingest-worker and tuning-budget (parts, #621) regressions and the `IMPLEMENTATION.md` mirror check, registered by suite08 (#340) |
@@ -30222,15 +32492,17 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_json_ingest.py` | controlled ordinary-JSON conversion regressions, registered by ingest |
 | `../tests/test_jsonl_ingest.py` | controlled JSON Lines reading, conversion, limit and gzip regressions, registered by ingest |
 | `../tests/test_delete_busy.py` | controlled delete-while-busy registry, request-ordering and job-report regressions, registered by ingest |
-| `../tests/test_jobstore.py` | controlled job-record persistence, throttling, startup marking and retention regressions, registered by ingest |
+| `../tests/test_jobstore.py` | controlled job-record persistence, throttling, startup marking and retention regressions, and cancelled export and ingest jobs (#529), registered by ingest |
 | `../tests/test_reingest.py` | controlled re-ingest replacement, exact-name selection (#622), same-name upload, macOS ZIP metadata, retention and rechunk-coverage regressions, registered by ingest |
 | `../tests/test_split_parts.py` | controlled regressions for files over the per-file limits stored as parts (#621): the reviewer's 13,000 records, files over 10,000,000 characters, family replacement, all or nothing, cuts, CSV, Markdown, encoding, `overlap` sizing, re-chunk and export links, registered by ingest |
+| `../tests/test_large_corpus.py` | controlled large-corpus regressions (#312): retention by path in blocks, a large retained original through export and import, the re-chunk reader staging one part at a time and its refusals, `chunks_total` following staging; registered by ingest in the API image with the repository mounted |
+| `../tests/test_ingest_estimate.py` | controlled ingest time-estimate regressions (#614): the measured rate saved across restarts, the time left per file and job, per-file progress from the job loop; registered by ingest in the API image with no network |
 | `split_parts.py` | helper for ingest (#621), run in the API container: on a scratch collection without a vectorizer in the real Weaviate, files over the per-file limits are stored as parts, a smaller re-upload replaces every part, and a bad line after part 1 stores nothing; the collection is removed afterwards |
 | `exact_source.py` | helper for ingest (#622), run in the API container: on a scratch collection without a vectorizer in the real Weaviate, replacing `report.pdf` deletes only its earlier chunks and `_source_has_chunks_sync` answers by exact name, with a few word matches (`page`), over 10,000 (`walk`), and over 10,000 earlier chunks of the name itself, deleted in batches of 10,000 (`bulk`); the collection is removed afterwards |
 | `../tests/test_collection_spelling.py` | controlled regressions for per-collection state keyed by the stored collection name (#372), registered by ingest |
 | `../tests/test_session_import.py` | controlled import/persistence/generation regressions, registered by transfer |
-| `../tests/test_source_index_boundary.py` | controlled source-index identity, early import refusal, unresolvable chunk-source refusal and export read-boundary regressions, registered by transfer |
-| `../tests/test_export_snapshot.py` | controlled export writer-guard regressions: a mid-export re-ingest can't change the package, busy and waiting writers, guard release (#509), a cancelled export's status (#521), registered by transfer |
+| `../tests/test_source_index_boundary.py` | controlled source-index identity, early import refusal, unresolvable chunk-source refusal and export read-boundary regressions, and an index that isn't JSON answering `SOURCE_INDEX_INVALID` at the tuning options, refusing export and left unchanged by an ingest (#52), registered by transfer |
+| `../tests/test_export_snapshot.py` | controlled export writer-guard regressions: a mid-export re-ingest can't change the package, busy and waiting writers, guard release (#509), a cancelled export's status (#521) and its slot and registration (#529), only its own collection blocked, a waiting replace-import and a query during an export (#520), registered by transfer |
 | `../tests/test_batch_recovery.py` | controlled writer, import and tuning recovery regressions, registered by transfer |
 | `../tests/test_batch_recovery_fixture.py` | controlled check that the import package `batch_recovery.py`'s `write_import_package` writes passes the importer's real digest and source checks; run in the API image with no network and the repository mounted read-only, registered by transfer |
 | `../tests/test_package_listing.py` | controlled package-listing regressions (#383): the listing reads each archive only up to its manifest, new archives put the manifest first, an oversized manifest and other unreadable files are listed `readable: false`, and so is a manifest with a wrongly typed listed value (#451); run in the API image with no network, registered by transfer |
@@ -30251,27 +32523,33 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `browser/ui_ingest.js` | the browser side of suite 22: the Import and Prepare pages driven as a user does, the observations printed as one JSON line (#641) |
 | `ui_ingest_weaviate.py` | helper for suite 22, run in the API container: the `VfyUiIngest*` collections' documents and chunk text, read only (#641) |
 | `ui_ingest_check.py` | the checks of suite 22, one per subcommand, on the host, and its cleanup (#641) |
-| `23_llm_split.sh` | the build and answer models (#671), full runs only: with `BUILD_LLM_MODEL` set to a small model, preparation and gold standard use it and query uses the answer model |
-| `llm_split.py` | helper for suite 23, run in the API container: pulls the small model, runs the three tasks through the services' code and prints the models Ollama reports answering each (#671) |
+| `23_llm_split.sh` | the build and answer models (#671): registers `../tests/test_llm_split.py`, run in every run but an external-Ollama one; in full runs only, with `BUILD_LLM_MODEL` set to a small model, preparation and gold standard use it and query uses the answer model; skipped in external-Ollama mode, since it pulls and deletes a model (#673) |
+| `llm_split.py` | helper for suite 23, run in the API container: pulls the small model, runs the three tasks through the services' code and prints the models Ollama reports answering each (#671); refuses in external-Ollama mode (#673) |
+| `../tests/test_llm_split.py` | host-only, standard library: `llm_split.py` with stand-ins for `httpx`, `config`, `services` and `time.sleep`: the model pull tried again on a 5xx (3 attempts, waits of 5 s and 10 s) and not on a 4xx or a request error, a failed pull reported as `setup_error` with no task run; and suite 23 turning that into one failed check and no other (#922), registered by suite 23 |
 | `24_query_only.sh` | §2.6 and §10.11 — query-only mode (#670): the overlay resolved without starting it; registers `../tests/test_query_only.py`; the start-up refusal of a non-boolean `RAG_QUERY_ONLY`; the loader's refusal on a full instance; with `stack.sh run --query-only`, build and export, `stack.sh query-only-mode`, then the load, the refusals, access and Q&A on the query-only instance, and a key package loaded with its key file on standard input and refused `KEY_FILE_REQUIRED` without it (#676) |
+| `26_external_ollama.sh` | §2.7 and §10.12 — external-Ollama mode (#673): registers `../tests/test_external_ollama.py` and `../tests/test_check_external_ollama.py`; with `stack.sh run --external-ollama`, no ollama service, the relay's allow-list (#972), `python -m ollama_check`, `/health/details`, ingest through the host's Ollama, the refused export with models, an import back, a reindex and, outside `RAG_SKIP_SLOW`, hnsw and semantic questions |
+| `../tests/test_check_external_ollama.py` | host-side, standard library, run by suite 26 in every run: `scripts/check-external-ollama.sh` with stub `uname`, `lsof`, `ss`, `ip` and `docker`: loopback and docker0 pass, a wildcard or LAN address warns (exit 3), nothing listening fails (exit 1), `--host-only` skips the container check (#673), `--host-only --port N` checks another port and a bad one is a usage error (#954) |
 | `query_only_config.py` | host-side, standard library: `docker-compose.yml` with and without `docker-compose.query-only.yml` as `docker compose config` resolves them; only the api's `RAG_QUERY_ONLY` may differ (#670) |
 | `../tests/test_query_only.py` | API image, no network (also on the host): `RAG_QUERY_ONLY` parsing, the refused and kept routes, the refusals through the app and their order, `query_only` in the user answers, `lan_mode` in the user answers (#676), the loader (usage, refusals, lock, passphrase, a key package's key file on standard input with `KEY_FILE_REQUIRED` and `KEY_FILE_INVALID` (#676), results `success`/`refused`/`failed`/`interrupted`, the Ctrl-C handler) and the access of a collection it creates (#670) |
+| `25_weaviate_upgrade.sh` | the Weaviate upgrade path (#805), full runs only: the previous Weaviate (`RAG_WEAVIATE_FROM`, else `origin/main`'s pin) writes data on a throwaway volume, the checkout's reads it back, and again after a Raft snapshot and a restart; only on the verify project |
+| `weaviate_upgrade.py` | helper for suite 25, on the host with the docker CLI: the throwaway container, volume and internal network of the verify project, the steps and their checks; its client part runs in one-off api-image containers (#805) |
 | `../tests/test_suite_registration.py` | host-only: the suites above run the files #386 registered and `check` their status, registered by infrastructure |
 | `../tests/test_ci_workflow.py` | host-only: the CI workflow's trigger, permissions, action pins, verify-project sequence, logs artifact and model cache, the README badge and the embedded copies (#24), registered by infrastructure |
 | `../tests/test_weaviate_pin.py` | host-only: the Weaviate image is a plain release tag, stated the same in the offline packaging list, README, SPECIFICATIONS.md and the embedded copies, and Dependabot ignores its updates (#530); the nginx tag in SPECIFICATIONS.md's compose copy and 11.3 image list matches docker-compose.yml (#665), registered by infrastructure |
+| `../tests/test_weaviate_upgrade.py` | host-only: suite 25's helper with a fake `docker`: the tags it upgrades between and its refusals, the read-back comparison, the labels, no published port, the internal network, the snapshot settings, the step order, stopping at a failure, removal after a pass and a failure, never an image; the embedded copies (#805), registered by infrastructure |
 | `../tests/test_upgrade_backup.py` | host-only: the README's 1.1.0 → 1.2.0 upgrade blocks, run as written under bash, `zsh -c` and interactive zsh with comments off, against stub `docker`, `git` and `curl`; the stub docker accepts only mounts inside its temp directory and only the README's two container commands: no block holds a `#` comment line; the backup skips a missing volume (a wrong prefix) and counts only existing volumes' archives, and writes each copy to a `.tmp` file that replaces the archive only once `gzip -t` passes, so a failed or corrupt copy prints `backup FAILED` and keeps an earlier archive; the rollback is gated on `git checkout v1.1.0` and checks every archive (`gzip -t`, `tar tzf`) and volume before it empties any, and a failed restore stops before `compose up`; alpine is pinned by version and digest; git ignores `backups/` (#679, #693), registered by infrastructure |
-| `../tests/test_backup_scripts.py` | runs from the host, standard library plus the docker CLI: `scripts/backup.sh` and `scripts/restore.sh` (#848) on throwaway volumes of a random project of their own (`rd848t<hex>`, with compose's labels, removed afterwards), run from a scratch git checkout with their own `HOME`: a backup then a restore gives back every file, folder, link, mode and owner; every volume gets its own key, and no two keys match over two runs; the backup folder (0700) holds only `.tgz.age` archives and `.key` files (0600), with no unencrypted archive and no key in the output; a missing volume is skipped and a running container of the project is stopped, not removed; a wrong key, a missing key file and a damaged or cut archive change nothing and stop nothing, and a wrong key or a Docker error in the check shows what age or Docker said; an extraction that fails after the check (a damaged copy fed by a docker wrapper) leaves the volume unchanged, its root's mode and owner included; a Docker error in the key step is shown, with no line holding a secret key; the prefix and location refusals, and the checkout named in another case refused where the filesystem ignores case; the age image pins (the README's alpine, an exact `age` package), its tag following the whole Dockerfile (a stub docker: a new digest or an added instruction gives a new tag, a comment or a blank line doesn't, #852, #856; with no `sha256sum` the same tag from `shasum`, and with neither a refusal before any build), a volume holding an interrupted restore's `.rag-docker-restore.*` folder backed up without it, the folder left in place, and restored without it (#856), and `*.key` in `.gitignore`. Skipped, with a message, only when the docker CLI is missing; it builds the age image (`scripts/age`) if this machine doesn't have it, which needs the network. Registered by infrastructure |
+| `../tests/test_backup_scripts.py` | runs from the host, standard library plus the docker CLI: `scripts/backup.sh` and `scripts/restore.sh` (#848) on throwaway volumes of a random project of their own (`rd848t<hex>`, with compose's labels, removed afterwards), run from a scratch git checkout with their own `HOME`: a backup then a restore gives back every file, folder, link, mode and owner; every volume gets its own key, and no two keys match over two runs; the backup folder (0700) holds only `.tgz.age` archives and `.key` files (0600), with no unencrypted archive and no key in the output; a missing volume is skipped and a running container of the project is stopped, not removed; a wrong key, a missing key file and a damaged or cut archive change nothing and stop nothing, and a wrong key or a Docker error in the check shows what age or Docker said; an extraction that fails after the check (a damaged copy fed by a docker wrapper) leaves the volume unchanged, its root's mode and owner included; a Docker error in the key step is shown, with no line holding a secret key; the prefix and location refusals, and the checkout named in another case refused where the filesystem ignores case; the age image pins (the README's alpine, an exact `age` package), its tag following the whole Dockerfile and the age folder (a stub docker: a new digest, an added instruction, an added or changed parser directive, or a file added to or changed in `scripts/age` gives a new tag, a comment, a blank line or a `# key=value` comment after the first comment doesn't, and removing the added file gives the tag back, #852, #856, #862; with no `sha256sum` the same tag from `shasum`, and with neither a refusal before any build; an unreadable entry in `scripts/age` stops `rb_image` before any docker call, and the listing leaves `pipefail` off in the scripts that source it, #937), a volume holding an interrupted restore's `.rag-docker-restore.*` folder backed up without it, the folder left in place, and restored without it (#856), and `*.key` in `.gitignore`. Skipped, with a message, only when the docker CLI is missing; it builds the age image (`scripts/age`) if this machine doesn't have it, which needs the network. Registered by infrastructure |
 | `../tests/test_version_agreement.py` | host-only: the first-party version strings agree with each other, not with a fixed version: `ui/package.json`, the root versions in `ui/package-lock.json`, `mcp/mcpapp.py`, the two `service.version` defaults in `api/services/telemetry.py` and `RAG_OTEL_SERVICE_VERSION` in `docker-compose.telemetry.yml` and `docker-compose.telemetry.verify.yml` (#605, #656), registered by infrastructure |
 | `../tests/test_ui_dependencies.py` | host-only: the copy of `ui/package.json` embedded in `IMPLEMENTATION.md` (`### ui/package.json`) is the file, exactly, so a UI dependency bump that misses the copy fails (#532), registered by infrastructure |
 | `../tests/test_tailwind_output.py` | runs from the host, standard library plus the docker CLI: the built UI CSS keeps what the Tailwind 4 migration relies on (RD-157, #773): the `prose` and `prose-sm` rules, `relative`, `hover` on every device with no `@media (hover: hover)`, and the `@source` globs with automatic detection off (a sentinel `.jsx` file under `ui/src/` is scanned, a sentinel `.md` file is not). It builds a scratch copy of `ui/` with `npm ci --ignore-scripts` from the lock file and `vite build` in a throwaway container of the image `ui/Dockerfile` builds with (its `builder` stage), not on the host (#826), so it needs the network unless the image and the npm cache are present, and is skipped, with a message, only when the docker CLI is missing (a docker or build failure fails it); a second class reads `ui/src/index.css`, `NavBar.tsx` and `ui/Dockerfile` directly, and checks that the builder image is an image reference with a tag or a digest (a `--platform` flag, a digest pin and a registry with a port are accepted; a token starting with `-` is refused before it reaches `docker run`); a third checks, with a stub in place of docker, that a build step that times out has its named container removed (#841). Registered by infrastructure |
-| `15_transfer_paths.sh` | transfer and tuning paths with no check before (#387): import refusals, `on_conflict`, unknown job ids, `/packages`, the package file unchanged, export without the model store, `retrieve.py` (E8-E10), E11 retrieval, a re-chunk with no chunks; run by `05_transfer.sh` |
+| `15_transfer_paths.sh` | transfer and tuning paths with no check before (#387): import refusals, `on_conflict`, unknown job ids, `/packages`, the package file unchanged, export without the model store, `retrieve.py` (E8-E10), E11 retrieval, a re-chunk with no chunks; the package expansion caps on import (#317, `test_package_limits.py`) and `docker-compose.yml`'s values for them; run by `05_transfer.sh` |
 | `transfer_packages.py` | helper for suite 15; writes one damaged copy of a package per refusal kind |
 | `../tests/test_package_refusals.py` | controlled import checks 1 and 2, collection-name and `chunks.jsonl` record refusals, registered by suite 15 |
 | `../tests/test_transfer_paths.py` | controlled transfer and tuning route regressions through the app, registered by suite 15 |
 | `../tests/test_retrieve_script.py` | controlled `retrieve.py` defaults, flags and exit codes against a stub API, registered by suite 15 |
-| `../tests/test_distribution.py` | `package.sh`, `package-offline.sh` and `install-offline.sh` with stubbed `docker`, and the image list, on the host, registered by suite 15; the offline bundle also saves the backup scripts' age image, built from the bundle's own `scripts/age` when missing, and a failed build saves nothing (#852) |
+| `../tests/test_distribution.py` | `package.sh`, `package-offline.sh` and `install-offline.sh` with stubbed `docker`, and the image list, on the host, registered by suite 15; the offline bundle also saves the backup scripts' age image, built from the bundle's own `scripts/age` when missing, and a failed build saves nothing (#852); the Ollama image the script runs is the one in its image list, the install fails when a service is still not running after 60 polls, and `transfer_packages.py` refuses a package with an unsafe member (#490) |
 | `06_ui.sh` + `browser/` | §10.4 — roles, gating, explainer, delete guard, help page, Import page file types, the Import page's corpus preparation rules download (#615), the page controls of #400 (see "UI control browser checks") and, last, the login page against nginx's real login rate limit (#577) |
-| `14_reindex.sh` | exact-record reindex: a host check that the embedded sources match the real files (`../tests/test_reindex_preservation.py`), 24 record/cutover/vectorizer/concurrency cases, fourteen writer/import/recovery cases, four async lifecycle/parent-cleanup cases, two polling-deadline cases and 44 real Weaviate/handler/restart checks with a refused embedding endpoint; run by `05_transfer.sh` |
+| `14_reindex.sh` | exact-record reindex: a host check that the embedded sources match the real files (`../tests/test_reindex_preservation.py`), 30 record/cutover/vectorizer/concurrency cases, fourteen writer/import/recovery cases, four async lifecycle/parent-cleanup cases, two polling-deadline cases and 44 real Weaviate/handler/restart checks with a refused embedding endpoint; run by `05_transfer.sh` |
 | `reindex_cases.py` / `reindex.py` | owned controlled cases / actual backend and ASGI job handlers; only scoped synthetic fixtures, canonical local session IDs and exact successful-creation ownership. Verifier collection names deliberately lie outside the parent prefix-sweep namespace. Polling is bounded to 300s, cleanup settlement to 30s; a still-active job reports its ID/status and preserves a durable exact-name fixture receipt/directory before standalone exit; inspection must confirm terminal writer state before exact-name cleanup |
 | `compose_target.py` | refuses a remote or mismatched API/Compose target before the new acceptance suite runs |
 | `model_integrity.py` | bundled-model byte checks with the pulled embedding model, using a temporary package/store; registered by transfer (#386) |
@@ -30298,7 +32576,8 @@ through the proxy that download refuses other upload state with 400 (#370).
 | `RAG_API` | `http://localhost:8080/api` | where the API is; `stack.sh` sets it to the verify project. Port 8080, the default, is refused as the live stack unless `RAG_VERIFY_LIVE=1` |
 | `RAG_EXPORTS_DIR` | `<checkout>/exports` | the host folder behind the API's `/app/exports`; `stack.sh` sets it to the verify project's own folder |
 | `RAG_VERIFY_LIVE` | `0` | `1` lets `all.sh` and the suites run against the live `rag-docker` stack, with a warning. Never used by the documented commands or the PR review, and never enables a restart of the live stack |
-| `RAG_SKIP_SLOW` | `0` | `1` skips everything that needs an LLM call |
+| `RAG_SKIP_SLOW` | `0` | `1` skips everything that needs an LLM call, and the Weaviate upgrade-path check (suite 25, #805) |
+| `RAG_WEAVIATE_FROM` | the tag in `origin/main`'s `docker-compose.yml` | suite 25: the Weaviate tag (`X.Y.Z`) it upgrades from (#805) |
 | `RAG_ALLOW_RESTART` | `0` | `1` allows suites to restart the stack (persistence checks, job status across a restart in `02_ingest.sh` and `05_transfer.sh`, the query metrics reload in `03_query.sh`, the batch recovery acceptance in `05_transfer.sh`, retrieval settings and metrics across a restart and the first start from empty volumes in `16_api_paths.sh`, a session and a login lockout across a restart in `17_auth.sh`, and audit records across a restart in `19_audit.sh`); never the `rag-docker` project |
 | `RAG_RESTART_LIMIT_S` | `240` | seconds `01_infrastructure.sh`'s restart check allows from `down` to a healthy `/health`: Weaviate's `start_period` plus 60. The result line reports the measured time on a pass and on a fail (#130) |
 | `RAG_GS_SAMPLE` | `3` | gold-standard pairs to generate |
@@ -30479,7 +32758,10 @@ reaches a job record, log or response. Since #860 its `SameSecondNames` tests ch
 of one collection whose names would be the same get distinct names (`-2`, `-3`) and keep every
 file, that a name still taken by a key file or given earlier in the process isn't given again,
 that a name taken during the build fails the export and leaves that file, the fallback where
-hard links aren't supported, and that the build fails when no name is free.
+hard links aren't supported, and that the build fails when no name is free. Since #863 its
+`SortedChunkKeys` test checks that two exports of the same chunks, read with their keys and
+their `properties` keys in different orders, write byte-identical `chunks.jsonl` files whose
+lines have sorted keys, and get the same `<id8>`.
 
 `scripts/tests/test_export_encryption.py`, run by `05_transfer.sh` in the API image with no
 network, checks the module against the vendored C2SP CCTV vectors
@@ -30533,11 +32815,12 @@ completes.
 
 `browser/transfer_page.js`, registered in `06_ui.sh` through `ui_criteria.js`, renders the
 Transfer page with every API call stubbed in the browser and the page's 2 s poll delay cut to
-20 ms (#382). Twenty-seven cases: for each half, a failed poll (a proxy 502) is shown and retried
+20 ms (#382). Twenty-nine cases: for each half, a failed poll (a proxy 502) is shown and retried
 with the button still busy and cleared by the next good poll; 30 failures in a row stop polling,
 show the last error and enable the button again, and a new start clears the message; a poll in
 flight when the page is left schedules no further poll. An export start answered after the page
-is left starts no polling. A 409 `SOURCE_INDEX_INVALID`, 503 or 404 from `/tune` is labelled
+is left starts no polling. An export polled `queued` says it is waiting for another job on the
+collection, not "Writing…", until a poll reads `running` (#520). A 409 `SOURCE_INDEX_INVALID`, 503 or 404 from `/tune` is labelled
 "Fidelity: unknown", a good lookup shows the fidelity, and a late answer for a collection no
 longer selected is ignored. A failed export shows its `error_code`, and a failed package list
 is shown without the empty-folder hint until a good Refresh. Three cases cover encryption (#27):
@@ -30548,7 +32831,10 @@ none. Five cases cover the key export (#676): the three choices with a new key f
 "Not encrypted" sending `encryption: "none"`, no "Not encrypted" in LAN mode, Download key
 offered before the package's Download with the store-apart warning and gone once the key is
 downloaded, and a key package asking for its key file, read in the browser and sent as `key`;
-the key is never shown as text. Four cases cover downloading a package (#677):
+the key is never shown as text. One case holds the page's key file read (#860): a read that ends after
+another key package was chosen sets nothing, and Import stays disabled; the #860 fix came first, so the
+case passes without new code and guards that fix through the held-read harness (#864), not a new one.
+Four cases cover downloading a package (#677):
 - a finished export offers a Download link to its package with "Expires" in local time, and none
   when it has no expiry;
 - the package list says when a package exported here expires, and its Download link follows the
@@ -30666,7 +32952,8 @@ retrieval settings files, the query metric and the metrics filter, retained orig
 (`MyDocs`). It fails on the code before #372. Suite 05 then, on the verify stack, creates and
 ingests under a lowercase-first name, reads the tuning options and exports under the stored
 name, re-chunks under the lowercase name and, unless `RAG_SKIP_SLOW=1`, checks a query's
-metrics under both spellings.
+metrics under both spellings, and generates a gold-standard session under the lowercase name and checks that the
+export of the stored name carries it, as `goldstandard/<session id>.json` with the stored name (#472).
 
 Suite 01 also runs `scripts/tests/test_health.py` the same way (#375). It sends `GET /health/details`
 through the app with Ollama's `/api/tags` answered by an httpx mock transport and the Weaviate
@@ -30699,7 +32986,9 @@ fsyncs the registry's folder after the replace and closes it, that a failed fold
 the save with the new file in place and no temporary file, and that API startup (the lifespan,
 in a child process with the backend sweeps mocked) removes `.collection_registry.json.*.tmp`
 leftovers while keeping the registry, other files, files in subfolders and what a link points
-to, logging a leftover it can't remove.
+to, logging a leftover it can't remove. A second lifespan run, whose registry sweep raises,
+logs the failure and still starts, with the later sweeps run and the registry unchanged
+(#488).
 
 Suite 01 ends by running `16_api_paths.sh` (#399), for API paths no other check covered. It
 runs `scripts/tests/test_api_paths.py` the same way as `test_health.py`, with `UPLOAD_DIR` a
@@ -30716,7 +33005,11 @@ from the defaults, and one that isn't JSON, can't be read, holds JSON that isn't
 or nested `top_k`) gives the defaults with `is_default: true` and a warning, while coercible
 and out-of-range values are still served as saved (#439); so do a `NaN` or infinite `alpha`
 and a saved `is_default` key, which answered `"alpha": null` and 500 before #477, while a
-finite `alpha` of 1.5 is served as saved. `GET /metrics/latency` is
+finite `alpha` of 1.5 is served as saved. The saved ingest config falls back the same way
+(#515): JSON that isn't an object, a field of the wrong type, a `NaN` or infinite
+`similarity_threshold` or a saved `is_default` key gives the defaults with `is_default: true`
+and a warning, coercible, out-of-range and pre-#53 values are served as saved, and a valid
+save replaces the file. `GET /metrics/latency` is
 checked for its statistics against hand-worked percentiles, its exact-match `collection` and
 `retrieval_mode` filters, and `history_limit` (default 100, 0, 500, 501 refused with 422). A
 Weaviate client check that hangs makes `/health` give up on it after 4 s, and an unreadable
@@ -30774,6 +33067,18 @@ vectors, asks `/query` in the `hnsw` and `flat` modes with the models controlled
 scores against the expected similarities; then it deletes the cosine collection, recreates it
 with l2-squared, and checks the next query uses the new metric. With models, the suite checks
 that in each of the four modes the citation scores are numbers, highest first.
+
+Suite 03 also checks that `hnsw` and `flat` query vectors are the ones Weaviate makes (#936,
+SPECIFICATIONS.md §2.7), in every run. `query_embedding.py` runs in the verify project's API
+container with the embedding model real and the reformulation and answer controlled. It reports,
+for one text, the norms of Ollama's `/api/embeddings` and `/api/embed` vectors and their cosine
+(in external-Ollama mode the relay refuses `/api/embeddings`, #972, and only `/api/embed`'s norm
+is shown), and fails only if `/api/embed`'s isn't unit length. It creates an owned `dot` collection (flat
+index) and an owned `l2-squared` collection (hnsw index), each with its own three fixtures
+embedded by Weaviate; checks that the API's vector for a text is the one Weaviate stored for a
+probe object holding only that text (deleted before the questions); and, for a known question in
+each collection, that the `hnsw` and `flat` modes cite its own fixture first, with the `semantic`
+mode's scores for the same chunks (within 1e-3). Its collections are deleted at the end.
 `browser/query_config.js` (suite 06) checks that the Q&A page shows a score with 3 decimals and
 `n/a` for a `null` score.
 
@@ -30941,7 +33246,12 @@ fi
 if [ "${RAG_SKIP_SLOW:-0}" != "1" ]; then
   if ! sanity=$(cd "$REPO_ROOT" && docker compose exec -T api python - < scripts/verify/llm_sanity.py 2>&1); then
     printf '\nThe answer LLM is not giving usable answers:\n  %s\n' "$sanity"
-    printf 'Restart it and run again:  docker compose restart ollama\n'
+    if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+      # External-Ollama mode (#673): the Ollama is the host's own.
+      printf 'Restart the Ollama on this host (README "External Ollama (native)") and run again.\n'
+    else
+      printf 'Restart it and run again:  docker compose restart ollama\n'
+    fi
     printf '(with the verify environment that scripts/verify/stack.sh up prints)\n\n'
     exit 2
   fi
@@ -30952,7 +33262,7 @@ printf '\nBuilding fixtures in %s\n' "$FIX"
 rm -rf "$FIX"; python3 ./fixtures.py "$FIX" >/dev/null
 export RAG_FIXTURES="$FIX"
 
-ALL=(01_infrastructure 02_ingest 03_query 04_goldstandard 05_transfer 06_ui 07_settings 15_telemetry 17_auth 18_lan 19_audit 20_offline_model 21_prepare 22_ui_ingest 23_llm_split 24_query_only)
+ALL=(01_infrastructure 02_ingest 03_query 04_goldstandard 05_transfer 06_ui 07_settings 15_telemetry 17_auth 18_lan 19_audit 20_offline_model 21_prepare 22_ui_ingest 23_llm_split 24_query_only 25_weaviate_upgrade 26_external_ollama)
 if [ "$#" -gt 0 ]; then
   SUITES=()
   for want in "$@"; do
@@ -31001,8 +33311,8 @@ exit "$overall"
 # Run the verification suite on a disposable compose project, never on the
 # live stack (#152).
 #
-#   bash scripts/verify/stack.sh run [--checkout DIR] [--telemetry [--telemetry-pin FILE] | --lan | --query-only] [suite ...]
-#   bash scripts/verify/stack.sh up [--checkout DIR] [--pull] [--telemetry [--telemetry-pin FILE] | --lan | --query-only]
+#   bash scripts/verify/stack.sh run [--checkout DIR] [--telemetry [--telemetry-pin FILE] | --lan | --query-only | --external-ollama] [suite ...]
+#   bash scripts/verify/stack.sh up [--checkout DIR] [--pull] [--telemetry [--telemetry-pin FILE] | --lan | --query-only | --external-ollama]
 #   bash scripts/verify/stack.sh down
 #
 # `run` brings the verify project up, runs that checkout's all.sh against it
@@ -31057,6 +33367,29 @@ exit "$overall"
 # again in query-only mode (the checkout's docker-compose.query-only.yml): a
 # second instance with its own empty volumes, as on another machine, never two
 # at once. Without suite names, a --query-only run runs 24_query_only.
+#
+# --external-ollama (#673) runs the verify project in external-Ollama mode (the
+# checkout's docker-compose.external-ollama.yml): no ollama service, and api and
+# weaviate reach an Ollama installed natively on this host as `ollama`, the
+# ollama-relay service (nginx), which forwards to the host as
+# host.docker.internal through host-gateway (#966). That Ollama's port is RAG_VERIFY_OLLAMA_PORT (default 11434,
+# but `run --external-ollama all` needs it set to another port; 8080 and
+# RAG_VERIFY_PORT are refused; #954, #959), so a test-only Ollama on its own
+# port can serve the verify project.
+# Before anything else it checks that host the way the README's guide does:
+# scripts/check-external-ollama.sh --host-only --port <port> must pass with no
+# warning (Ollama listening only on loopback, or on Linux the docker0 address),
+# and that Ollama must answer on that port. Nothing here installs Ollama or
+# pulls a model into it: its models must already be there, or the start fails
+# with the `ollama pull` lines. The model copy is not used. The harness's
+# docker-compose.external-ollama.verify.yml, loaded last, gives the api
+# OLLAMA_PORT, weaviate its endpoint and the relay its port, all that port.
+# The guard then allows extra_hosts and a network alias only on ollama-relay,
+# exactly as the overlay sets them (nginx:1.29-alpine, host.docker.internal at
+# host-gateway, the alias `ollama` on rag-internal), none on api and weaviate,
+# and refuses a configuration that still has an ollama service. Without suite names, an --external-ollama run runs
+# 26_external_ollama; `run --external-ollama all` runs every suite, and the
+# checks that need the ollama container skip (#954).
 #
 # --telemetry checks the collector image against this checkout's own
 # telemetry/image.json, so a PR that changes the pin is refused. To evaluate
@@ -31126,6 +33459,7 @@ PULL=""
 TELEMETRY=0
 LAN=0
 QUERY_ONLY=0
+EXTERNAL=0
 QO_PACKAGE=""
 OTEL_ENABLED=true
 PIN=""
@@ -31148,6 +33482,9 @@ while [ "$#" -gt 0 ]; do
     --query-only)
       { [ "$CMD" = up ] || [ "$CMD" = run ]; } || usage
       QUERY_ONLY=1; shift ;;
+    --external-ollama)
+      { [ "$CMD" = up ] || [ "$CMD" = run ]; } || usage
+      EXTERNAL=1; shift ;;
     --package)
       [ "$CMD" = query-only-mode ] && [ "$#" -ge 2 ] || usage
       QO_PACKAGE="$2"; shift 2 ;;
@@ -31167,12 +33504,21 @@ done
 [ "$TELEMETRY" = 0 ] || [ "$LAN" = 0 ] || fail "--lan and --telemetry can't be combined."
 [ "$QUERY_ONLY" = 0 ] || { [ "$TELEMETRY" = 0 ] && [ "$LAN" = 0 ]; } \
   || fail "--query-only can't be combined with --lan or --telemetry."
+[ "$EXTERNAL" = 0 ] || { [ "$TELEMETRY" = 0 ] && [ "$LAN" = 0 ] && [ "$QUERY_ONLY" = 0 ]; } \
+  || fail "--external-ollama can't be combined with --lan, --telemetry or --query-only."
 if [ "$CMD" = query-only-mode ]; then
   # A package name as the loader takes it (#670): no path, no other file.
   printf '%s' "$QO_PACKAGE" | grep -Eqx 'ragpkg-[A-Za-z0-9._-]+\.tar\.gz(\.age)?' \
     || fail "query-only-mode needs --package with a package name (ragpkg-*.tar.gz), not '$QO_PACKAGE'."
 fi
 [ "$PIN_SET" = 0 ] || [ "$TELEMETRY" = 1 ] || fail "--telemetry-pin requires --telemetry."
+# `all` (#954): every suite, only as the one suite name of run --external-ollama.
+for arg in ${ARGS[@]+"${ARGS[@]}"}; do
+  if [ "$arg" = all ]; then
+    { [ "$CMD" = run ] && [ "$EXTERNAL" = 1 ] && [ "${#ARGS[@]}" -eq 1 ]; } \
+      || fail "'all' runs every suite, and only as the one suite name of run --external-ollama."
+  fi
+done
 
 PORT="${RAG_VERIFY_PORT:-8081}"
 case "$PORT" in
@@ -31183,10 +33529,50 @@ PORT=$((10#$PORT))
 { [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65535 ]; } || fail "RAG_VERIFY_PORT must be from 1024 to 65535, not $PORT."
 [ "$PORT" -ne 8080 ] || fail "RAG_VERIFY_PORT can't be 8080: that is the live rag-docker stack's port."
 
+# The native Ollama's port in external-Ollama mode (#954): read only there.
+if [ "$EXTERNAL" = 1 ]; then
+  OLLAMA_PORT="${RAG_VERIFY_OLLAMA_PORT:-11434}"
+  case "$OLLAMA_PORT" in
+    ''|*[!0-9]*) fail "RAG_VERIFY_OLLAMA_PORT must be a port number from 1 to 65535, not '$OLLAMA_PORT'." ;;
+  esac
+  [ "${#OLLAMA_PORT}" -le 5 ] || fail "RAG_VERIFY_OLLAMA_PORT must be a port number from 1 to 65535, not '$OLLAMA_PORT'."
+  OLLAMA_PORT=$((10#$OLLAMA_PORT))
+  { [ "$OLLAMA_PORT" -ge 1 ] && [ "$OLLAMA_PORT" -le 65535 ]; } \
+    || fail "RAG_VERIFY_OLLAMA_PORT must be a port number from 1 to 65535, not '$RAG_VERIFY_OLLAMA_PORT'."
+  [ "$OLLAMA_PORT" -ne 8080 ] || fail "RAG_VERIFY_OLLAMA_PORT can't be 8080: that is the live rag-docker stack's port."
+  [ "$OLLAMA_PORT" -ne "$PORT" ] \
+    || fail "RAG_VERIFY_OLLAMA_PORT can't be $PORT: that is the verify project's port (RAG_VERIFY_PORT)."
+  # `run --external-ollama all` (#959) runs every suite, so it never falls back
+  # to 11434, the shared native Ollama: it needs a test-only Ollama's port.
+  if [ "$CMD" = run ] && [ "${#ARGS[@]}" -eq 1 ] && [ "${ARGS[0]}" = all ]; then
+    { [ -n "${RAG_VERIFY_OLLAMA_PORT:-}" ] && [ "$OLLAMA_PORT" -ne 11434 ]; } \
+      || fail "run --external-ollama all needs RAG_VERIFY_OLLAMA_PORT set to a test-only native Ollama's port, not 11434: that is the shared native Ollama, which verify runs must not use (#959)."
+  fi
+  export RAG_VERIFY_OLLAMA_PORT="$OLLAMA_PORT"
+fi
+
 if [ "$CMD" != down ]; then
   { [ -d "$CHECKOUT" ] && [ -f "$CHECKOUT/docker-compose.yml" ]; } \
     || fail "--checkout must be a checkout of this project (a folder with docker-compose.yml): $CHECKOUT"
   CHECKOUT="$(cd "$CHECKOUT" && pwd -P)"
+fi
+
+# External-Ollama mode (#673): the host is checked as the README's guide sets
+# it up, before any Docker command. The listener check comes from the harness,
+# not the checkout under test.
+if [ "$EXTERNAL" = 1 ]; then
+  [ -f "$CHECKOUT/docker-compose.external-ollama.yml" ] \
+    || fail "--external-ollama needs a checkout with docker-compose.external-ollama.yml: $CHECKOUT"
+  bash "$HARNESS/scripts/check-external-ollama.sh" --host-only --port "$OLLAMA_PORT" \
+    || fail "the host's Ollama isn't set up as README \"External Ollama (native)\" says (above): it must listen on loopback, or on Linux the docker0 address, and nowhere else."
+  OLLAMA_ADDR=127.0.0.1
+  if [ "$(uname -s)" = Linux ]; then
+    OLLAMA_ADDR=$(ip -4 -o addr show docker0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+    [ -n "$OLLAMA_ADDR" ] || fail "--external-ollama on Linux needs the docker0 bridge, where Ollama listens."
+  fi
+  code=$(command curl -s -o /dev/null -m 5 -w '%{http_code}' "http://$OLLAMA_ADDR:$OLLAMA_PORT/api/version" 2>/dev/null)
+  [ "$code" = 200 ] \
+    || fail "no Ollama answers at http://$OLLAMA_ADDR:$OLLAMA_PORT (HTTP $code). Install and start it as README \"External Ollama (native)\" says, with its models pulled."
 fi
 
 # The reviewed collector pin (#532): the evaluator's file, never the checkout's.
@@ -31299,6 +33685,12 @@ fi
 # LAN mode's configuration, switched to once the default one is up and set up.
 LAN_COMPOSE_FILE="$CHECKOUT/docker-compose.yml:$CHECKOUT/docker-compose.lan.yml:$HARNESS/docker-compose.verify.yml:$HARNESS/docker-compose.lan.verify.yml"
 export RAG_VERIFY_LAN="$LAN"
+# External-Ollama mode (#673): its configuration from the start.
+export RAG_VERIFY_EXTERNAL_OLLAMA="$EXTERNAL"
+if [ "$EXTERNAL" = 1 ]; then
+  export COMPOSE_FILE="$CHECKOUT/docker-compose.yml:$CHECKOUT/docker-compose.external-ollama.yml:$HARNESS/docker-compose.verify.yml:$HARNESS/docker-compose.external-ollama.verify.yml"
+  GUARD_MODE=external-ollama
+fi
 # Query-only mode's configuration (#670), switched to by query-only-mode.
 QUERY_ONLY_COMPOSE_FILE="$CHECKOUT/docker-compose.yml:$CHECKOUT/docker-compose.query-only.yml:$HARNESS/docker-compose.verify.yml"
 [ "$CMD" != query-only-mode ] || QUERY_ONLY="${RAG_VERIFY_QUERY_ONLY:-0}"
@@ -31414,6 +33806,9 @@ do_seed() {
   if ! docker volume inspect "$MODELS" >/dev/null 2>&1; then
     docker volume create --label rag-verify.models=1 "$MODELS" >/dev/null || fail "could not create the volume $MODELS."
   fi
+  # External-Ollama mode (#673): the models are the host Ollama's own; nothing
+  # in the project uses the copy, so it isn't checked or filled.
+  [ "$EXTERNAL" = 0 ] || return 0
   if ! docker volume inspect "$LIVE_MODELS" >/dev/null 2>&1; then
     printf 'note: there is no %s volume to copy the models from, so the verify\n' "$LIVE_MODELS"
     printf 'project'"'"'s ollama will pull them into %s (this needs the internet).\n' "$MODELS"
@@ -31489,8 +33884,37 @@ for svc, service in services.items():
     allowed = SERVICE_KEYS
     if svc in ('otel-collector', 'otel-capture'):
         allowed = allowed | {'profiles', 'mem_limit', 'cpus', 'stop_grace_period', 'read_only', 'logging'}
+    if mode == 'external-ollama' and svc == 'ollama-relay':
+        allowed = allowed | {'extra_hosts'}
     if extra(service, allowed):
         problems.append(f"(h) service {svc!r} uses keys not allowed: {extra(service, allowed)}")
+
+# (k) external-Ollama mode (#673): only the ollama-relay (#966) names the host,
+# exactly as the overlay does: nginx:1.29-alpine, host.docker.internal at
+# host-gateway, and the alias `ollama` on rag-internal; api and weaviate name
+# no host; the ollama service is left out.
+RELAY_ALIAS = {'rag-internal': {'aliases': ['ollama']}}
+if mode == 'external-ollama':
+    for svc in ('api', 'weaviate'):
+        hosts = (services.get(svc) or {}).get('extra_hosts')
+        if hosts is not None:
+            problems.append(f"(k) service {svc!r} sets extra_hosts {hosts!r}; only ollama-relay may")
+    relay = services.get('ollama-relay')
+    if relay is not None:
+        if normalise(relay.get('image') or '') != 'nginx:1.29-alpine':
+            problems.append(f"(k) ollama-relay uses the image {relay.get('image')!r}, not nginx:1.29-alpine")
+        hosts = relay.get('extra_hosts')
+        if isinstance(hosts, dict):
+            hosts = [f"{name}={value}" for name, value in hosts.items()]
+        if not (isinstance(hosts, list) and len(hosts) == 1
+                and hosts[0] in ('host.docker.internal=host-gateway', 'host.docker.internal:host-gateway')):
+            problems.append(f"(k) ollama-relay sets extra_hosts {hosts!r}; only "
+                            f"['host.docker.internal:host-gateway'] is allowed")
+        if relay.get('networks') != RELAY_ALIAS:
+            problems.append(f"(k) ollama-relay joins {relay.get('networks')!r}; only "
+                            f"{RELAY_ALIAS!r} is allowed")
+    if 'ollama' in services:
+        problems.append("(k) the ollama service must be left out in external-Ollama mode")
 if {'otel-collector', 'otel-capture'} & services.keys():
     import runpy
     harness = sys.argv[5] if len(sys.argv) > 5 else checkout
@@ -31571,7 +33995,8 @@ for svc, service in services.items():
     for name, options in joined.items():
         if name not in networks:
             problems.append(f"(j) service {svc!r} joins the undeclared network {name!r}")
-        if options:
+        if options and not (mode == 'external-ollama' and svc == 'ollama-relay'
+                            and {name: options} == RELAY_ALIAS):
             problems.append(f"(j) service {svc!r} sets options on network {name!r}")
 
 # (c) exactly one published port: the proxy, on loopback, the verify port,
@@ -31738,6 +34163,10 @@ do_up() {
                  docker compose -p "$PROJECT" logs --tail 50 "$service" ;;
             esac
           done
+      if [ "$EXTERNAL" = 1 ]; then
+        printf '\n── the api container'"'"'s Ollama check (#673) ──\n'
+        docker compose -p "$PROJECT" exec -T api python -m ollama_check </dev/null || true
+      fi
       [ "$CMD" != run ] || fail "the verify project did not come up; run removes it now."
       fail "the verify project did not come up; it is left running for inspection (stack.sh down removes it)."
     fi
@@ -31750,13 +34179,16 @@ do_up() {
   [ "$code" = 200 ] || fail "$RAG_API/health did not return 200 within 60 seconds (last: $code)."
   [ "$LAN" = 0 ] || lan_switch
   printf '\nThe verify project is up at %s. To point commands at it:\n\n' "${RAG_API%/api}"
-  for var in COMPOSE_PROJECT_NAME COMPOSE_FILE RAG_API RAG_EXPECTED_PROXY_PORT RAG_EXPORTS_DIR RAG_VERIFY_PORT RAG_VERIFY_TELEMETRY RAG_VERIFY_LAN RAG_VERIFY_QUERY_ONLY; do
+  for var in COMPOSE_PROJECT_NAME COMPOSE_FILE RAG_API RAG_EXPECTED_PROXY_PORT RAG_EXPORTS_DIR RAG_VERIFY_PORT RAG_VERIFY_TELEMETRY RAG_VERIFY_LAN RAG_VERIFY_QUERY_ONLY RAG_VERIFY_EXTERNAL_OLLAMA; do
     printf 'export %s=%q\n' "$var" "${!var}"
   done
   if [ "$LAN" = 1 ]; then
     for var in CURL_CA_BUNDLE SSL_CERT_FILE RAG_VERIFY_LAN_CERT; do
       printf 'export %s=%q\n' "$var" "${!var}"
     done
+  fi
+  if [ "$EXTERNAL" = 1 ]; then
+    printf 'export %s=%q\n' RAG_VERIFY_OLLAMA_PORT "$RAG_VERIFY_OLLAMA_PORT"
   fi
   if [ "$TELEMETRY" = 1 ]; then
     for var in COMPOSE_PROFILES RAG_VERIFY_HARNESS RAG_VERIFY_CHECKOUT RAG_VERIFY_OTEL_ENABLED RAG_VERIFY_TELEMETRY_PIN; do
@@ -31787,6 +34219,13 @@ case "$CMD" in
     [ "$LAN" = 0 ] || [ "${#ARGS[@]}" -gt 0 ] || ARGS=(18_lan)
     # A query-only run checks query-only mode (#670).
     [ "$QUERY_ONLY" = 0 ] || [ "${#ARGS[@]}" -gt 0 ] || ARGS=(24_query_only)
+    # An external-Ollama run checks external-Ollama mode (#673), or with `all`
+    # runs every suite (#954): all.sh with no names.
+    if [ "$EXTERNAL" = 1 ] && [ "${ARGS[*]-}" = all ]; then
+      ARGS=()
+    elif [ "$EXTERNAL" = 1 ] && [ "${#ARGS[@]}" -eq 0 ]; then
+      ARGS=(26_external_ollama)
+    fi
     # In the background with job control on, all.sh leads a process group of
     # its own (pgid $!), which stop_suite ends; and `wait`, unlike a foreground
     # command, returns as soon as INT or TERM arrives, so the traps act at once.
@@ -32132,6 +34571,33 @@ restart_timing_check() {
     check "restart reaches healthy within ${limit}s" 1 "took ${elapsed}s"
   else
     check "restart reaches healthy within ${limit}s" 1 "not healthy after $((limit * 2))s"
+  fi
+}
+
+# regeneration_retry_check <check name> <session id> <pair id> <answer file>:
+# regenerates one pair and records the result as a check that passes on 200.
+# A 502 PAIR_GENERATION_FAILED is the model's reply being unusable, which the
+# API says to try again, so only that answer is tried again, 3 attempts at most;
+# any other answer stops at once (#483). A pass after a retry prints the
+# attempt count and each retried answer, so a recurring flake shows in the log
+# (RD-260). The last answer's body is left in <answer file>.
+regeneration_retry_check() {
+  local name="$1" sid="$2" pid="$3" out="$4" attempt code="" error="" retried=""
+  for attempt in 1 2 3; do
+    _rag_require_lock_owner
+    code=$(curl -s -m 1920 -o "$out" -w '%{http_code}' -X POST \
+      "$API/goldstandard/regenerate" -H 'Content-Type: application/json' \
+      -d "{\"session_id\":\"$sid\",\"pair_id\":\"$pid\"}")
+    error=$(python3 -c "import json,sys
+try: print(json.load(open(sys.argv[1]))['error']['code'])
+except Exception: print('')" "$out" 2>/dev/null)
+    { [ "$code" = 502 ] && [ "$error" = PAIR_GENERATION_FAILED ]; } || break
+    [ "$attempt" = 3 ] || retried="${retried:+$retried, }attempt $attempt HTTP $code $error"
+  done
+  [ "$code" = 200 ]
+  check "$name" $? "HTTP $code${error:+ $error} after $attempt attempt(s)"
+  if [ "$code" = 200 ] && [ "$attempt" -gt 1 ]; then
+    printf '      passed on attempt %s of 3; retried: %s\n' "$attempt" "$retried"
   fi
 }
 
@@ -35318,14 +37784,27 @@ finally:
 # Build and answer models (#671): preparation and gold standard generation use
 # the build model, query uses the answer model.
 #
-# Slow only (it pulls a small model and makes real LLM calls), so a run with
-# RAG_SKIP_SLOW=1 skips it; every other check stays on one model. It runs
+# Its model checks are slow (they pull a small model and make real LLM calls),
+# so a run with RAG_SKIP_SLOW=1 skips them; its host test (below) runs in every
+# run but an external-Ollama one. Every other check stays on one model. It runs
 # llm_split.py in the api container with BUILD_LLM_MODEL set to a small model
 # for that process only, leaving the answer model as compose sets it: the API
 # itself and the compose settings are not changed. Its collection is
 # VfyLlmSplit, removed at the end; it creates no preparation document and no
-# gold standard session.
+# gold standard session. Its model pull is retried on a 5xx; a pull that fails
+# anyway is one failed check, with the model checks skipped (#922).
+# ../tests/test_llm_split.py checks both on the host, in every run but an
+# external-Ollama one.
+#
+# External-Ollama mode (#673) skips it: the Ollama there is the host's own,
+# shared with other apps, and rag-docker never pulls or deletes a model in it.
 cd "$(dirname "$0")" && . ./lib.sh
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  section "Build and answer models (#671)"
+  skip "preparation and gold standard on the build model, query on the answer model" \
+    "external-Ollama mode: this suite pulls and deletes qwen2.5:0.5b, and an external Ollama is shared, so rag-docker never writes models to it (#673)"
+  summary; exit $?
+fi
 REPO_ROOT="$(cd ../.. && pwd)"
 FIX="${RAG_FIXTURES:-/tmp/rag-verify-fixtures}"
 [ -d "$FIX" ] || python3 ./fixtures.py "$FIX" >/dev/null
@@ -35336,6 +37815,9 @@ OUT="$(mktemp)"
 trap 'rm -f "$OUT" /tmp/vfy_llm_split_ingest.json' EXIT
 
 section "Build and answer models (#671)"
+
+python3 "$REPO_ROOT/scripts/tests/test_llm_split.py"
+check "llm_split.py retries its model pull on a 5xx and reports a failed pull as one setup error (#922)" $?
 
 if [ "$SKIP_SLOW" = "1" ]; then
   skip "preparation and gold standard on the build model, query on the answer model" \
@@ -35351,9 +37833,18 @@ check_eq "the collection for the query is ingested" "$(wait_for_job "/ingest/job
 
 (cd "$REPO_ROOT" && docker compose exec -T -e BUILD_LLM_MODEL="$SMALL" -e RAG_LLM_SPLIT_COLLECTION="$C" \
   api python - < scripts/verify/llm_split.py) > "$OUT"
-check "llm_split.py ran to the end" $? "$(tail -c 400 "$OUT")"
+ran=$?
 
 f() { python3 -c "import json,sys;print(json.loads(open(sys.argv[1]).read().strip().splitlines()[-1]).get(sys.argv[2]))" "$OUT" "$1" 2>/dev/null; }
+# A pull that failed is one setup error, not a failure of every check below (#922).
+setup_error="$(f setup_error)"
+if [ -n "$setup_error" ] && [ "$setup_error" != "None" ]; then
+  check "the build model is pulled into the verify project's Ollama" 1 "$setup_error"
+  skip "the build and answer model checks" "they need the build model pulled"
+  drop_collection "$C"
+  summary; exit $?
+fi
+check "llm_split.py ran to the end" "$ran" "$(tail -c 400 "$OUT")"
 check_eq "with BUILD_LLM_MODEL set, the API resolves it as the build model" "$(f build_model)" "$SMALL"
 answer="$(f answer_model)"
 [ -n "$answer" ] && [ "$answer" != "None" ] && [ "$answer" != "$SMALL" ]
@@ -35388,20 +37879,35 @@ standard pair and one query through the services' own code, recording the model
 Ollama reports in each /api/chat reply (the calls themselves are unchanged).
 Preparation writes its parts to a temporary folder and the pair isn't stored,
 so nothing is left behind; the build model is deleted from Ollama at the end.
+The pull is tried again when Ollama answers with a 5xx (3 attempts, waiting 5 s
+and then 10 s); a pull that still fails, or fails another way, runs no task and
+is reported as `setup_error` (#922).
 Prints one JSON line: the resolved models (as set, and as `name:tag`) and, per
 task, the sorted set of models that answered (Ollama's names, `name:tag`) and,
-when the task raised, `<task>_error`.
+when the task raised, `<task>_error`; or, when the pull failed, `setup_error`.
+
+In external-Ollama mode (RAG_EXTERNAL_OLLAMA=true) it refuses before any request
+and exits 2: that Ollama is shared, and rag-docker never pulls or deletes a model
+in it (#673). Suite 23 skips in that mode before it gets here.
 """
 import asyncio
 import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import httpx
 
 from config import settings
+
+if settings.rag_external_ollama:
+    print(f"llm_split.py: refused in external-Ollama mode (RAG_EXTERNAL_OLLAMA=true): it pulls and "
+          f"deletes {settings.build_model}, and an external Ollama is shared, so rag-docker never "
+          "writes models to it (#673)", file=sys.stderr)
+    sys.exit(2)
+
 from services import goldstandard, preparation, preparation_jobs, rag_pipeline
 
 COLLECTION = os.environ["RAG_LLM_SPLIT_COLLECTION"]
@@ -35422,9 +37928,30 @@ out = {"build_model": settings.build_model, "answer_model": settings.answer_mode
        "answer_tagged": tagged(settings.answer_model)}
 build = settings.build_model
 
-# The build model, pulled into the verify project's Ollama (removed below).
-httpx.post(f"{BASE}/api/pull", json={"name": build, "stream": False},
-           timeout=1800).raise_for_status()
+# The build model, pulled into the verify project's Ollama (removed below). A
+# 5xx, which a busy Ollama gives now and then, is tried again (#922).
+PULL_WAITS = (5, 10)                  # seconds before the 2nd and the 3rd attempt
+PULL_ATTEMPTS = len(PULL_WAITS) + 1
+
+
+def pull(name):
+    """Pulls name into Ollama: None once it is pulled, else why it wasn't."""
+    for attempt in range(1, PULL_ATTEMPTS + 1):
+        try:
+            response = httpx.post(f"{BASE}/api/pull", json={"name": name, "stream": False},
+                                  timeout=1800)
+        except httpx.HTTPError as exc:
+            return f"{type(exc).__name__}: {exc}"
+        if response.is_success:
+            return None
+        if response.status_code < 500 or attempt == PULL_ATTEMPTS:
+            tries = f"{attempt} attempt" + ("s" if attempt > 1 else "")
+            return f"HTTP {response.status_code} after {tries}: {response.text[:200]}"
+        wait = PULL_WAITS[attempt - 1]
+        print(f"pull of {name}: attempt {attempt} of {PULL_ATTEMPTS} answered HTTP "
+              f"{response.status_code}; trying again in {wait} s", file=sys.stderr)
+        time.sleep(wait)
+
 
 seen = []
 real_post = httpx.AsyncClient.post
@@ -35478,9 +38005,13 @@ async def query():
 
 
 try:
-    task("prepare", prepare())
-    task("goldstandard", gold_pair())
-    task("query", query())
+    failed = pull(build)
+    if failed:
+        out["setup_error"] = f"could not pull {build} into the verify project's Ollama: {failed}"
+    else:
+        task("prepare", prepare())
+        task("goldstandard", gold_pair())
+        task("query", query())
 finally:
     httpx.AsyncClient.post = real_post
     try:
@@ -36889,6 +39420,612 @@ if __name__ == "__main__":
     sys.exit(main(sys.argv))
 ```
 
+### scripts/verify/25_weaviate_upgrade.sh
+
+```bash
+#!/usr/bin/env bash
+# The Weaviate upgrade path (#805): data written by the previous Weaviate opens
+# on the checkout's, and a restart after a Raft snapshot works on upgraded data.
+#
+# Full runs only (maintainer decision 2026-11-26): a run with RAG_SKIP_SLOW=1,
+# CI's among them, skips it. The tag it upgrades from is RAG_WEAVIATE_FROM, or
+# else the one in origin/main's docker-compose.yml, the last release; the tag it
+# upgrades to is the checkout's. When they are the same, the write, restart and
+# restart-after-snapshot steps still run on that one version.
+#
+# Only on the verify project as stack.sh sets it up (the condition of removing
+# its volumes, #465): weaviate_upgrade.py creates a throwaway container, volume
+# and internal network labelled as part of rag-verify, publishes nothing, and
+# removes them at the end; `stack.sh down` removes whatever a killed run leaves.
+# It never touches the project's own services or volumes, and removes no image.
+cd "$(dirname "$0")" && . ./lib.sh
+REPO_ROOT="$(cd ../.. && pwd)"
+require_stack
+OUT="$(mktemp)"; ERR="$(mktemp)"; CONFIG="$(mktemp)"
+trap 'rm -f "$OUT" "$ERR" "$CONFIG"' EXIT
+
+section "Weaviate upgrade path (#805)"
+
+if [ "$SKIP_SLOW" = "1" ]; then
+  skip "the Weaviate upgrade path from the release on main to the checkout" \
+    "full runs only; set RAG_SKIP_SLOW=0 to include it"
+  summary; exit $?
+fi
+
+refusal=$(volume_removal_refusal_reason)
+if [ -n "$refusal" ]; then
+  check "the Weaviate upgrade path runs only on the verify project" 1 "$refusal"
+  summary; exit $?
+fi
+
+_rag_require_lock_owner
+if ! (cd "$REPO_ROOT" && docker compose config --format json) > "$CONFIG" 2> "$ERR"; then
+  check "the verify project's configuration resolves" 1 "$(tail -c 400 "$ERR")"
+  summary; exit $?
+fi
+api_image=$(cd "$REPO_ROOT" && docker compose images -q api 2>/dev/null | head -n 1)
+if [ -z "$api_image" ]; then
+  check "the verify project's api image is there" 1 "docker compose images -q api gave nothing"
+  summary; exit $?
+fi
+
+python3 ./weaviate_upgrade.py run --checkout "$REPO_ROOT" --api-image "$api_image" \
+  --compose-json "$CONFIG" > "$OUT" 2> "$ERR"
+status=$?
+lines=0
+while IFS=$'\t' read -r result name detail; do
+  case "$result" in
+    PASS) check "$name" 0; lines=$((lines+1)) ;;
+    FAIL) check "$name" 1 "$detail"; lines=$((lines+1)) ;;
+  esac
+done < "$OUT"
+if [ "$lines" -eq 0 ] || { [ "$status" -ne 0 ] && [ "$FAIL" -eq 0 ]; }; then
+  check "weaviate_upgrade.py ran to the end" 1 "exit $status: $(tail -c 600 "$ERR")"
+fi
+summary
+```
+
+### scripts/verify/weaviate_upgrade.py
+
+```python
+"""The Weaviate upgrade path, on throwaway resources of the verify project (#805).
+
+Run by 25_weaviate_upgrade.sh, in full runs only. Host side, standard library, Python 3.9+:
+
+    python3 weaviate_upgrade.py run --checkout DIR --api-image ID --compose-json FILE
+
+FILE is the verify project's `docker compose config --format json`. The check starts the
+previous Weaviate tag (RAG_WEAVIATE_FROM, or the tag in origin/main's docker-compose.yml) on a
+fresh volume, writes a collection with vectors, stops it, starts the checkout's tag on the same
+volume and compares what reads back. It then makes Weaviate take a Raft snapshot, restarts it
+and compares again.
+
+Everything it creates, a container, a volume and an internal network, is named
+rag-verify-wvup-<hex> and labelled as part of the rag-verify project, so `stack.sh down` removes
+whatever a killed run leaves; nothing is published on the host. The requests come from one-off
+containers of the verify project's api image, which run this same file in client mode:
+
+    python - client <phase> <host> < weaviate_upgrade.py      (in the api image)
+
+with the weaviate-client the API uses. Images are never removed: the previous tag may be the one
+the live stack runs.
+
+Prints one line per check, `PASS<TAB>name` or `FAIL<TAB>name<TAB>detail`, and exits 1 when any
+check failed.
+"""
+import json
+import math
+import os
+import re
+import secrets
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+IMAGE = 'semitechnologies/weaviate'
+TAG = re.compile(r'^\d+\.\d+\.\d+$')
+COMPOSE_PIN = re.compile(r'^\s+image: ' + re.escape(IMAGE) + r':(\S+)\s*$', re.M)
+LABEL_PROJECT = 'com.docker.compose.project=rag-verify'
+LABEL_CHECK = 'rag-verify.check=weaviate-upgrade'
+# Low enough that a snapshot is taken within the check (compose: 128 and 30).
+SNAPSHOT_ENV = {'RAFT_SNAPSHOT_THRESHOLD': '8', 'RAFT_SNAPSHOT_INTERVAL': '2'}
+DATA_PATH = '/var/lib/weaviate'
+COLLECTION = 'VfyUpgrade'
+CHURN_PREFIX = 'VfyUpgradeChurn'
+OBJECTS = 12
+CHURN = 12
+DIMENSIONS = 8
+READY_S = 300
+SNAPSHOT_S = 180
+STOP_GRACE_S = 60
+POLL_S = 2
+VECTOR_TOLERANCE = 1e-6
+DISTANCE_TOLERANCE = 1e-5
+
+
+class Refusal(Exception):
+    """The check can't run as asked; the message says why and what to do."""
+
+
+class StepFailed(Exception):
+    def __init__(self, detail):
+        super().__init__(detail)
+        self.detail = detail
+
+
+# ── tags (D2) ────────────────────────────────────────────────────────────────
+
+def _version(tag):
+    return tuple(int(part) for part in tag.split('.'))
+
+
+def git_main_compose(checkout):
+    """origin/main's docker-compose.yml, or None when it can't be read. Never fetches."""
+    try:
+        result = subprocess.run(['git', '-C', str(checkout), 'show', 'origin/main:docker-compose.yml'],
+                                capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def resolve_tags(compose, env, main_compose):
+    """(from_tag, from_source, to_tag). `main_compose` is a callable giving origin/main's
+    docker-compose.yml text, or None."""
+    image = str(compose.get('services', {}).get('weaviate', {}).get('image', ''))
+    prefix = IMAGE + ':'
+    to_tag = image[len(prefix):] if image.startswith(prefix) else ''
+    if not TAG.match(to_tag):
+        raise Refusal("the checkout's Weaviate image is '{}', not {}:<X.Y.Z>".format(image, IMAGE))
+    override = env.get('RAG_WEAVIATE_FROM', '')
+    if override:
+        from_tag, source = override, 'RAG_WEAVIATE_FROM'
+        if not TAG.match(from_tag):
+            raise Refusal("RAG_WEAVIATE_FROM must be a plain X.Y.Z Weaviate tag, not '{}'".format(from_tag))
+    else:
+        text = main_compose()
+        match = COMPOSE_PIN.search(text) if text is not None else None
+        if match is None:
+            raise Refusal("origin/main's docker-compose.yml can't be read or names no {} image; "
+                          "set RAG_WEAVIATE_FROM=<X.Y.Z> to the tag to upgrade from".format(IMAGE))
+        from_tag, source = match.group(1), 'origin/main'
+        if not TAG.match(from_tag):
+            raise Refusal("origin/main pins Weaviate '{}', not a plain X.Y.Z tag; "
+                          "set RAG_WEAVIATE_FROM=<X.Y.Z>".format(from_tag))
+    if _version(from_tag) > _version(to_tag):
+        raise Refusal('{} ({}) is newer than the checkout\'s {}: that is not an upgrade'.format(
+            from_tag, source, to_tag))
+    return from_tag, source, to_tag
+
+
+def weaviate_env(compose):
+    """The verify project's weaviate environment, with the snapshot settings lowered."""
+    env = compose.get('services', {}).get('weaviate', {}).get('environment') or {}
+    if isinstance(env, list):          # compose normally gives a mapping; accept KEY=VALUE too
+        env = dict(item.split('=', 1) if '=' in item else (item, '') for item in env)
+    merged = {str(key): '' if value is None else str(value) for key, value in env.items()}
+    merged.update(SNAPSHOT_ENV)
+    return ['{}={}'.format(key, merged[key]) for key in sorted(merged)]
+
+
+# ── comparing what reads back (S8) ───────────────────────────────────────────
+
+def compare(baseline, current):
+    """None when `current` reads back as `baseline`, else the first difference."""
+    if current.get('schema') != baseline.get('schema'):
+        return 'schema differs: {} != {}'.format(json.dumps(current.get('schema')),
+                                                 json.dumps(baseline.get('schema')))
+    if current.get('count') != baseline.get('count'):
+        return 'count {} != {}'.format(current.get('count'), baseline.get('count'))
+    want, got = baseline.get('objects', {}), current.get('objects', {})
+    if sorted(got) != sorted(want):
+        return 'object ids differ: {} != {}'.format(sorted(got), sorted(want))
+    for key in sorted(want):
+        if got[key].get('properties') != want[key].get('properties'):
+            return 'object {} properties {} != {}'.format(key, got[key].get('properties'),
+                                                          want[key].get('properties'))
+        a, b = got[key].get('vector') or [], want[key].get('vector') or []
+        if len(a) != len(b) or any(abs(x - y) > VECTOR_TOLERANCE for x, y in zip(a, b)):
+            return 'object {} vector {} != {}'.format(key, a, b)
+    a, b = current.get('near', []), baseline.get('near', [])
+    if [hit[0] for hit in a] != [hit[0] for hit in b]:
+        return 'nearVector ids {} != {}'.format([hit[0] for hit in a], [hit[0] for hit in b])
+    for (key, x), (_, y) in zip(a, b):
+        if abs(x - y) > DISTANCE_TOLERANCE:
+            return 'nearVector distance of {} {} != {}'.format(key, x, y)
+    return None
+
+
+# ── Docker ───────────────────────────────────────────────────────────────────
+
+class Docker:
+    def run(self, args, input=None, timeout=120):
+        try:
+            result = subprocess.run(['docker'] + list(args), input=input, capture_output=True,
+                                    text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return 124, '', 'docker {} timed out after {}s'.format(' '.join(args[:2]), timeout)
+        except OSError as exc:
+            return 127, '', str(exc)
+        return result.returncode, result.stdout, result.stderr
+
+
+def _tail(text, lines=5):
+    return ' | '.join(line.strip() for line in (text or '').strip().splitlines()[-lines:])
+
+
+def _one_line(text, limit=800):
+    text = re.sub(r'\s+', ' ', str(text)).strip()
+    return text if len(text) <= limit else text[:limit] + '...'
+
+
+class Run:
+    def __init__(self, docker, api_image, compose, tags, script, sleep=time.sleep, clock=time.monotonic,
+                 name=None, out=sys.stdout):
+        self.docker = docker
+        self.api_image = api_image
+        self.compose = compose
+        self.from_tag, self.source, self.to_tag = tags
+        self.script = script
+        self.sleep = sleep
+        self.clock = clock
+        self.name = name or 'rag-verify-wvup-' + secrets.token_hex(4)
+        self.out = out
+        self.failed = False
+
+    # results
+    def result(self, name, ok, detail=''):
+        if ok:
+            self.out.write('PASS\t{}\n'.format(_one_line(name)))
+        else:
+            self.failed = True
+            self.out.write('FAIL\t{}\t{}\n'.format(_one_line(name), _one_line(detail or 'failed')))
+        self.out.flush()
+
+    def labels(self):
+        return ['--label', LABEL_PROJECT, '--label', LABEL_CHECK]
+
+    # resources
+    def cleanup_leftovers(self):
+        filters = ['--filter', 'label=' + LABEL_PROJECT, '--filter', 'label=' + LABEL_CHECK]
+        for listing, remove in ((['ps', '-aq'], ['rm', '-f']), (['volume', 'ls', '-q'], ['volume', 'rm']),
+                                (['network', 'ls', '-q'], ['network', 'rm'])):
+            code, out, _ = self.docker.run(listing + filters)
+            ids = out.split() if code == 0 else []
+            if ids:
+                self.docker.run(remove + ids)
+
+    def ensure_image(self, tag):
+        image = '{}:{}'.format(IMAGE, tag)
+        if self.docker.run(['image', 'inspect', image])[0] == 0:
+            return
+        code, out, err = self.docker.run(['pull', image], timeout=600)
+        if code != 0:
+            raise StepFailed('docker pull {} failed: {}'.format(image, _tail(out + '\n' + err)))
+
+    def create(self):
+        for args in (['network', 'create', '--internal'] + self.labels() + [self.name],
+                     ['volume', 'create'] + self.labels() + [self.name]):
+            code, out, err = self.docker.run(args)
+            if code != 0:
+                raise StepFailed('docker {} failed: {}'.format(' '.join(args[:2]), _tail(out + '\n' + err)))
+
+    def diagnostics(self):
+        _, state, _ = self.docker.run(['inspect', '-f', '{{.State.Status}} exit={{.State.ExitCode}}', self.name])
+        _, out, err = self.docker.run(['logs', '--tail', '20', self.name])
+        return 'state: {}; last log lines: {}'.format(state.strip() or 'unknown', _tail(out + '\n' + err, 20))
+
+    def start(self, tag):
+        args = ['run', '-d', '--name', self.name] + self.labels() + ['--network', self.name,
+                '-v', '{}:{}'.format(self.name, DATA_PATH)]
+        for pair in weaviate_env(self.compose):
+            args += ['-e', pair]
+        args.append('{}:{}'.format(IMAGE, tag))
+        code, out, err = self.docker.run(args, timeout=300)
+        if code != 0:
+            raise StepFailed('docker run {}:{} failed: {}'.format(IMAGE, tag, _tail(out + '\n' + err)))
+        self.wait_ready()
+
+    def wait_ready(self):
+        deadline = self.clock() + READY_S
+        while True:
+            code, _, _ = self.docker.run(['exec', self.name, 'wget', '-q', '--spider',
+                                          'http://localhost:8080/v1/.well-known/ready'], timeout=30)
+            if code == 0:
+                return
+            _, running, _ = self.docker.run(['inspect', '-f', '{{.State.Running}}', self.name])
+            if running.strip() != 'true':
+                raise StepFailed('the container stopped before it was ready; ' + self.diagnostics())
+            if self.clock() >= deadline:
+                raise StepFailed('not ready within {}s; {}'.format(READY_S, self.diagnostics()))
+            self.sleep(POLL_S)
+
+    def stop(self):
+        code, out, err = self.docker.run(['stop', '-t', str(STOP_GRACE_S), self.name], timeout=STOP_GRACE_S + 60)
+        if code != 0:
+            raise StepFailed('docker stop failed: {}'.format(_tail(out + '\n' + err)))
+
+    def client(self, phase):
+        args = ['run', '--rm', '-i', '--network', self.name] + self.labels() + [
+            self.api_image, 'python', '-', 'client', phase, self.name]
+        code, out, err = self.docker.run(args, input=self.script, timeout=600)
+        lines = [line for line in out.strip().splitlines() if line.strip()]
+        try:
+            answer = json.loads(lines[-1]) if lines else None
+        except ValueError:
+            answer = None
+        if code != 0 or not isinstance(answer, dict):
+            raise StepFailed('client {} failed (exit {}): {}'.format(phase, code, _tail(err + '\n' + out)))
+        return answer
+
+    def version(self, want):
+        got = self.client('meta').get('version')
+        if got != want:
+            raise StepFailed('/v1/meta reports {!r}, wanted {!r}'.format(got, want))
+
+    def snapshots(self):
+        code, out, _ = self.docker.run(['exec', self.name, 'find', DATA_PATH, '-path', '*snapshots*',
+                                        '-name', 'meta.json'], timeout=60)
+        return set(out.split()) if code == 0 else set()
+
+    def raft_listing(self):
+        _, out, err = self.docker.run(['exec', self.name, 'find', DATA_PATH + '/raft'], timeout=60)
+        return _tail(out + '\n' + err, 40)
+
+    def wait_snapshot(self, before):
+        deadline = self.clock() + SNAPSHOT_S
+        while True:
+            if self.snapshots() - before:
+                return
+            if self.clock() >= deadline:
+                raise StepFailed('no new Raft snapshot within {}s; {} holds: {}'.format(
+                    SNAPSHOT_S, DATA_PATH + '/raft', self.raft_listing()))
+            self.sleep(POLL_S)
+
+    def remove(self):
+        self.docker.run(['rm', '-f', self.name], timeout=120)
+        self.docker.run(['volume', 'rm', self.name])
+        self.docker.run(['network', 'rm', self.name])
+        left = []
+        for kind, listing in (('container', ['ps', '-aq']), ('volume', ['volume', 'ls', '-q']),
+                              ('network', ['network', 'ls', '-q'])):
+            code, out, _ = self.docker.run(listing + ['--filter', 'name=' + self.name,
+                                                      '--filter', 'label=' + LABEL_CHECK])
+            if code != 0 or out.strip():
+                left.append(kind)
+        self.result('the throwaway container, volume and network are removed', not left,
+                    'left: ' + ', '.join(left) + ' ' + self.name)
+
+    # the steps (S6)
+    def steps(self):
+        f, t = self.from_tag, self.to_tag
+
+        def step(name, action):
+            try:
+                action()
+            except StepFailed as exc:
+                self.result(name, False, exc.detail)
+                return False
+            self.result(name, True)
+            return True
+
+        state = {}
+
+        def first_start():
+            self.ensure_image(f)
+            self.create()
+            self.start(f)
+            self.version(f)
+
+        def write():
+            state['baseline'] = self.client('write')
+            if state['baseline'].get('count') != OBJECTS:
+                raise StepFailed('wrote {} objects, {} read back'.format(OBJECTS, state['baseline'].get('count')))
+
+        def upgrade():
+            self.stop()
+            code, out, err = self.docker.run(['rm', self.name])
+            if code != 0:
+                raise StepFailed('docker rm failed: {}'.format(_tail(out + '\n' + err)))
+            self.start(t)
+            self.version(t)
+
+        def same(after):
+            def check():
+                current = self.client('read')
+                difference = compare(state['baseline'], current)
+                if difference:
+                    raise StepFailed(difference)
+                if after:
+                    churned = [c for c in current.get('collections', []) if c.startswith(CHURN_PREFIX)]
+                    if churned:
+                        raise StepFailed('throwaway collections still exist: {}'.format(churned))
+            return check
+
+        def snapshot():
+            before = self.snapshots()
+            answer = self.client('churn')
+            if answer.get('churned') != CHURN:
+                raise StepFailed('churn answered {}'.format(answer))
+            self.wait_snapshot(before)
+
+        def restart():
+            self.stop()
+            code, out, err = self.docker.run(['start', self.name], timeout=120)
+            if code != 0:
+                raise StepFailed('docker start failed: {}'.format(_tail(out + '\n' + err)))
+            self.wait_ready()
+            self.version(t)
+
+        plan = (
+            ('{f} starts on a fresh volume and reports {f}', first_start),
+            ('data written on {f} reads back ({n} objects with vectors)', write),
+            ("{t} starts on {f}'s volume and reports {t}", upgrade),
+            ('after the upgrade the schema, count, objects and nearVector match', same(False)),
+            ('{t} takes a Raft snapshot after {c} collections are created and deleted', snapshot),
+            ('{t} restarts after the snapshot and reports {t}', restart),
+            ('after the restart the data matches and the throwaway collections are gone', same(True)),
+        )
+        for name, action in plan:
+            if not step(name.format(f=f, t=t, n=OBJECTS, c=CHURN), action):
+                return
+
+    def run(self):
+        self.cleanup_leftovers()
+        try:
+            self.steps()
+        finally:
+            self.remove()
+        return 1 if self.failed else 0
+
+
+def host_main(argv, docker=None, env=None, main_compose=None, out=sys.stdout):
+    import argparse
+    parser = argparse.ArgumentParser(prog='weaviate_upgrade.py')
+    parser.add_argument('command', choices=['run'])
+    parser.add_argument('--checkout', required=True)
+    parser.add_argument('--api-image', required=True)
+    parser.add_argument('--compose-json', required=True)
+    args = parser.parse_args(argv)
+    env = os.environ if env is None else env
+    compose = json.loads(Path(args.compose_json).read_text())
+    if main_compose is None:
+        def main_compose():
+            return git_main_compose(args.checkout)
+    try:
+        tags = resolve_tags(compose, env, main_compose)
+    except Refusal as exc:
+        out.write('FAIL\tthe upgrade path to the checkout\'s Weaviate\t{}\n'.format(_one_line(exc)))
+        return 1
+    f, source, t = tags
+    out.write('PASS\tupgrade path {} ({}) -> {} (checkout){}\n'.format(
+        f, source, t, ': same version' if f == t else ''))
+    out.flush()
+    script = Path(__file__).read_text()
+    return Run(docker or Docker(), args.api_image, compose, tags, script, out=out).run()
+
+
+# ── client mode, in the api image ────────────────────────────────────────────
+
+def _http_json(host, path):
+    import urllib.request
+    with urllib.request.urlopen('http://{}:8080{}'.format(host, path), timeout=60) as response:
+        return json.loads(response.read().decode())
+
+
+def _connect(host):
+    import weaviate
+    deadline = time.monotonic() + 60
+    while True:
+        try:
+            return weaviate.connect_to_custom(http_host=host, http_port=8080, http_secure=False,
+                                              grpc_host=host, grpc_port=50051, grpc_secure=False)
+        except Exception:                          # noqa: BLE001 — gRPC can lag /ready
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(2)
+
+
+def _vector(i):
+    return [math.sin(i + k) for k in range(DIMENSIONS)]
+
+
+def _read(host, client):
+    from weaviate.classes.query import MetadataQuery
+    schema = _http_json(host, '/v1/schema/' + COLLECTION)
+    projection = {
+        'class': schema.get('class'),
+        'properties': sorted([p.get('name'), p.get('dataType')] for p in schema.get('properties', [])),
+        'vectorizer': schema.get('vectorizer'),
+        'vectorIndexType': schema.get('vectorIndexType'),
+        'distance': (schema.get('vectorIndexConfig') or {}).get('distance'),
+    }
+    coll = client.collections.get(COLLECTION)
+    count = coll.aggregate.over_all(total_count=True).total_count
+    objects = {}
+    for i in range(OBJECTS):
+        key = str(uuid.UUID(int=i + 1))
+        obj = coll.query.fetch_object_by_id(key, include_vector=True)
+        if obj is None:
+            objects[key] = {'properties': None, 'vector': None}
+            continue
+        vector = obj.vector
+        if isinstance(vector, dict):
+            vector = vector.get('default', next(iter(vector.values()), None))
+        objects[key] = {'properties': json.loads(json.dumps(obj.properties, sort_keys=True, default=str)),
+                        'vector': list(vector) if vector is not None else None}
+    hits = coll.query.near_vector(near_vector=[math.cos(k) for k in range(DIMENSIONS)], limit=5,
+                                  return_metadata=MetadataQuery(distance=True)).objects
+    near = [[str(hit.uuid), hit.metadata.distance] for hit in hits]
+    collections = sorted(c.get('class') for c in _http_json(host, '/v1/schema').get('classes', []))
+    return {'schema': projection, 'count': count, 'objects': objects, 'near': near, 'collections': collections}
+
+
+def client_main(argv):
+    phase, host = argv[0], argv[1]
+    if phase == 'meta':
+        print(json.dumps({'version': _http_json(host, '/v1/meta').get('version')}))
+        return 0
+    from datetime import datetime, timedelta, timezone
+    from weaviate.classes.config import Configure, DataType, Property, VectorDistances
+    from weaviate.classes.data import DataObject
+    client = _connect(host)
+    try:
+        if phase == 'write':
+            # As weaviate_client._create_collection_sync creates a collection, with its defaults.
+            client.collections.create(
+                name=COLLECTION,
+                vectorizer_config=Configure.Vectorizer.text2vec_ollama(
+                    # Never called: every object carries its vector.
+                    api_endpoint='http://ollama:11434', model='nomic-embed-text',
+                    vectorize_collection_name=False),
+                vector_index_config=Configure.VectorIndex.hnsw(distance_metric=VectorDistances.COSINE,
+                                                               ef_construction=128, max_connections=64, ef=64),
+                properties=[
+                    Property(name='content', data_type=DataType.TEXT, index_searchable=True, index_filterable=True),
+                    Property(name='source_file', data_type=DataType.TEXT, index_searchable=False, index_filterable=True),
+                    Property(name='source_type', data_type=DataType.TEXT, index_searchable=False, index_filterable=True),
+                    Property(name='chunk_index', data_type=DataType.INT, index_filterable=True),
+                    Property(name='chunk_strategy', data_type=DataType.TEXT, index_searchable=False, index_filterable=True),
+                    Property(name='chunk_size', data_type=DataType.INT, index_filterable=True),
+                    Property(name='chunk_overlap', data_type=DataType.INT, index_filterable=True),
+                    Property(name='created_at', data_type=DataType.DATE, index_filterable=True),
+                ])
+            start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+            objects = [DataObject(uuid=uuid.UUID(int=i + 1), vector=_vector(i), properties={
+                'content': 'Upgrade check chunk {} of the Weaviate upgrade path.'.format(i),
+                'source_file': 'upgrade-{}.txt'.format(i % 3), 'source_type': 'txt',
+                'chunk_index': i, 'chunk_strategy': 'fixed', 'chunk_size': 400, 'chunk_overlap': 40,
+                'created_at': start + timedelta(days=i)}) for i in range(OBJECTS)]
+            outcome = client.collections.get(COLLECTION).data.insert_many(objects)
+            if outcome.has_errors:
+                print('insert errors: {}'.format(getattr(outcome, 'errors', outcome)), file=sys.stderr)
+                return 1
+            print(json.dumps(_read(host, client)))
+        elif phase == 'read':
+            print(json.dumps(_read(host, client)))
+        elif phase == 'churn':
+            for i in range(CHURN):
+                name = '{}{}'.format(CHURN_PREFIX, i)
+                client.collections.create(name=name, vectorizer_config=Configure.Vectorizer.none())
+                client.collections.delete(name)
+            print(json.dumps({'churned': CHURN}))
+        else:
+            print('unknown phase {!r}'.format(phase), file=sys.stderr)
+            return 2
+    finally:
+        client.close()
+    return 0
+
+
+if __name__ == '__main__':
+    if len(sys.argv) > 1 and sys.argv[1] == 'client':
+        sys.exit(client_main(sys.argv[2:]))
+    sys.exit(host_main(sys.argv[1:]))
+```
+
 ### scripts/tests/test_lan_mode.py
 
 ````python
@@ -38169,6 +41306,1359 @@ class ImplementationNotes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+```
+
+### scripts/verify/26_external_ollama.sh
+
+```bash
+#!/usr/bin/env bash
+# External-Ollama mode (#673): SPECIFICATIONS.md §2.7 and §10.12.
+#
+# Every run runs test_external_ollama.py in the API image with no network, and
+# test_check_external_ollama.py on the host (the helper, with stub tools). The
+# external-mode checks need `stack.sh run --external-ollama`, on a host with a
+# native Ollama set up as README "External Ollama (native)" says (its models
+# pulled): no ollama service runs and the ollama-relay does, the api
+# container's check passes, /api/health/details reports the version and what
+# the shared Ollama has loaded, ingest proves Weaviate reaches the host's
+# Ollama through the ollama-relay (#966), the relay passes only the calls
+# SPECIFICATIONS.md §2.7 lists and refuses any other path with 403 (#972),
+# export with models is refused and
+# one without them imports back, and a reindex is accepted. Outside RAG_SKIP_SLOW, hnsw and semantic
+# questions return the fixture. Anywhere else they are skipped. Nothing here
+# pulls, loads or unloads a model in the host's Ollama.
+cd "$(dirname "$0")" && . ./lib.sh
+REPO_ROOT="$(cd ../.. && pwd)"
+FIX="${RAG_FIXTURES:-/tmp/rag-verify-fixtures}"
+[ -d "$FIX" ] || python3 ./fixtures.py "$FIX" >/dev/null
+require_stack
+C="${PREFIX}ExtOllama"
+OUT="$(mktemp)"
+trap 'rm -f "$OUT" /tmp/vfy_eo.json' EXIT
+
+section "External-Ollama units: settings, requests, health, import, export, helper"
+API_IMAGE="$(cd "$REPO_ROOT" && docker compose images -q api)"
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$API_IMAGE" python scripts/tests/test_external_ollama.py)
+check "test_external_ollama.py registered regression checks" $?
+
+python3 "$REPO_ROOT/scripts/tests/test_check_external_ollama.py"
+check "check-external-ollama.sh: the listener check and its exit status, with stub tools (test_check_external_ollama.py)" $?
+
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" != 1 ]; then
+  skip "external-Ollama mode on a native Ollama: helper, health, ingest, export, import, reindex" \
+    "run stack.sh run --external-ollama"
+  summary
+  exit $?
+fi
+
+section "The stack runs no Ollama of its own"
+services=$(cd "$REPO_ROOT" && docker compose ps --services 2>/dev/null | tr '\n' ' ')
+case " $services " in
+  *" ollama "*) false ;;
+  *) true ;;
+esac
+check "no ollama service runs in the project" $? "services: $services"
+running=$(cd "$REPO_ROOT" && docker compose ps --services --filter status=running 2>/dev/null | tr '\n' ' ')
+case " $running " in
+  *" ollama-relay "*) true ;;
+  *) false ;;
+esac
+check "the ollama-relay runs (the name ollama, forwarding to the host's Ollama, #966)" $? "running: $running"
+# #966: the name `ollama` is only the relay's network alias, so the api and
+# Weaviate must resolve it to the relay's address and nothing else (a leftover
+# ollama container on rag-internal would answer to the same name).
+relay_ip=$(cd "$REPO_ROOT" && docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' \
+  "$(docker compose ps -q ollama-relay)" 2>/dev/null | tr -s ' ' '\n' | grep . | sort -u | tr '\n' ' ')
+for svc in api weaviate; do
+  resolved=$(cd "$REPO_ROOT" && docker compose exec -T "$svc" getent ahostsv4 ollama </dev/null 2>/dev/null \
+    | awk '{print $1}' | sort -u | tr '\n' ' ')
+  [ -n "$relay_ip" ] && [ "$resolved" = "$relay_ip" ]
+  check "$svc resolves ollama to the ollama-relay alone" $? "ollama: ${resolved:-nothing}; relay: ${relay_ip:-not found}"
+done
+_rag_require_lock_owner
+(cd "$REPO_ROOT" && docker compose exec -T api python -m ollama_check </dev/null) > "$OUT" 2>&1
+check "the api container's check passes (python -m ollama_check)" $? "$(cat "$OUT")"
+grep -q "^ollama-check: ok: reached Ollama " "$OUT"
+check "... and it reached the host's Ollama through the ollama-relay" $? "$(head -3 "$OUT")"
+
+section "The ollama-relay forwards only the §2.7 calls (#972)"
+# From the api container, through the name `ollama`. The refused requests are
+# ones the host's Ollama would answer with something other than 403 (GET / is
+# 200 "Ollama is running", /api/embeddings and /api/show 200, a delete or copy
+# of a missing model 404), sent with methods or names that change nothing if
+# the relay forwarded them; the relay's own 403 is nginx's page.
+(cd "$REPO_ROOT" && docker compose exec -T api python - <<'PY') > "$OUT" 2>&1
+import httpx
+from config import settings
+from services import ollama_client
+base = ollama_client._BASE
+missing = "rag-verify-no-such-model:972"
+allowed = [("GET", "/api/version", None), ("GET", "/api/tags", None), ("GET", "/api/ps", None)]
+refused = [("GET", "/", None),
+           ("POST", "/api/embeddings", {"model": settings.embed_model, "prompt": "x"}),
+           ("POST", "/api/show", {"model": settings.embed_model}),
+           ("DELETE", "/api/delete", {"model": missing}),
+           ("POST", "/api/copy", {"source": missing, "destination": missing + "-copy"}),
+           ("GET", "/api/pull", None), ("GET", "/api/push", None), ("GET", "/api/create", None),
+           ("GET", "/api/generate", None), ("GET", "/api/chat/x", None)]
+with httpx.Client(timeout=30) as http:
+    for kind, cases in (("allowed", allowed), ("refused", refused)):
+        for method, path, body in cases:
+            r = http.request(method, base + path, json=body)
+            relay = r.status_code == 403 and "nginx" in r.text
+            print(kind, method, path, r.status_code, "relay-403" if relay else "-")
+PY
+sed 's/^/  relay: /' "$OUT"
+bad=$(awk '$1 == "allowed" && $4 != 200' "$OUT")
+[ -z "$bad" ] && [ "$(grep -c '^allowed ' "$OUT")" = 3 ]
+check "GET /api/version, /api/tags and /api/ps pass through the relay (200)" $? "${bad:-$(head -5 "$OUT")}"
+bad=$(awk '$1 == "refused" && $5 != "relay-403"' "$OUT")
+[ -z "$bad" ] && [ "$(grep -c '^refused ' "$OUT")" = 10 ]
+check "every other path, model management included, gets the relay's own 403" $? "${bad:-$(head -5 "$OUT")}"
+
+section "Health in external mode"
+check_eq "GET /api/health is 200" "$(api_code "$API/health")" "200"
+api_get "/health/details" > /tmp/vfy_eo.json
+python3 - /tmp/vfy_eo.json <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+version = d["services"]["ollama"].get("version")
+r = d.get("resources") or {}
+ok = (isinstance(version, str) and version
+      and r.get("memory", {}).get("status") == "external"
+      and "recommended_minimum_gb" not in r.get("memory", {})
+      and isinstance(r.get("ollama_loaded"), list))
+print(version)
+sys.exit(0 if ok else 1)
+PY
+check "/health/details reports the Ollama version, memory 'external' with no advice, and what Ollama has loaded" $? \
+  "$(head -c 400 /tmp/vfy_eo.json)"
+
+section "Ingest: Weaviate embeds through the host's Ollama"
+drop_collection "$C"; drop_collection "${C}Back"; make_collection "$C"
+curl -s -m 600 -X POST "$API/ingest/upload" -F "collection=$C" -F "strategy=fixed" \
+  -F "chunk_size=150" -F "min_chunk_size=40" -F "files=@$FIX/policies.txt" > /tmp/vfy_eo.json
+job=$(jfield "['job_id']" < /tmp/vfy_eo.json)
+check_eq "the fixture is ingested (Weaviate's text2vec-ollama embedded it)" "$(wait_for_job "/ingest/job/$job" 900)" "completed"
+count=$(api_get "/collections" | python3 -c "
+import json, sys
+print([c['object_count'] for c in json.load(sys.stdin)['collections'] if c['name'] == sys.argv[1]][0])" "$C" 2>/dev/null)
+[ -n "$count" ] && [ "$count" -gt 0 ]
+check "the collection holds the fixture's chunks" $? "count '$count'"
+
+section "Export and import"
+code=$(curl -s -m 120 -o /tmp/vfy_eo.json -w '%{http_code}' -X POST "$API/export" \
+  -H 'Content-Type: application/json' -d "{\"encryption\":\"none\",\"collection\":\"$C\",\"include_models\":true}")
+check_eq "an export with models is refused (400 MODELS_NOT_EXPORTABLE)" \
+  "$code $(jfield "['error']['code']" < /tmp/vfy_eo.json)" "400 MODELS_NOT_EXPORTABLE"
+api_post "/export" "{\"encryption\":\"none\",\"collection\":\"$C\",\"include_models\":false}" > /tmp/vfy_eo.json
+ejob=$(jfield "['job_id']" < /tmp/vfy_eo.json)
+check_eq "an export without models completes" "$(wait_for_job "/export/job/$ejob" 1800)" "completed"
+pkg=$(api_get "/export/job/$ejob" | jfield "['filename']")
+api_post "/import" "{\"filename\":\"$pkg\",\"on_conflict\":\"rename\"}" > /tmp/vfy_eo.json
+ijob=$(jfield "['job_id']" < /tmp/vfy_eo.json)
+check_eq "the package imports back under a new name" "$(wait_for_job "/import/job/$ijob" 1800)" "completed"
+api_get "/import/job/$ijob" > /tmp/vfy_eo.json
+python3 -c "
+import json, sys
+notes = json.load(open('/tmp/vfy_eo.json')).get('notes') or []
+sys.exit(0 if any('reported by the external Ollama' in n for n in notes) else 1)"
+check "the import checked the embedding model through the external Ollama" $? "$(head -c 400 /tmp/vfy_eo.json)"
+imported=$(jfield "['collection']" < /tmp/vfy_eo.json)
+
+section "Reindex keeps the stored endpoint (http://ollama:${RAG_VERIFY_OLLAMA_PORT:-11434})"
+api_post "/tune/reindex" "{\"collection\":\"$C\"}" > /tmp/vfy_eo.json
+rjob=$(jfield "['job_id']" < /tmp/vfy_eo.json)
+check_eq "a reindex of the collection completes" "$([ -n "$rjob" ] && wait_for_job "/tune/job/$rjob" 1800 || echo "refused: $(head -c 200 /tmp/vfy_eo.json)")" "completed"
+
+if [ "$SKIP_SLOW" = "1" ]; then
+  skip "hnsw and semantic questions through the host's Ollama" "set RAG_SKIP_SLOW=0 to include model calls"
+else
+  section "Questions through the host's Ollama"
+  for mode in hnsw semantic; do
+    api_post "/query" "{\"question\":\"who approves overtime?\",\"collection\":\"$C\",\"retrieval_mode\":\"$mode\",\"top_k\":3,\"alpha\":0.5,\"include_citations\":true,\"response_format\":\"end_user\"}" > /tmp/vfy_eo.json
+    python3 -c "
+import json, sys
+d = json.load(open('/tmp/vfy_eo.json'))
+sys.exit(0 if d.get('answer', '').strip() and any(c.get('source_file') == 'policies.txt' for c in d.get('citations') or []) else 1)"
+    check "a $mode question is answered and cites the fixture" $? "$(head -c 300 /tmp/vfy_eo.json)"
+  done
+fi
+
+drop_collection "$C"
+[ -z "${imported:-}" ] || drop_collection "$imported"
+[ -z "${pkg:-}" ] || rm -f "${RAG_EXPORTS_DIR:?}/$pkg"
+summary
+exit $?
+```
+
+### scripts/check-external-ollama.sh
+
+```bash
+#!/usr/bin/env bash
+#
+# Check an external Ollama for rag-docker (#673): README "External Ollama (native)".
+#
+#   bash scripts/check-external-ollama.sh                        # on the host, from anywhere
+#   bash scripts/check-external-ollama.sh --host-only            # only the listener check
+#   bash scripts/check-external-ollama.sh --host-only --port N   # the listener check on another port (default 11434)
+#
+# 1. On this host (macOS or Linux): what listens on TCP port 11434 (or --port N,
+#    as stack.sh --external-ollama passes RAG_VERIFY_OLLAMA_PORT, #954). Ollama has
+#    no authentication, so it should listen only where Docker reaches it:
+#    loopback (127.0.0.1, ::1) with Docker Desktop, and on Linux the docker0
+#    bridge address too, which is safe only with the README's firewall rule (it
+#    can't see firewall rules). Any other address, or a wildcard (0.0.0.0, ::,
+#    *), is a warning: other machines on your network may reach it. On macOS,
+#    lsof without root sees only this user's sockets.
+# 2. From inside the api container: `python -m ollama_check`, which reaches
+#    Ollama as the stack does and checks its version and the models. It uses
+#    COMPOSE_FILE when set, else docker-compose.yml with
+#    docker-compose.external-ollama.yml.
+#
+# Exit status: 0 every check passed; 3 passed, with warnings; 1 a problem;
+# 2 a usage error. It only reads: it never pulls, changes or unloads a model,
+# and never changes Ollama's settings. Windows: see the README's PowerShell
+# lines (not yet verified).
+set -uo pipefail
+
+usage() {
+  sed -n '5,7p' "${BASH_SOURCE[0]}" | sed 's/^#  //' >&2
+  exit 2
+}
+
+HOST_ONLY=0
+PORT=11434
+PORT_SET=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --host-only) HOST_ONLY=1; shift ;;
+    --port) [ "$#" -ge 2 ] || usage; PORT="$2"; PORT_SET=1; shift 2 ;;
+    -h|--help) usage ;;
+    *) usage ;;
+  esac
+done
+
+# --port only with --host-only (#959): the container check reaches the api's
+# own configured port, whatever --port says.
+[ "$PORT_SET" = 0 ] || [ "$HOST_ONLY" = 1 ] || usage
+
+case "$PORT" in ''|*[!0-9]*) usage ;; esac
+[ "${#PORT}" -le 5 ] || usage
+PORT=$((10#$PORT))
+{ [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ]; } || usage
+WARNINGS=0
+PROBLEMS=0
+say() { printf 'check-external-ollama: %s: %s\n' "$1" "$2"; }
+warn() { WARNINGS=$((WARNINGS + 1)); say warning "$1"; }
+problem() { PROBLEMS=$((PROBLEMS + 1)); say problem "$1"; }
+
+OS="$(uname -s)"
+
+# The docker0 bridge address on Linux (where Ollama listens for the containers),
+# or nothing.
+docker0_address() {
+  [ "$OS" = Linux ] || return 0
+  command -v ip >/dev/null 2>&1 || return 0
+  ip -4 -o addr show docker0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1
+}
+
+# Each address something listens on at $PORT, one per line, brackets removed.
+listeners() {
+  case "$OS" in
+    Darwin)
+      lsof -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null \
+        | awk -v p=":$PORT" 'NR > 1 { for (i = 1; i <= NF; i++) if (index($i, p) && substr($i, length($i) - length(p) + 1) == p) print $i }'
+      ;;
+    *)
+      ss -ltnH "sport = :$PORT" 2>/dev/null | awk '{print $4}'
+      ;;
+  esac | sed -e "s/:$PORT\$//" -e 's/^\[//' -e 's/\]$//' -e 's/%.*$//' | sort -u
+}
+
+host_check() {
+  local tool addresses address docker0 allowed
+  case "$OS" in
+    Darwin) tool=lsof ;;
+    Linux) tool=ss ;;
+    *) warn "the listener check runs on macOS and Linux only; on Windows use the README's PowerShell lines."
+       return 0 ;;
+  esac
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    warn "couldn't check what listens on port $PORT: '$tool' isn't installed."
+    return 0
+  fi
+  docker0="$(docker0_address)"
+  allowed="127.0.0.1 or ::1"
+  [ -z "$docker0" ] || allowed="$docker0 (docker0), 127.0.0.1 or ::1"
+  addresses="$(listeners)"
+  if [ -z "$addresses" ]; then
+    if [ "$OS" = Darwin ]; then
+      # Without root, lsof lists only this user's sockets.
+      problem "nothing listens on port $PORT that this user can see: start Ollama (README \"External Ollama (native)\"). Without root, lsof lists only your own processes' sockets, so an Ollama run by another user (for example with sudo brew services) isn't seen; check with: sudo lsof -nP -iTCP:$PORT -sTCP:LISTEN"
+    else
+      problem "nothing listens on port $PORT on this host: start Ollama (README \"External Ollama (native)\")."
+    fi
+    return 0
+  fi
+  while IFS= read -r address; do
+    case "$address" in
+      127.0.0.1|::1)
+        say ok "Ollama listens on $address:$PORT (loopback)" ;;
+      0.0.0.0|::|'*')
+        warn "Ollama listens on every address ($address:$PORT), so other machines on your network may reach it. Ollama has no authentication; bind it to $allowed (README \"External Ollama (native)\")." ;;
+      *)
+        if [ -n "$docker0" ] && [ "$address" = "$docker0" ]; then
+          say ok "Ollama listens on $address:$PORT (docker0); this keeps it off your network only with the firewall rule in README \"External Ollama (native)\" step 3 that drops port $PORT on other interfaces"
+        else
+          warn "Ollama listens on $address:$PORT, which other machines on your network may reach. Ollama has no authentication; bind it to $allowed (README \"External Ollama (native)\")."
+        fi ;;
+    esac
+  done <<< "$addresses"
+}
+
+host_check
+
+if [ "$HOST_ONLY" = 0 ]; then
+  cd "$(dirname "${BASH_SOURCE[0]}")/.." || { problem "couldn't open the repository folder."; exit 1; }
+  export COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.yml:docker-compose.external-ollama.yml}"
+  if ! docker compose exec -T api python -m ollama_check </dev/null; then
+    problem "the api container's check failed (above), or the api container isn't running."
+  fi
+fi
+
+if [ "$PROBLEMS" -gt 0 ]; then
+  exit 1
+elif [ "$WARNINGS" -gt 0 ]; then
+  exit 3
+fi
+exit 0
+```
+
+### scripts/tests/test_external_ollama.py
+
+```python
+"""External-Ollama mode (#673): SPECIFICATIONS.md §2.7, RAG_EXPORT_SPECIFICATIONS.md §6.3.
+
+The settings (RAG_EXTERNAL_OLLAMA, OLLAMA_NUM_CTX, OLLAMA_KEEP_ALIVE), the bodies
+of rag-docker's own Ollama requests in both modes (num_ctx on chat only,
+keep_alive everywhere) and the embedding endpoint (`/api/embed` only, #936),
+the tag-exact model check, the version and, in external
+mode, the memory report and what Ollama has loaded in /health/details, the
+start-up lines for missing models, import's check-only path and the refused
+export with models, `python -m ollama_check`, the overlay file and the base
+file's two settings, install-offline.sh's options, and suite 23's llm_split.py
+refusing in external mode.
+
+Runs with the API's dependencies, on the host (`~/.venvs/rag-api/bin/python`) or
+in the built API image with no network (`26_external_ollama.sh`):
+
+    docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api \\
+      "$(docker compose images -q api)" python scripts/tests/test_external_ollama.py
+
+Ollama is answered by an httpx mock transport; nothing reaches a backend.
+"""
+import asyncio
+import contextlib
+import io
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, os.environ.get("RAG_TEST_API_DIR") or str(ROOT / "api"))
+
+import httpx
+import yaml
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
+import ollama_check
+from config import Settings, settings
+from main import app
+from auth import testing as auth_testing
+from services import importer, model_bundle, ollama_client, ollama_startup, system_info, telemetry
+from services import weaviate_client as wc
+from services.packager import PackageError
+
+REAL_ASYNC_CLIENT = httpx.AsyncClient
+REAL_CLIENT = httpx.Client
+
+
+def tagged(model):
+    return model if ":" in model.rsplit("/", 1)[-1] else model + ":latest"
+
+
+class FakeOllama:
+    """An Ollama answering /api/tags, /api/version, /api/ps, /api/chat and the two
+    embedding endpoints, recording every request's path and JSON body."""
+
+    def __init__(self, models=None, down=False, version="0.40.18", loaded=None,
+                 ps_fails=False, embed_model_missing=False, empty_embeddings=False):
+        self.models = models
+        self.down = down
+        self.version = version
+        self.embed_model_missing = embed_model_missing
+        self.empty_embeddings = empty_embeddings
+        self.loaded = loaded if loaded is not None else []
+        self.ps_fails = ps_fails
+        self.requests = []
+
+    def __call__(self, request):
+        body = json.loads(request.content) if request.content else None
+        self.requests.append((request.method, request.url.path, body))
+        if self.down:
+            raise httpx.ConnectError("connection refused", request=request)
+        path = request.url.path
+        if path == "/api/tags":
+            models = self.models
+            if models is None:
+                models = [settings.answer_model, settings.build_model, settings.embed_model]
+            return httpx.Response(200, json={"models": [{"name": tagged(m)} for m in models]})
+        if path == "/api/version":
+            return httpx.Response(200, json={"version": self.version})
+        if path == "/api/ps":
+            if self.ps_fails:
+                return httpx.Response(500)
+            return httpx.Response(200, json={"models": self.loaded})
+        if path == "/api/chat":
+            return httpx.Response(200, json={"message": {"content": "an answer"}})
+        if path == "/api/embeddings":
+            # Still answered, with another vector, so a test sees which one was asked.
+            return httpx.Response(200, json={"embedding": [0.1, 0.2, 0.3]})
+        if path == "/api/embed":
+            if self.embed_model_missing:
+                # Ollama's own JSON error for a model it doesn't have.
+                return httpx.Response(404, json={"error": f'model "{body["model"]}" not found, '
+                                                          "try pulling it first"})
+            if self.empty_embeddings:
+                return httpx.Response(200, json={"embeddings": []})
+            return httpx.Response(200, json={"embeddings": [[0.4, 0.5, 0.6]]})
+        return httpx.Response(404)
+
+    @contextlib.contextmanager
+    def serving(self):
+        def async_factory(*args, **kwargs):
+            kwargs["transport"] = httpx.MockTransport(self)
+            return REAL_ASYNC_CLIENT(*args, **kwargs)
+
+        def sync_factory(*args, **kwargs):
+            kwargs["transport"] = httpx.MockTransport(self)
+            return REAL_CLIENT(*args, **kwargs)
+
+        with patch.object(httpx, "AsyncClient", async_factory), \
+                patch.object(httpx, "Client", sync_factory):
+            yield self
+
+    def bodies(self, path):
+        return [body for _, p, body in self.requests if p == path]
+
+
+def external(on=True):
+    return patch.object(settings, "rag_external_ollama", on)
+
+
+class SettingsTests(unittest.TestCase):
+    def setUp(self):
+        self.env = patch.dict(os.environ, {}, clear=False)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        for key in ("RAG_EXTERNAL_OLLAMA", "OLLAMA_NUM_CTX", "OLLAMA_KEEP_ALIVE"):
+            os.environ.pop(key, None)
+
+    def test_defaults(self):
+        s = Settings(_env_file=None)
+        self.assertIs(s.rag_external_ollama, False)
+        self.assertEqual(s.ollama_num_ctx, 2048)
+        self.assertEqual(s.ollama_keep_alive, "5m")
+
+    def test_external_is_exactly_true_or_false(self):
+        for value, want in (("true", True), ("false", False)):
+            os.environ["RAG_EXTERNAL_OLLAMA"] = value
+            self.assertIs(Settings(_env_file=None).rag_external_ollama, want)
+        for value in ("yes", "1", "True", ""):
+            with self.subTest(value=value):
+                os.environ["RAG_EXTERNAL_OLLAMA"] = value
+                with self.assertRaises(ValidationError) as caught:
+                    Settings(_env_file=None)
+                self.assertIn("RAG_EXTERNAL_OLLAMA must be exactly true or false", str(caught.exception))
+
+    def test_num_ctx_bounds(self):
+        for value in ("256", "2048", "1048576"):
+            os.environ["OLLAMA_NUM_CTX"] = value
+            self.assertEqual(Settings(_env_file=None).ollama_num_ctx, int(value))
+        for value in ("255", "1048577", "0", "-1"):
+            with self.subTest(value=value):
+                os.environ["OLLAMA_NUM_CTX"] = value
+                with self.assertRaises(ValidationError) as caught:
+                    Settings(_env_file=None)
+                self.assertIn("OLLAMA_NUM_CTX must be 256 to 1048576", str(caught.exception))
+
+    def test_keep_alive_is_a_duration(self):
+        for value in ("5m", "1h30m", "300", "-1", "0", "500ms", "1.5h", "30s"):
+            with self.subTest(value=value):
+                os.environ["OLLAMA_KEEP_ALIVE"] = value
+                self.assertEqual(Settings(_env_file=None).ollama_keep_alive, value)
+        for value in ("", "5x", "m", "5 m", "forever", "5m;"):
+            with self.subTest(value=value):
+                os.environ["OLLAMA_KEEP_ALIVE"] = value
+                with self.assertRaises(ValidationError) as caught:
+                    Settings(_env_file=None)
+                self.assertIn("OLLAMA_KEEP_ALIVE must be a duration", str(caught.exception))
+
+
+class RequestBodyTests(unittest.TestCase):
+    """S3: the same bodies in both modes; num_ctx on chat only."""
+
+    def test_chat_carries_num_ctx_and_keep_alive_in_both_modes(self):
+        for on in (False, True):
+            with self.subTest(external=on), external(on), \
+                    patch.object(settings, "ollama_num_ctx", 4096), \
+                    patch.object(settings, "ollama_keep_alive", "10m"), FakeOllama().serving() as fake:
+                asyncio.run(ollama_client.chat("system", "user"))
+                asyncio.run(ollama_client.build_chat("system", "user"))
+                bodies = fake.bodies("/api/chat")
+                self.assertEqual([b["model"] for b in bodies], [settings.answer_model, settings.build_model])
+                for body in bodies:
+                    self.assertEqual(body["options"], {"num_ctx": 4096})
+                    self.assertEqual(body["keep_alive"], "10m")
+                    self.assertIs(body["stream"], False)
+
+    def test_keep_alive_in_seconds_is_sent_as_a_number(self):
+        # Ollama reads a keep_alive string as a Go duration, which needs a unit:
+        # "300" or "-1" as a string is refused (400) on every request (#940).
+        for value, sent in (("300", 300), ("-1", -1), ("0", 0), ("5m", "5m"), ("1h30m", "1h30m"),
+                            ("-1s", "-1s"), ("500ms", "500ms")):
+            with self.subTest(value=value), patch.object(settings, "ollama_keep_alive", value), \
+                    FakeOllama().serving() as fake:
+                asyncio.run(ollama_client.chat("system", "user"))
+                asyncio.run(ollama_client.build_chat("system", "user"))
+                asyncio.run(ollama_client.embed("a question"))
+                bodies = fake.bodies("/api/chat") + fake.bodies("/api/embed")
+                self.assertEqual(len(bodies), 3)
+                for body in bodies:
+                    self.assertEqual(body["keep_alive"], sent)
+                    self.assertIs(type(body["keep_alive"]), type(sent))
+
+    def test_embedding_goes_to_api_embed_with_keep_alive_and_no_num_ctx(self):
+        # The endpoint and input Weaviate's text2vec-ollama uses (plus keep_alive,
+        # which doesn't change the vector), so the query vector is the unit-length
+        # one Weaviate makes for the same string; never /api/embeddings (#936).
+        for on in (False, True):
+            with self.subTest(external=on), external(on), FakeOllama().serving() as fake:
+                vector = asyncio.run(ollama_client.embed("a question"))
+                self.assertEqual(vector, [0.4, 0.5, 0.6])
+                self.assertEqual(len(fake.requests), 1)
+                [body] = fake.bodies("/api/embed")
+                self.assertEqual(body, {"model": settings.embed_model, "input": "a question",
+                                        "keep_alive": ollama_client.keep_alive()})
+                self.assertNotIn("options", body)
+                self.assertEqual(fake.bodies("/api/embeddings"), [])
+
+    def test_a_missing_model_404_raises(self):
+        with FakeOllama(embed_model_missing=True).serving() as fake:
+            with self.assertRaises(httpx.HTTPStatusError) as caught:
+                asyncio.run(ollama_client.embed("x"))
+        self.assertEqual(caught.exception.response.status_code, 404)
+        self.assertEqual(len(fake.bodies("/api/embed")), 1)
+        self.assertEqual(fake.bodies("/api/embeddings"), [])
+
+    def test_another_error_raises(self):
+        paths = []
+
+        def failing(request):
+            paths.append(request.url.path)
+            return httpx.Response(500)
+        with patch.object(httpx, "AsyncClient",
+                          lambda *a, **k: REAL_ASYNC_CLIENT(*a, **{**k, "transport": httpx.MockTransport(failing)})):
+            with self.assertRaises(httpx.HTTPStatusError):
+                asyncio.run(ollama_client.embed("x"))
+        self.assertEqual(paths, ["/api/embed"])
+
+    def test_no_embeddings_gives_an_empty_vector(self):
+        # Ollama answers an empty input with no embeddings; the vector is empty, as
+        # /api/embeddings answered an empty prompt.
+        with FakeOllama(empty_embeddings=True).serving() as fake:
+            self.assertEqual(asyncio.run(ollama_client.embed("")), [])
+        self.assertEqual(fake.bodies("/api/embed"), [
+            {"model": settings.embed_model, "input": "", "keep_alive": ollama_client.keep_alive()}])
+
+    def test_version_and_ps_have_their_own_span_names(self):
+        names = []
+
+        @contextlib.contextmanager
+        def span(name, *args, **kwargs):
+            names.append(name)
+            yield
+
+        with patch.object(telemetry, "span", span), FakeOllama().serving():
+            asyncio.run(ollama_client.list_models())
+            asyncio.run(ollama_client.version())
+            asyncio.run(ollama_client.loaded_models())
+        self.assertEqual(names, ["ollama.models", "ollama.version", "ollama.ps"])
+        for name in names:
+            self.assertIn(name, telemetry.SPAN_NAMES)
+            self.assertIn(name, telemetry.DEPENDENCIES)
+
+    def test_only_reads_besides_chat_and_embeddings(self):
+        with external(), FakeOllama().serving() as fake:
+            asyncio.run(ollama_client.check_health())
+            asyncio.run(ollama_client.loaded_models())
+            asyncio.run(ollama_client.missing_models())
+            asyncio.run(ollama_client.version())
+        self.assertEqual({(m, p) for m, p, _ in fake.requests},
+                         {("GET", "/api/tags"), ("GET", "/api/version"), ("GET", "/api/ps")})
+
+
+class ModelCheckTests(unittest.TestCase):
+    def test_the_check_is_tag_exact(self):
+        with patch.object(settings, "llm_model", "llama3.1:8b"), \
+                patch.object(settings, "build_llm_model", ""), patch.object(settings, "answer_llm_model", ""), \
+                FakeOllama(models=["llama3.1:70b", "nomic-embed-text"]).serving():
+            result = asyncio.run(ollama_client.check_health())
+            self.assertEqual(result["llm"]["status"], "error")
+            self.assertEqual(result["build_llm"]["status"], "error")
+            self.assertEqual(result["embed"]["status"], "ok")
+            self.assertEqual(asyncio.run(ollama_client.missing_models()), ["llama3.1:8b"])
+
+    def test_a_name_without_a_tag_is_latest(self):
+        with patch.object(settings, "embed_model", "nomic-embed-text"), \
+                FakeOllama(models=["nomic-embed-text:v1.5", settings.answer_model, settings.build_model]).serving():
+            result = asyncio.run(ollama_client.check_health())
+        self.assertEqual(result["embed"]["status"], "error")
+
+    def test_required_models_are_distinct_and_tagged(self):
+        with patch.object(settings, "embed_model", "nomic-embed-text"), \
+                patch.object(settings, "llm_model", "llama3.1:8b"), \
+                patch.object(settings, "build_llm_model", ""), patch.object(settings, "answer_llm_model", "llama3.1:8b"):
+            self.assertEqual(ollama_client.required_models(), ["nomic-embed-text:latest", "llama3.1:8b"])
+
+    def test_missing_models_is_none_when_unreachable(self):
+        with FakeOllama(down=True).serving():
+            self.assertIsNone(asyncio.run(ollama_client.missing_models()))
+            self.assertIsNone(asyncio.run(ollama_client.version()))
+
+
+class HealthTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(app, headers=auth_testing.headers(), raise_server_exceptions=False)
+        self.addCleanup(self.client.close)
+
+    def details(self, fake):
+        with fake.serving(), patch.object(wc, "check_health", AsyncMock(return_value=True)), \
+                patch.object(system_info, "_read_mem_total_gb", return_value=11.0):
+            return self.client.get("/health/details")
+
+    def test_the_version_is_reported_in_both_modes(self):
+        for on in (False, True):
+            with self.subTest(external=on), external(on):
+                response = self.details(FakeOllama(version="0.40.18"))
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["services"]["ollama"]["version"], "0.40.18")
+
+    def test_an_unreadable_version_is_null_and_decides_nothing(self):
+        fake = FakeOllama(version=None)
+        response = self.details(fake)
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.json()["services"]["ollama"]["version"])
+
+    def test_container_mode_keeps_the_memory_advice(self):
+        with external(False):
+            body = self.details(FakeOllama()).json()
+        self.assertIn("recommended_minimum_gb", body["resources"]["memory"])
+        self.assertNotIn("ollama_loaded", body["resources"])
+
+    def test_external_mode_reports_what_ollama_has_loaded_without_the_advice(self):
+        loaded = [{"name": "someone-elses:7b", "model": "someone-elses:7b", "size": 5, "size_vram": 5,
+                   "expires_at": "2026-11-26T22:00:00Z", "digest": "abc"}]
+        with external():
+            response = self.details(FakeOllama(loaded=loaded))
+        self.assertEqual(response.status_code, 200, response.text)
+        resources = response.json()["resources"]
+        self.assertEqual(resources["memory"]["status"], "external")
+        self.assertNotIn("recommended_minimum_gb", resources["memory"])
+        self.assertNotIn("allocated_gb", resources["memory"])
+        self.assertEqual(resources["ollama_loaded"], [
+            {"name": "someone-elses:7b", "size": 5, "size_vram": 5, "expires_at": "2026-11-26T22:00:00Z"}])
+
+    def test_an_unreadable_ps_is_a_note_not_a_failure(self):
+        with external():
+            response = self.details(FakeOllama(ps_fails=True))
+        self.assertEqual(response.status_code, 200)
+        resources = response.json()["resources"]
+        self.assertIsNone(resources["ollama_loaded"])
+        self.assertIn("/api/ps", resources["ollama_loaded_note"])
+
+    def test_the_public_route_reads_only_the_model_list(self):
+        # The container healthcheck's route waits on nothing it doesn't use.
+        for on in (False, True):
+            with self.subTest(external=on), external(on), FakeOllama().serving() as fake, \
+                    patch.object(wc, "check_health", AsyncMock(return_value=True)):
+                response = self.client.get("/health")
+            self.assertEqual(response.json(), {"status": "ok"})
+            self.assertEqual({p for _, p, _ in fake.requests}, {"/api/tags"})
+
+    def test_a_missing_model_is_still_503_in_external_mode(self):
+        with external():
+            response = self.details(FakeOllama(models=[settings.embed_model]))
+            public = None
+            with FakeOllama(models=[settings.embed_model]).serving(), \
+                    patch.object(wc, "check_health", AsyncMock(return_value=True)):
+                public = self.client.get("/health")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(public.status_code, 503)
+        self.assertEqual(public.json(), {"status": "degraded"})
+
+
+class StartupLogTests(unittest.TestCase):
+    def run_check(self, fake):
+        with fake.serving(), self.assertLogs("services.ollama_startup", "WARNING") as logs:
+            asyncio.run(ollama_startup.log_missing_models())
+        return [record.getMessage() for record in logs.records]
+
+    def test_external_mode_names_the_pull_on_the_ollama_host(self):
+        with external(), patch.object(settings, "llm_model", "llama3.1:8b"), \
+                patch.object(settings, "build_llm_model", "qwen2.5:7b"), patch.object(settings, "answer_llm_model", ""):
+            lines = self.run_check(FakeOllama(models=[settings.embed_model]))
+        self.assertEqual(lines, [
+            "Ollama model missing: llama3.1:8b. On the Ollama host, run: ollama pull llama3.1:8b",
+            "Ollama model missing: qwen2.5:7b. On the Ollama host, run: ollama pull qwen2.5:7b"])
+
+    def test_container_mode_names_the_container(self):
+        with external(False):
+            lines = self.run_check(FakeOllama(models=[settings.answer_model, settings.build_model]))
+        ref = tagged(settings.embed_model)
+        self.assertEqual(lines, [f"Ollama model missing: {ref}. Run: docker compose exec ollama ollama pull {ref}"])
+
+    def test_unreachable_is_one_line(self):
+        with external():
+            lines = self.run_check(FakeOllama(down=True))
+        self.assertEqual(len(lines), 1)
+        self.assertIn("could not be reached", lines[0])
+        self.assertIn("scripts/check-external-ollama.sh", lines[0])
+
+    def test_nothing_missing_logs_nothing(self):
+        with FakeOllama().serving(), patch.object(ollama_startup._log, "warning") as warning:
+            asyncio.run(ollama_startup.log_missing_models())
+        warning.assert_not_called()
+
+
+class ImportTests(unittest.TestCase):
+    """S5.1: check, never install, never touch a store."""
+
+    def setUp(self):
+        self.pkg = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.pkg, ignore_errors=True))
+        self.manifest = {"embedding": {"model": settings.embed_model}}
+        # Any store access fails the test.
+        self.guards = [patch.object(model_bundle, name, side_effect=AssertionError(name + " was called"))
+                       for name in ("installed_state", "install_model", "is_installed", "export_model")]
+        for guard in self.guards:
+            guard.start()
+            self.addCleanup(guard.stop)
+
+    def ensure(self, fake):
+        with external(), fake.serving():
+            return importer._ensure_models(self.pkg, self.manifest)
+
+    def test_present_models_are_notes(self):
+        notes = self.ensure(FakeOllama())
+        self.assertIn(f"model '{tagged(settings.embed_model)}' reported by the external Ollama", notes)
+        self.assertIn(f"model '{tagged(settings.answer_model)}' reported by the external Ollama", notes)
+
+    def test_a_missing_embedding_model_is_refused_with_the_pull(self):
+        ref = tagged(settings.embed_model)
+        with self.assertRaises(PackageError) as caught:
+            self.ensure(FakeOllama(models=[settings.answer_model]))
+        self.assertEqual(caught.exception.code, "EMBEDDING_MODEL_MISSING")
+        self.assertIn(f"On the Ollama host, run `ollama pull {ref}`", str(caught.exception))
+
+    def test_a_bundled_package_installs_nothing(self):
+        folder = self.pkg / "models" / "nomic-embed-text" / "latest"
+        folder.mkdir(parents=True)
+        (folder / "manifest.json").write_text("{}")
+        ref = tagged(settings.embed_model)
+        with patch.object(model_bundle, "bundled_models", return_value=[ref]):
+            with self.assertRaises(PackageError) as caught:
+                self.ensure(FakeOllama(models=[settings.answer_model]))
+            self.assertEqual(caught.exception.code, "EMBEDDING_MODEL_MISSING")
+            notes = self.ensure(FakeOllama())
+        self.assertIn("the package bundles models; with an external Ollama they are not installed", notes)
+
+    def test_a_missing_answer_model_is_a_note(self):
+        notes = self.ensure(FakeOllama(models=[settings.embed_model]))
+        ref = tagged(settings.answer_model)
+        self.assertIn(f"model '{ref}' is absent from the external Ollama; pull it there with "
+                      f"`ollama pull {ref}` before querying", notes)
+
+    def test_unreachable_is_import_failed(self):
+        with self.assertRaises(PackageError) as caught:
+            self.ensure(FakeOllama(down=True))
+        self.assertEqual(caught.exception.code, "IMPORT_FAILED")
+        self.assertIn("scripts/check-external-ollama.sh", str(caught.exception))
+
+    def test_the_store_is_never_available_in_external_mode(self):
+        with tempfile.TemporaryDirectory() as store:
+            (Path(store) / "models").mkdir()
+            with patch.object(settings, "ollama_models_dir", store):
+                with external(False):
+                    self.assertTrue(model_bundle.store_available())
+                with external():
+                    self.assertFalse(model_bundle.store_available())
+
+
+class ExportTests(unittest.TestCase):
+    def setUp(self):
+        audit = tempfile.TemporaryDirectory()
+        self.addCleanup(audit.cleanup)
+        directory = patch.object(settings, "audit_dir", audit.name)
+        directory.start()
+        self.addCleanup(directory.stop)
+        self.client = TestClient(app, headers=auth_testing.headers(), raise_server_exceptions=False)
+        self.addCleanup(self.client.close)
+
+    def test_export_with_models_is_refused_in_external_mode(self):
+        with external(), patch.object(wc, "collection_exists", AsyncMock(side_effect=AssertionError("asked"))):
+            response = self.client.post("/export", json={"collection": "Anything", "include_models": True,
+                                                         "encryption": "none"})
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(response.json()["error"]["code"], "MODELS_NOT_EXPORTABLE")
+        self.assertIn("Export without models", response.json()["error"]["message"])
+
+    def test_without_models_it_goes_on_as_before(self):
+        with external(), patch.object(wc, "collection_exists", AsyncMock(return_value=False)):
+            response = self.client.post("/export", json={"collection": "Missing", "include_models": False,
+                                                         "encryption": "none"})
+        self.assertNotEqual(response.json().get("error", {}).get("code"), "MODELS_NOT_EXPORTABLE")
+
+    def test_container_mode_doesnt_refuse(self):
+        with external(False), patch.object(wc, "collection_exists", AsyncMock(return_value=False)):
+            response = self.client.post("/export", json={"collection": "Missing", "include_models": True,
+                                                         "encryption": "none"})
+        self.assertNotEqual(response.json().get("error", {}).get("code"), "MODELS_NOT_EXPORTABLE")
+
+
+class OllamaCheckTests(unittest.TestCase):
+    def run_check(self, fake, on=True):
+        out = io.StringIO()
+        with external(on), fake.serving():
+            with httpx.Client(timeout=5) as client:
+                status = ollama_check.run(client, out)
+        return status, out.getvalue().splitlines()
+
+    def test_all_good_is_0(self):
+        status, lines = self.run_check(FakeOllama(version="0.40.18"))
+        self.assertEqual(status, 0, lines)
+        self.assertTrue(all(line.startswith("ollama-check: ok: ") for line in lines), lines)
+        self.assertIn("ollama-check: ok: reached Ollama 0.40.18 at http://ollama:11434"
+                      if settings.ollama_host == "ollama" else "reached Ollama 0.40.18", "\n".join(lines))
+
+    def test_a_missing_model_names_its_pull(self):
+        status, lines = self.run_check(FakeOllama(models=[settings.embed_model]))
+        self.assertEqual(status, 1)
+        ref = tagged(settings.answer_model)
+        self.assertIn(f"ollama-check: problem: model {ref} is missing. On the Ollama host, run: ollama pull {ref}",
+                      lines)
+
+    def test_unreachable_is_1_with_the_platform_hint(self):
+        status, lines = self.run_check(FakeOllama(down=True))
+        self.assertEqual(status, 1)
+        self.assertTrue(any("can't reach Ollama" in line and "docker0" in line for line in lines), lines)
+
+    def test_mode_off_is_a_problem(self):
+        status, lines = self.run_check(FakeOllama(), on=False)
+        self.assertEqual(status, 1)
+        self.assertTrue(lines[0].startswith(
+            "ollama-check: problem: external mode is off: start the stack with docker-compose.external-ollama.yml"),
+            lines[0])
+
+    def test_it_only_reads(self):
+        fake = FakeOllama()
+        self.run_check(fake)
+        self.assertEqual({(m, p) for m, p, _ in fake.requests}, {("GET", "/api/version"), ("GET", "/api/tags")})
+
+    @staticmethod
+    def resolving(*ips):
+        """socket.getaddrinfo answering `ips` (IPv4, one entry per socket type as glibc does), or failing when none."""
+        def fake_getaddrinfo(host, port, family=0, type=0, *args, **kwargs):
+            if not ips:
+                raise OSError(-2, "Name or service not known")
+            return [(2, 1, 6, "", (ip, port)) for ip in ips for _ in range(2)]
+        return patch.object(ollama_check.socket, "getaddrinfo", side_effect=fake_getaddrinfo)
+
+    def test_two_addresses_for_the_name_is_1_before_any_request(self):
+        # #966: a contained ollama container left running next to the relay.
+        fake = FakeOllama()
+        with self.resolving("172.21.0.3", "172.21.0.2"):
+            status, lines = self.run_check(fake)
+        self.assertEqual(status, 1)
+        self.assertEqual(fake.requests, [])
+        problem = lines[-1]
+        self.assertTrue(problem.startswith(
+            f"ollama-check: problem: the name {settings.ollama_host} resolves to 2 addresses "
+            "(172.21.0.2, 172.21.0.3)"), problem)
+        self.assertIn("contained ollama container is still running", problem)
+        self.assertIn("docker compose down --remove-orphans", problem)
+        self.assertIn("without docker-compose.external-ollama.yml", problem)
+
+    def test_one_address_repeated_is_fine(self):
+        with self.resolving("172.21.0.2"):
+            status, lines = self.run_check(FakeOllama())
+        self.assertEqual(status, 0, lines)
+
+    def test_a_name_that_doesnt_resolve_is_left_to_the_request(self):
+        fake = FakeOllama(down=True)
+        with self.resolving():
+            status, lines = self.run_check(fake)
+        self.assertEqual(status, 1)
+        self.assertTrue(any("can't reach Ollama" in line for line in lines), lines)
+        self.assertFalse(any("resolves to" in line for line in lines), lines)
+
+    def test_it_resolves_ipv4_only(self):
+        with self.resolving("172.21.0.2") as gai:
+            self.run_check(FakeOllama())
+        gai.assert_called_once_with(settings.ollama_host, settings.ollama_port,
+                                    ollama_check.socket.AF_INET, ollama_check.socket.SOCK_STREAM)
+
+    def test_container_mode_doesnt_check_the_name(self):
+        with self.resolving("172.21.0.2", "172.21.0.3") as gai:
+            self.run_check(FakeOllama(), on=False)
+        gai.assert_not_called()
+
+
+class ReadmeSwitchTests(unittest.TestCase):
+    """README "External Ollama (native)" step 7 stops a running contained stack first (#966)."""
+
+    def test_step_7_says_down_before_up(self):
+        text = (ROOT / "README.md").read_text()
+        step = text[text.index("### 7. Turn it on and check"):text.index("### 8. Upgrading Ollama")]
+        down = step.index("docker compose down\n")
+        up = step.index("docker compose -f docker-compose.yml -f docker-compose.external-ollama.yml up -d")
+        self.assertLess(down, up)
+        self.assertIn("never add `-v`", step[:up])
+        self.assertIn("docker compose down --remove-orphans", step)
+
+
+def compose_yaml(path):
+    """A compose file, with the `!override` and `!reset` tags read as plain values."""
+    class Loader(yaml.SafeLoader):
+        pass
+
+    def tagged_value(loader, tag_suffix, node):
+        if isinstance(node, yaml.MappingNode):
+            return loader.construct_mapping(node, deep=True)
+        if isinstance(node, yaml.SequenceNode):
+            return loader.construct_sequence(node, deep=True)
+        return loader.construct_scalar(node)
+
+    Loader.add_multi_constructor("!", tagged_value)
+    return yaml.load((ROOT / path).read_text(), Loader=Loader)
+
+
+class ComposeFileTests(unittest.TestCase):
+    def test_the_overlay(self):
+        overlay = compose_yaml("docker-compose.external-ollama.yml")
+        text = (ROOT / "docker-compose.external-ollama.yml").read_text()
+        services = overlay["services"]
+        self.assertEqual(set(overlay), {"services"})
+        self.assertEqual(set(services), {"ollama", "ollama-relay", "api"})
+        self.assertEqual(services["ollama"], {"profiles": ["contained-ollama"]})
+        api = services["api"]
+        self.assertNotIn("extra_hosts", api)
+        self.assertEqual(api["environment"], {"RAG_EXTERNAL_OLLAMA": "true"})
+        self.assertEqual(api["depends_on"], {"weaviate": {"condition": "service_healthy"},
+                                             "ollama-relay": {"condition": "service_started"}})
+        # #966: Ollama on loopback refuses `Host: ollama`, so the name `ollama`
+        # is the relay, which reaches the host as host.docker.internal.
+        base = compose_yaml("docker-compose.yml")
+        self.assertEqual(services["ollama-relay"], {
+            "image": base["services"]["proxy"]["image"],
+            "extra_hosts": ["host.docker.internal:host-gateway"],
+            "environment": {"OLLAMA_RELAY_PORT": "11434"},
+            "volumes": ["./proxy/ollama-relay.conf.template:/etc/nginx/templates/default.conf.template:ro"],
+            "networks": {"rag-internal": {"aliases": ["ollama"]}},
+        })
+        self.assertEqual(base["services"]["proxy"]["image"], "nginx:1.29-alpine")
+        self.assertIn("depends_on: !override", text)
+        self.assertIn("volumes: !override", text)
+        self.assertEqual(api["volumes"], [m for m in base["services"]["api"]["volumes"] if m != "ollama_models:/ollama"])
+        self.assertIn("ollama_models:/ollama", base["services"]["api"]["volumes"])
+        code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+        self.assertNotIn("0.0.0.0", code)
+
+    def test_the_relay_config(self):
+        """#966, #972: the relay listens on OLLAMA_RELAY_PORT and forwards only
+        the endpoints SPECIFICATIONS.md §2.7 lists (/api/chat, /api/embed,
+        /api/tags, /api/version, /api/ps) to the host's Ollama as
+        host.docker.internal on that port, streamed, with no body limit and
+        timeouts above the api's 300 s; every other path, model management
+        included, gets 403 from the relay itself."""
+        text = (ROOT / "proxy/ollama-relay.conf.template").read_text()
+        code = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(code, [
+            "server {",
+            "listen ${OLLAMA_RELAY_PORT};",
+            "location ~ ^/api/(chat|embed|tags|version|ps)$ {",
+            "proxy_pass http://host.docker.internal:${OLLAMA_RELAY_PORT};",
+            "proxy_http_version 1.1;",
+            'proxy_set_header Connection "";',
+            "proxy_buffering off;",
+            "proxy_request_buffering off;",
+            "client_max_body_size 0;",
+            "proxy_read_timeout 3600s;",
+            "proxy_send_timeout 3600s;",
+            "}",
+            "location / {",
+            "return 403;",
+            "}",
+            "}",
+        ])
+        # Only the port is filled in by the image's template step.
+        self.assertEqual(set(re.findall(r"\$\{(\w+)\}", "\n".join(code))), {"OLLAMA_RELAY_PORT"})
+        # #972: the forwarded location's pattern takes the §2.7 calls and
+        # nothing else (Python's re and nginx's PCRE agree on this pattern).
+        pattern = re.compile(next(re.fullmatch(r"location ~ (\S+) \{", line).group(1)
+                                  for line in code if line.startswith("location ~ ")))
+        for path in ("/api/chat", "/api/embed", "/api/tags", "/api/version", "/api/ps"):
+            self.assertTrue(pattern.search(path), path)
+        for path in ("/", "/api/pull", "/api/delete", "/api/create", "/api/copy", "/api/push",
+                     "/api/embeddings", "/api/generate", "/api/show", "/api/chat/x"):
+            self.assertIsNone(pattern.search(path), path)
+
+    def test_the_base_file_keeps_the_contained_default_and_sets_the_two_options(self):
+        base = compose_yaml("docker-compose.yml")
+        api = base["services"]["api"]["environment"]
+        self.assertEqual((api["OLLAMA_HOST"], api["OLLAMA_PORT"]), ("ollama", 11434))
+        self.assertEqual((api["OLLAMA_NUM_CTX"], api["OLLAMA_KEEP_ALIVE"]), ("2048", "5m"))
+        self.assertNotIn("RAG_EXTERNAL_OLLAMA", api)
+        self.assertNotIn("extra_hosts", base["services"]["api"])
+        self.assertIn("ollama", base["services"])
+        self.assertEqual(base["services"]["weaviate"]["environment"]["TEXT2VEC_OLLAMA_APIENDPOINT"],
+                         "http://ollama:11434")
+        # Nothing rag-docker ships sets an Ollama server's own settings (#673).
+        for name in ("OLLAMA_NUM_PARALLEL", "OLLAMA_CONTEXT_LENGTH"):
+            self.assertNotIn(name, (ROOT / "docker-compose.yml").read_text())
+            self.assertNotIn(name, (ROOT / "docker-compose.external-ollama.yml").read_text())
+        self.assertEqual(Settings(_env_file=None).ollama_num_ctx, int(api["OLLAMA_NUM_CTX"]))
+        self.assertEqual(Settings(_env_file=None).ollama_keep_alive, api["OLLAMA_KEEP_ALIVE"])
+
+    def test_listed_after_lan_and_query_only_it_keeps_their_settings(self):
+        merged = {}
+        for path in ("docker-compose.yml", "docker-compose.lan.yml", "docker-compose.query-only.yml",
+                     "docker-compose.external-ollama.yml"):
+            env = (compose_yaml(path)["services"].get("api") or {}).get("environment") or {}
+            merged.update(env)
+        self.assertEqual((merged["RAG_EXTERNAL_OLLAMA"], merged["RAG_QUERY_ONLY"], merged["RAG_LAN_MODE"]),
+                         ("true", "true", "true"))
+
+
+INSTALL_STUBS = {
+    "docker": """#!/bin/bash
+printf 'docker %s\\n' "$*" >> "$STUB_LOG"
+if [ "$1 $2" = "compose config" ]; then
+  echo '{"services": {"ollama": {"environment": {"LLM_MODEL": "llama3.1:8b", "BUILD_LLM_MODEL": "", "ANSWER_LLM_MODEL": ""}}}}'
+fi
+if [ "$1 $2" = "compose ps" ]; then printf 'a\\nb\\nc\\nd\\ne\\n' | head -n "${STUB_RUNNING:-5}"; fi
+exit 0
+""",
+    "sleep": "#!/bin/bash\nexit 0\n",
+}
+
+
+class InstallOfflineTests(unittest.TestCase):
+    def run_install(self, *args, models_tarball=True, running=5):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(folder, ignore_errors=True))
+        bundle = folder / "bundle"
+        (bundle / "offline").mkdir(parents=True)
+        (bundle / "ollama").mkdir()
+        for name in ("install-offline.sh", "ollama/compose-models.sh", "ollama/models.sh"):
+            (bundle / name).write_text((ROOT / name).read_text())
+        (bundle / "offline/images.tar.gz").write_text("x")
+        if models_tarball:
+            (bundle / "offline/ollama_models.tar.gz").write_text("x")
+        stubs = folder / "bin"
+        stubs.mkdir()
+        for name, body in INSTALL_STUBS.items():
+            (stubs / name).write_text(body)
+            (stubs / name).chmod(0o755)
+        log = folder / "log"
+        env = dict(os.environ, PATH=f"{stubs}{os.pathsep}{os.environ['PATH']}", STUB_LOG=str(log),
+                   STUB_RUNNING=str(running))
+        env.pop("COMPOSE_FILE", None)
+        out = subprocess.run(["bash", str(bundle / "install-offline.sh"), *args], capture_output=True,
+                             text=True, timeout=120, env=env)
+        calls = log.read_text() if log.exists() else ""
+        return out, calls
+
+    def test_external_skips_the_weights_and_prints_the_pulls(self):
+        out, calls = self.run_install("--external-ollama", models_tarball=False, running=5)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("tar xzf", calls)
+        self.assertIn("docker compose up -d --no-build", calls)
+        self.assertIn("ollama pull llama3.1:8b", out.stdout)
+        self.assertIn("ollama pull nomic-embed-text", out.stdout)
+        self.assertIn("bash scripts/check-external-ollama.sh", out.stdout)
+
+    def test_external_waits_for_five_services(self):
+        # #966: the ollama-relay takes the ollama service's place.
+        out, _ = self.run_install("--external-ollama", models_tarball=False, running=4)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("only 4 of 5 services are running", out.stderr)
+
+    def test_without_it_the_weights_are_still_required_and_restored(self):
+        out, _ = self.run_install(models_tarball=False)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("offline/ollama_models.tar.gz missing", out.stderr)
+        out, calls = self.run_install()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("tar xzf /backup/ollama_models.tar.gz", calls)
+        self.assertNotIn("ollama pull", out.stdout)
+
+    def test_an_unknown_option_is_a_usage_error(self):
+        out, _ = self.run_install("--nope")
+        self.assertEqual(out.returncode, 2)
+        self.assertIn("Usage: bash install-offline.sh [--telemetry] [--external-ollama]", out.stderr)
+
+
+class LlmSplitRefusalTests(unittest.TestCase):
+    """Suite 23's helper pulls and deletes a model (#671), so in external-Ollama
+    mode it refuses before any request (#673). OLLAMA_PORT=1: a request that
+    slipped through would reach no Ollama and end in a ConnectError traceback."""
+
+    def test_it_refuses_in_external_mode_before_any_request(self):
+        api_dir = os.environ.get("RAG_TEST_API_DIR") or str(ROOT / "api")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("RAG_", "OLLAMA_"))}
+        env.update({"PYTHONPATH": api_dir, "RAG_EXTERNAL_OLLAMA": "true",
+                    "RAG_LLM_SPLIT_COLLECTION": "VfyLlmSplit",
+                    "OLLAMA_HOST": "127.0.0.1", "OLLAMA_PORT": "1"})
+        out = subprocess.run([sys.executable, str(ROOT / "scripts/verify/llm_split.py")],
+                             capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("llm_split.py: refused in external-Ollama mode (RAG_EXTERNAL_OLLAMA=true)", out.stderr)
+        self.assertIn("rag-docker never writes models to it (#673)", out.stderr)
+        self.assertNotIn("Traceback", out.stderr)
+        self.assertEqual(out.stdout, "")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+```
+
+### scripts/tests/test_check_external_ollama.py
+
+```python
+"""Host-only check of scripts/check-external-ollama.sh (#673).
+
+`uname`, `lsof`, `ss`, `ip` and `docker` are stubs on PATH that answer as macOS
+or Linux would, so the listener check's decisions and the exit status are
+checked without Ollama or Docker: loopback is fine, a wildcard or a LAN address
+is a warning (Ollama has no authentication), the docker0 address is fine on
+Linux (the line names the README's firewall rule it relies on), nothing
+listening is a problem (on macOS with lsof's own-user note), and the api
+container's check runs unless --host-only. Standard library only.
+
+Run: python3 scripts/tests/test_check_external_ollama.py
+"""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / 'scripts/check-external-ollama.sh'
+
+LSOF_HEADER = 'COMMAND   PID USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME'
+
+
+def lsof_line(address, port=11434):
+    return 'ollama  4242 mike    3u  IPv4 0x1234567890abcdef      0t0  TCP {}:{} (LISTEN)'.format(address, port)
+
+
+def ss_line(address, port=11434):
+    return 'LISTEN 0      4096      {}:{}      0.0.0.0:*'.format(address, port)
+
+
+class HelperTests(unittest.TestCase):
+    def run_helper(self, os_name, listening, *args, docker0='172.17.0.1', tools=('lsof', 'ss', 'ip'),
+                   docker_status=0, compose_file=None, port=11434):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__('shutil').rmtree(folder, ignore_errors=True))
+        log = folder / 'log'
+        stubs = {
+            'uname': 'echo {}'.format(os_name),
+            'docker': 'echo "docker $*" >> "{}"; echo "COMPOSE_FILE=$COMPOSE_FILE" >> "{}"; '
+                      'echo "ollama-check: ok: stub"; exit {}'.format(log, log, docker_status),
+        }
+        if 'lsof' in tools:
+            body = '\n'.join([LSOF_HEADER] + [lsof_line(a, port) for a in listening]) if listening else ''
+            stubs['lsof'] = 'cat <<\'EOF\'\n{}\nEOF'.format(body) if body else 'exit 1'
+        if 'ss' in tools:
+            body = '\n'.join(ss_line(a, port) for a in listening)
+            stubs['ss'] = 'cat <<\'EOF\'\n{}\nEOF'.format(body) if body else 'exit 0'
+        if 'ip' in tools:
+            stubs['ip'] = ('echo "4: docker0    inet {}/16 brd 172.17.255.255 scope global docker0"'.format(docker0)
+                           if docker0 else 'exit 1')
+        bin_dir = folder / 'bin'
+        bin_dir.mkdir()
+        for name, body in stubs.items():
+            path = bin_dir / name
+            path.write_text('#!/bin/bash\n' + body + '\n')
+            path.chmod(0o755)
+        # Only the stubs and the basic tools the script uses (no real lsof/ss/ip).
+        base = folder / 'base'
+        base.mkdir()
+        for tool in ('bash', 'sed', 'awk', 'sort', 'cut', 'head', 'cat', 'dirname', 'printf', 'grep', 'tr'):
+            for directory in ('/bin', '/usr/bin'):
+                if os.path.exists(os.path.join(directory, tool)):
+                    os.symlink(os.path.join(directory, tool), base / tool)
+                    break
+        env = {'PATH': '{}:{}'.format(bin_dir, base), 'HOME': str(folder)}
+        if compose_file:
+            env['COMPOSE_FILE'] = compose_file
+        out = subprocess.run(['bash', str(SCRIPT), *args], capture_output=True, text=True, timeout=60, env=env)
+        calls = log.read_text() if log.exists() else ''
+        return out, calls
+
+    def test_loopback_on_macos_passes_and_runs_the_container_check(self):
+        out, calls = self.run_helper('Darwin', ['127.0.0.1', '[::1]'])
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn('ok: Ollama listens on 127.0.0.1:11434 (loopback)', out.stdout)
+        self.assertIn('ok: Ollama listens on ::1:11434 (loopback)', out.stdout)
+        self.assertIn('docker compose exec -T api python -m ollama_check', calls)
+        self.assertIn('COMPOSE_FILE=docker-compose.yml:docker-compose.external-ollama.yml', calls)
+
+    # --port N (#954): stack.sh --external-ollama passes RAG_VERIFY_OLLAMA_PORT.
+    def test_another_port_is_checked_and_named(self):
+        for os_name in ('Darwin', 'Linux'):
+            with self.subTest(os=os_name):
+                out, calls = self.run_helper(os_name, ['127.0.0.1'], '--host-only', '--port', '11435', port=11435)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertIn('ok: Ollama listens on 127.0.0.1:11435 (loopback)', out.stdout)
+                self.assertEqual(calls, '')
+        out, _ = self.run_helper('Linux', ['0.0.0.0'], '--host-only', '--port', '11435', port=11435)
+        self.assertEqual(out.returncode, 3, out.stdout)
+        self.assertIn('warning: Ollama listens on every address (0.0.0.0:11435)', out.stdout)
+
+    def test_a_listener_on_the_default_port_only_is_nothing_on_another(self):
+        out, _ = self.run_helper('Darwin', ['127.0.0.1'], '--host-only', '--port', '11435')
+        self.assertEqual(out.returncode, 1, out.stdout)
+        self.assertIn('problem: nothing listens on port 11435', out.stdout)
+        self.assertIn('sudo lsof -nP -iTCP:11435 -sTCP:LISTEN', out.stdout)
+        self.assertNotIn('11434', out.stdout)
+
+    # #959: --port only with --host-only, in either order.
+    def test_port_needs_host_only(self):
+        out, calls = self.run_helper('Darwin', ['127.0.0.1'], '--port', '11435', port=11435)
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn('--host-only --port N', out.stderr)
+        self.assertEqual(out.stdout, '')
+        self.assertEqual(calls, '')
+        for args in (['--port', '11435', '--host-only'], ['--host-only', '--port', '11435']):
+            with self.subTest(args=args):
+                out, calls = self.run_helper('Darwin', ['127.0.0.1'], *args, port=11435)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertIn('ok: Ollama listens on 127.0.0.1:11435 (loopback)', out.stdout)
+                self.assertEqual(calls, '')
+
+    def test_a_bad_port_is_a_usage_error(self):
+        for args in (['--port', 'abc'], ['--port', '0'], ['--port', '70000'], ['--port', '123456'],
+                     ['--port', ''], ['--port', '-1'], ['--port']):
+            with self.subTest(args=args):
+                out, calls = self.run_helper('Darwin', ['127.0.0.1'], '--host-only', *args)
+                self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+                self.assertIn('--port N', out.stderr)
+                self.assertEqual(out.stdout, '')
+                self.assertEqual(calls, '')
+
+    def test_a_wildcard_is_a_warning(self):
+        for os_name, address in (('Darwin', '*'), ('Linux', '0.0.0.0'), ('Linux', '[::]'), ('Linux', '*')):
+            with self.subTest(os=os_name, address=address):
+                out, _ = self.run_helper(os_name, [address], '--host-only')
+                self.assertEqual(out.returncode, 3, out.stdout + out.stderr)
+                self.assertIn('warning: Ollama listens on every address', out.stdout)
+                self.assertIn('Ollama has no authentication', out.stdout)
+
+    def test_a_lan_address_is_a_warning(self):
+        out, _ = self.run_helper('Darwin', ['192.168.1.20'], '--host-only')
+        self.assertEqual(out.returncode, 3)
+        self.assertIn('warning: Ollama listens on 192.168.1.20:11434, which other machines', out.stdout)
+        self.assertIn('bind it to 127.0.0.1 or ::1', out.stdout)
+
+    def test_docker0_is_allowed_on_linux_only(self):
+        out, _ = self.run_helper('Linux', ['172.17.0.1'], '--host-only')
+        self.assertEqual(out.returncode, 0, out.stdout)
+        self.assertIn('ok: Ollama listens on 172.17.0.1:11434 (docker0)', out.stdout)
+        # docker0 alone doesn't keep it off the LAN (#940's evaluation): the line says so.
+        self.assertIn('only with the firewall rule in README "External Ollama (native)" step 3 '
+                      'that drops port 11434 on other interfaces', out.stdout)
+        out, _ = self.run_helper('Darwin', ['172.17.0.1'], '--host-only')
+        self.assertEqual(out.returncode, 3, out.stdout)
+
+    def test_the_warning_names_docker0_on_linux(self):
+        out, _ = self.run_helper('Linux', ['0.0.0.0'], '--host-only')
+        self.assertIn('bind it to 172.17.0.1 (docker0), 127.0.0.1 or ::1', out.stdout)
+
+    def test_nothing_listening_is_a_problem(self):
+        for os_name in ('Darwin', 'Linux'):
+            with self.subTest(os=os_name):
+                out, _ = self.run_helper(os_name, [], '--host-only')
+                self.assertEqual(out.returncode, 1)
+                self.assertIn('problem: nothing listens on port 11434', out.stdout)
+                # macOS lsof without root sees only this user's sockets (#940's evaluation).
+                note = "lsof lists only your own processes' sockets"
+                if os_name == 'Darwin':
+                    self.assertIn(note, out.stdout)
+                    self.assertIn('sudo lsof -nP -iTCP:11434 -sTCP:LISTEN', out.stdout)
+                else:
+                    self.assertNotIn(note, out.stdout)
+
+    def test_a_missing_tool_is_a_warning(self):
+        out, _ = self.run_helper('Darwin', ['127.0.0.1'], '--host-only', tools=('ss', 'ip'))
+        self.assertEqual(out.returncode, 3)
+        self.assertIn("'lsof' isn't installed", out.stdout)
+
+    def test_host_only_skips_docker(self):
+        out, calls = self.run_helper('Darwin', ['127.0.0.1'], '--host-only')
+        self.assertEqual(out.returncode, 0)
+        self.assertEqual(calls, '')
+
+    def test_a_failed_container_check_is_a_problem(self):
+        out, _ = self.run_helper('Darwin', ['127.0.0.1'], docker_status=1)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("problem: the api container's check failed", out.stdout)
+
+    def test_the_users_compose_file_is_kept(self):
+        mine = 'docker-compose.yml:docker-compose.lan.yml:docker-compose.external-ollama.yml'
+        out, calls = self.run_helper('Darwin', ['127.0.0.1'], compose_file=mine)
+        self.assertEqual(out.returncode, 0, out.stdout)
+        self.assertIn('COMPOSE_FILE=' + mine + '\n', calls)
+
+    def test_usage(self):
+        out, _ = self.run_helper('Darwin', ['127.0.0.1'], '--nope')
+        self.assertEqual(out.returncode, 2)
+        self.assertIn('check-external-ollama.sh', out.stderr)
+
+    def test_it_never_writes(self):
+        text = SCRIPT.read_text()
+        code = '\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('#'))
+        for refused in ('ollama pull', 'ollama rm', 'ollama stop', '/api/pull', '/api/delete', 'OLLAMA_HOST=',
+                        'launchctl', 'systemctl'):
+            with self.subTest(refused=refused):
+                self.assertNotIn(refused, code)
+
+
+if __name__ == '__main__':
+    unittest.main()
 ```
 
 ### scripts/tests/test_auth.py
@@ -40058,9 +44548,11 @@ class OfflineTests(unittest.TestCase):
         with self.assertRaises(httpx.ConnectError):
             asyncio.run(ollama_client.list_models())
         health = asyncio.run(ollama_client.check_health())
-        # `same_model` is a flag beside the three models (#671).
+        # `same_model` is a flag beside the three models (#671); `version` is the
+        # running Ollama's, None when it can't be read (#673).
         self.assertEqual({model["status"] for model in health.values() if isinstance(model, dict)}, {"error"})
-        self.assertEqual(set(health), {"llm", "build_llm", "embed", "same_model"})
+        self.assertEqual(set(health), {"llm", "build_llm", "embed", "same_model", "version"})
+        self.assertIsNone(health["version"])
 
 
 class MfaUnitTests(unittest.TestCase):
@@ -45590,10 +50082,10 @@ def write(target: pathlib.Path) -> None:
     (target / "records.jsonl.gz").write_bytes(gzip.compress(records.encode("utf-8"), mtime=0))
     (target / "bad.jsonl").write_text('{"bill": "HR-3"}\n{"bill": }\n{"bill": "HR-4"}\n',
                                       encoding="utf-8")
-    # Issue #314. A JSON Lines file holds at most 1,000,000 lines, every line
-    # counting: jsonl_many_records.jsonl.gz is 1,000,001 records with no text
-    # (about 3 MB decompressed, a few KB gzipped), which fails the file.
-    (target / "jsonl_many_records.jsonl.gz").write_bytes(gzip.compress(b"{}\n" * 1_000_001, mtime=0))
+    # Issues #314 and #312. A JSON Lines file holds at most 10,000,000 lines, every
+    # line counting: jsonl_many_records.jsonl.gz is 10,000,001 records with no
+    # text (about 30 MB decompressed, under 100 KB gzipped), which fails the file.
+    (target / "jsonl_many_records.jsonl.gz").write_bytes(gzip.compress(b"{}\n" * 10_000_001, mtime=0))
 
     # Issue #298. An upload's ZIPs may expand to at most 2 GiB in all. Both
     # files are about 2 MB. zip_over_declared.zip honestly declares a member of
@@ -46048,6 +50540,8 @@ python3 "$REPO_ROOT/scripts/tests/test_tailwind_output.py"
 check "the built UI CSS keeps the Tailwind 4 rules the migration relies on (#773)" $?
 python3 "$REPO_ROOT/scripts/tests/test_weaviate_pin.py"
 check "the Weaviate pin is the same everywhere and Dependabot leaves it alone (#530)" $?
+python3 "$REPO_ROOT/scripts/tests/test_weaviate_upgrade.py"
+check "the Weaviate upgrade-path helper's host tests pass, with a fake docker (#805)" $?
 python3 "$REPO_ROOT/scripts/tests/test_upgrade_backup.py"
 check "the README's 1.1.0 backup and rollback commands check before they write, and pin alpine (#679)" $?
 python3 "$REPO_ROOT/scripts/tests/test_backup_scripts.py"
@@ -46178,8 +50672,15 @@ verify_service_inventory() {
     "$RAG_INFRA_TMP/vfy_compose.json" "$RAG_INFRA_TMP/vfy_running_services" "$RAG_INFRA_TMP/vfy_all_services" \
     --mode "${RAG_VERIFY_TELEMETRY:-0}" --project "${COMPOSE_PROJECT_NAME:-}" --profiles "${COMPOSE_PROFILES:-}"
 }
-verify_service_inventory
-check "exact configured and running service inventory for verification mode" $?
+# External-Ollama mode (#954) has no ollama service, so this inventory doesn't
+# apply there; each inventory check below skips in that mode.
+INVENTORY_SKIP="external-Ollama mode: there is no ollama service, so the default mode's inventory doesn't apply; suite 26 checks that none runs, and the before-release container run checks the inventory (#954)"
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "exact configured and running service inventory for verification mode" "$INVENTORY_SKIP"
+else
+  verify_service_inventory
+  check "exact configured and running service inventory for verification mode" $?
+fi
 unhealthy=$( (cd "$REPO_ROOT" && docker compose ps --format '{{.Status}}') | grep -c 'unhealthy' || true)
 check_eq "no service reports unhealthy" "$unhealthy" "0"
 
@@ -46207,25 +50708,49 @@ check "health reports the build model, the same as the answer model by default, 
 # affects overall_ok, but the report itself must be right: the configured
 # recommendation, and a flip to below_recommended -- with a note -- once the
 # recommendation exceeds what's actually allocated.
-check_eq "the recommended minimum defaults to 12.0 GB" \
-  "$(jfield "['resources']['memory']['recommended_minimum_gb']" < "$RAG_INFRA_TMP/vfy_health.json")" "12.0"
-# Whether this machine meets it depends on its Docker allocation, so check the
-# status agrees with the allocation /health/details reports, not that it is 'ok'.
-python3 -c "
+# In external-Ollama mode /health/details reports memory 'external', with no
+# allocation or recommendation (#673): the two checks of the default-mode report
+# skip, the external report is checked instead, and the override below takes the
+# allocation from the API container's own report (#981).
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "the recommended minimum defaults to 12.0 GB" "external-Ollama mode: /health/details reports memory 'external', with no allocation or recommendation (#673); the default-mode run checks this (#981)"
+  skip "the memory status agrees with the reported allocation" "external-Ollama mode: /health/details reports memory 'external', with no allocation or recommendation (#673); the default-mode run checks this (#981)"
+  python3 -c "
+import json, os
+m = (json.load(open(os.environ['RAG_INFRA_TMP'] + '/vfy_health.json')).get('resources') or {}).get('memory') or {}
+ok = m.get('status') == 'external' and 'allocated_gb' not in m and 'recommended_minimum_gb' not in m
+raise SystemExit(0 if ok else 1)"
+  check "in external-Ollama mode the memory report is 'external', with no allocation or recommendation (#673)" $?
+  (cd "$REPO_ROOT" && docker compose exec -T api python3 -c "
+import json
+from config import settings
+from services import system_info
+print(json.dumps({'resources': {'memory': system_info.memory_info(settings.recommended_memory_gb)}}))
+") > "$RAG_INFRA_TMP/vfy_mem_alloc.json"
+  mem_alloc="$RAG_INFRA_TMP/vfy_mem_alloc.json"
+else
+  check_eq "the recommended minimum defaults to 12.0 GB" \
+    "$(jfield "['resources']['memory']['recommended_minimum_gb']" < "$RAG_INFRA_TMP/vfy_health.json")" "12.0"
+  # Whether this machine meets it depends on its Docker allocation, so check the
+  # status agrees with the allocation /health/details reports, not that it is 'ok'.
+  python3 -c "
 import json, os
 m = json.load(open(os.environ['RAG_INFRA_TMP'] + '/vfy_health.json'))['resources']['memory']
 want = 'ok' if m['allocated_gb'] >= m['recommended_minimum_gb'] * 0.95 else 'below_recommended'
 raise SystemExit(0 if m['status'] == want else 1)"
-check "the memory status agrees with the reported allocation" $?
+  check "the memory status agrees with the reported allocation" $?
+  mem_alloc="$RAG_INFRA_TMP/vfy_health.json"
+fi
 
 # Raise the recommendation past the actual allocation (in-process only --
 # neither the running server nor docker-compose.yml is touched) and confirm
 # the status flips and a note is attached. The override comes from the
-# allocation /health/details reported, never a constant: a fixed 13 GB stayed 'ok' on
+# allocation /health/details reported (in external-Ollama mode, the API
+# container's own report, #981), never a constant: a fixed 13 GB stayed 'ok' on
 # any host giving Docker 12.35 GB or more (#536).
 python3 "$REPO_ROOT/scripts/tests/test_memory_override.py"
 check "the memory override always exceeds the reported allocation (#536)" $?
-mem_override=$(python3 "$REPO_ROOT/scripts/verify/memory_override.py" "$RAG_INFRA_TMP/vfy_health.json")
+mem_override=$(python3 "$REPO_ROOT/scripts/verify/memory_override.py" "$mem_alloc")
 (cd "$REPO_ROOT" && docker compose exec -T api env RECOMMENDED_MEMORY_GB="$mem_override" python3 -c "
 import json
 from config import Settings
@@ -46290,8 +50815,12 @@ elif [ "${RAG_ALLOW_RESTART:-0}" = "1" ]; then
   # Wait up to twice the limit, so a slow restart is still timed (#130).
   elapsed=$(wait_healthy_timed "$started" $((restart_limit * 2)))
   restart_timing_check "$restart_limit" "$elapsed"
-  verify_service_inventory
-  check "exact service inventory survives restart" $?
+  if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+    skip "exact service inventory survives restart" "$INVENTORY_SKIP"
+  else
+    verify_service_inventory
+    check "exact service inventory survives restart" $?
+  fi
   api_get "/collections" > "$RAG_INFRA_TMP/vfy_after.json"
   python3 -c "
 import json,sys,os
@@ -46382,8 +50911,12 @@ ENDPY
   elapsed=$(wait_healthy_timed "$started" $((restart_limit * 2)))
   [ -n "$elapsed" ]
   check "healthy again after a restart from the snapshot (took ${elapsed:-unknown}s)" $? "not healthy after $((restart_limit * 2))s"
-  verify_service_inventory
-  check "exact service inventory survives snapshot restart" $?
+  if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+    skip "exact service inventory survives snapshot restart" "$INVENTORY_SKIP"
+  else
+    verify_service_inventory
+    check "exact service inventory survives snapshot restart" $?
+  fi
   # Weaviate logs the snapshot it started from on "raft node constructed".
   restored=$( (cd "$REPO_ROOT" && docker compose -p "$project" logs weaviate 2>/dev/null) | python3 -c "
 import json, sys
@@ -46872,6 +51405,27 @@ print([c['object_count'] for c in json.load(sys.stdin)['collections'] if c['name
 [ "$stored" -ge 6 ]
 check "every type produced at least one chunk" $? "collection holds $stored chunks"
 
+# ── the ingest time estimate on the stack (#614) ─────────────────────────────
+# The finished job's status keeps one entry per file with its chunk counts, and
+# no rate or time left now that it isn't running; the real store (embedding
+# included) left a measurement in the API's saved rate file.
+python3 -c "
+import json,sys; d=json.load(open('/tmp/vfy_job.json'))
+fp=d.get('file_progress')
+ok=(isinstance(fp,list) and len(fp)==6 and d.get('file_progress_omitted')==0
+    and all(f['chunked'] and not f['failed'] and f['chunks']==f['chunks_stored']>0
+            and f['characters']==f['characters_stored']>0 and f['seconds_left'] is None for f in fp)
+    and sum(f['chunks_stored'] for f in fp)==d['chunks_stored']
+    and d.get('files_not_chunked')==0 and d.get('rate_characters_per_second') is None
+    and d.get('seconds_left') is None and d.get('seconds_left_is_minimum') is False)
+sys.exit(0 if ok else 1)"
+check "a finished job lists each file's chunk counts and no rate or time left (#614)" $? \
+  "$(python3 -c "import json;d=json.load(open('/tmp/vfy_job.json'));print({k:d.get(k) for k in ('file_progress','files_not_chunked','rate_characters_per_second','seconds_left')})" | cut -c1-400)"
+(cd "$REPO_ROOT" && docker compose exec -T api cat /app/uploads/embedding-rate.json) | python3 -c "
+import json,sys; s=json.load(sys.stdin)['samples']
+sys.exit(0 if 1<=len(s)<=20 and all(isinstance(c,int) and c>0 and t>0 for c,t in s) else 1)"
+check "a real ingest saves its measured rate in UPLOAD_DIR/embedding-rate.json (#614, #896)" $?
+
 # ── ZIP batch, with unsupported members reported ─────────────────────────────
 drop_collection "$C"; make_collection "$C"
 ingest "$C" fixed 200 40 "$FIX/batch.zip" "$FIX/notes.xyz"
@@ -47139,20 +51693,20 @@ print([c['object_count'] for c in json.load(sys.stdin)['collections'] if c['name
 check "a malformed line fails the file with its line number and stores nothing" $? \
   "status=$status error=$first_error stored=$stored"
 
-# A JSON Lines file holds at most 1,000,000 lines, records with no text
-# included (#314): a few KB of gzipped `{}` lines fails and stores nothing.
+# A JSON Lines file holds at most 10,000,000 lines, records with no text
+# included (#314, #312): under 100 KB of gzipped `{}` lines fails and stores nothing.
 drop_collection "$C"; make_collection "$C"
 ingest "$C" fixed 1000 0 "$FIX/jsonl_many_records.jsonl.gz"
 read -r status cap_error <<<"$(python3 -c "
 import json; d=json.load(open('/tmp/vfy_job.json'))
-want = ['jsonl_many_records.jsonl.gz: was decompressed, but it has more than 1,000,000 records, '
+want = ['jsonl_many_records.jsonl.gz: was decompressed, but it has more than 10,000,000 records, '
         'the most one file can hold; split the file']
 print(d['status'], 'yes' if d['errors'] == want else repr(d['errors']))")"
 stored=$(api_get "/collections" | python3 -c "
 import json,sys
 print([c['object_count'] for c in json.load(sys.stdin)['collections'] if c['name']=='$C'][0])")
 [ "$status" = failed ] && [ "$cap_error" = yes ] && [ "$stored" = 0 ]
-check "a JSON Lines file over 1,000,000 lines fails with the record cap and stores nothing" $? \
+check "a JSON Lines file over 10,000,000 lines fails with the line cap and stores nothing" $? \
   "status=$status error=$cap_error stored=$stored"
 
 # ── upload size limit at the proxy ───────────────────────────────────────────
@@ -47496,6 +52050,98 @@ check "two concurrent uploads of one name leave exactly one job's version, whole
 drop_collection "$RI"
 rm -rf "$RIFIX"
 
+# ── source-index updates (#52) ───────────────────────────────────────────────
+# The retained index's read/update/write cycle is serialized, so two ingests of
+# different files started together both keep their entries; an index that can't
+# be read is refused, never treated as empty, so an ingest can't replace it with
+# a partial one. The index is read from disk each time, as after a restart.
+SI="${PREFIX}SourceIndex"
+# The collection's retained names (from disk), the index file's SHA-256 and the
+# folder's file names.
+si_state() {
+  (cd "$REPO_ROOT" && docker compose exec -T api python - "$SI") <<'ENDPY'
+import hashlib, json, sys
+from services import sources
+d = sources.collection_dir(sys.argv[1])
+raw = (d / "index.json").read_bytes()
+try:
+    names = sorted(n for e in sources.load_index(sys.argv[1])["documents"].values()
+                   for n in e["filenames"])
+except ValueError as exc:
+    names = str(exc)
+print(json.dumps({"names": names, "sha": hashlib.sha256(raw).hexdigest(),
+                  "files": sorted(p.name for p in d.iterdir())}))
+ENDPY
+}
+# si_index <break|restore>: replace index.json with text that isn't JSON, keeping
+# a copy beside it, or put that copy back.
+si_index() {
+  (cd "$REPO_ROOT" && docker compose exec -T api python - "$SI" "$1") <<'ENDPY'
+import os, sys
+from services import sources
+d = sources.collection_dir(sys.argv[1]); idx, bak = d / "index.json", d / "index.json.si52bak"
+if sys.argv[2] == "break":
+    bak.write_bytes(idx.read_bytes())
+    idx.write_text("{not json")
+else:
+    os.replace(bak, idx)
+ENDPY
+}
+drop_collection "$SI"; make_collection "$SI"
+for v in txt md; do
+  curl -s -m 600 -X POST "$API/ingest/upload" -F "collection=$SI" -F "strategy=fixed" \
+    -F "chunk_size=200" -F "chunk_overlap=60" -F "min_chunk_size=40" \
+    -F "files=@$FIX/policies.$v" > "/tmp/vfy_si_$v.json" &
+done
+wait
+for v in txt md; do
+  sj=$(jfield "['job_id']" < "/tmp/vfy_si_$v.json")
+  [ -n "$sj" ] && wait_for_job "/ingest/job/$sj" 900 >/dev/null
+  api_get "/ingest/job/$sj" > "/tmp/vfy_si_$v.done.json"
+done
+si_state > /tmp/vfy_si_state.json
+python3 - <<'ENDPY'
+import json, sys
+jobs = [json.load(open(f"/tmp/vfy_si_{v}.done.json")) for v in ("txt", "md")]
+st = json.load(open("/tmp/vfy_si_state.json"))
+print([j.get("status") for j in jobs], st["names"])
+sys.exit(0 if all(j.get("status") == "completed" for j in jobs)
+         and st["names"] == ["policies.md", "policies.txt"] else 1)
+ENDPY
+# Same-collection ingests are already serialized (collection_writes), so this
+# check would also pass without the source-index lock (#882). The lock's
+# regression proof is the host thread test
+# test_concurrent_stores_into_one_collection_keep_both_entries in
+# scripts/tests/test_reingest.py.
+check "two ingests of different files started together both keep their retained entries (#52)" $?
+si_index break
+check "replaced the retained index with text that isn't JSON" $?
+si_state > /tmp/vfy_si_broken.json
+check_eq "an unreadable retained index makes GET /tune answer HTTP 409 (#52)" \
+  "$(api_code "$API/tune/$SI")" "409"
+check_eq "... with error code SOURCE_INDEX_INVALID, not chunks-only" \
+  "$(api_get "/tune/$SI" | jfield "['error']['code']")" "SOURCE_INDEX_INVALID"
+ingest "$SI" fixed 200 40 "$FIX/policies.csv"
+read -r status completed failed <<<"$(python3 -c "
+import json; d=json.load(open('/tmp/vfy_job.json'))
+print(d['status'], d['files_completed'], d['files_failed'])")"
+[ "$status" = completed ] && [ "$completed" = 1 ] && [ "$failed" = 0 ]
+check "an ingest into a collection with an unreadable index still completes" $? \
+  "status=$status completed=$completed failed=$failed"
+si_state > /tmp/vfy_si_after.json
+python3 - <<'ENDPY'
+import json, sys
+before, after = (json.load(open(f"/tmp/vfy_si_{n}.json")) for n in ("broken", "after"))
+print(before["sha"][:12], after["sha"][:12], after["files"] == before["files"])
+sys.exit(0 if after["sha"] == before["sha"] and after["files"] == before["files"] else 1)
+ENDPY
+check "... and leaves the unreadable index and the retained files exactly as they were (#52)" $?
+si_index restore
+check "restored the retained index" $?
+check_eq "... which lists the two files again" \
+  "$(si_state | jfield "['names']")" "['policies.md', 'policies.txt']"
+drop_collection "$SI"
+
 # ── replacing a name touches only that name (#622) ───────────────────────────
 # source_file is word-tokenized, so Weaviate's equal("report.pdf") also matches
 # a/report.pdf and Report.PDF, and uploading report.pdf deleted their chunks.
@@ -47660,6 +52306,113 @@ PY
 check "reviewer: re-uploading the name through the API replaces every part (#621)" $?
 drop_collection "$SPL"
 rm -rf "$SPLFIX" /tmp/vfy_split_job.json
+
+# ── a large JSON Lines corpus (#312) ─────────────────────────────────────────
+# Controlled cases: retention by path in blocks, the re-chunk reader staging one
+# part at a time, and a large retained original through export and import, in
+# bounded memory.
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_large_corpus.py)
+check "large corpora: streamed retention, one-part re-chunk staging, export and import in bounded memory (#312)" $?
+
+# ── the ingest time estimate (#614) ──────────────────────────────────────────
+# Controlled cases: the rate measured from stored parts and saved across a
+# restart, the time left a job status computes from it, and the per-file
+# progress the job loop records (whole, split, failed, capped).
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_ingest_estimate.py)
+check "ingest time estimate: measured rate, time left per file and job, per-file progress (#614)" $?
+# End to end on the stack (full runs only: reading the file twice takes minutes):
+# a .jsonl.gz over the old caps, 9,000,000 lines of 64 bytes (576,000,000 bytes
+# decompressed, over 512 MiB and under 2 GiB; about 1 MB gzipped) after five
+# records with text, is ingested, retained as uploaded, re-chunked and replaced.
+LC="${PREFIX}LargeCorpus"
+if [ "$SKIP_SLOW" = "1" ]; then
+  skip "#312: a large JSON Lines corpus ingests, is retained as uploaded, re-chunks and is replaced" \
+    "set RAG_SKIP_SLOW=0 to include it"
+else
+  LCFIX=$(mktemp -d)
+  python3 - "$LCFIX" <<'PY'
+import gzip, hashlib, json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+(root / "big").mkdir()
+(root / "small").mkdir()
+text = "".join(json.dumps({"bill": "HR-%d" % i, "title": " ".join(["word%d" % i] * 60)}) + "\n"
+               for i in range(5)).encode()
+pad = b"{}" + b" " * 61 + b"\n"
+with open(root / "big" / "corpus.jsonl.gz", "wb") as raw:
+    with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as gz:
+        gz.write(text)
+        block = pad * 100_000
+        for _ in range(90):
+            gz.write(block)
+(root / "small" / "corpus.jsonl.gz").write_bytes(
+    gzip.compress(b'{"bill": "HR-9", "title": "a smaller version"}\n{"bill": "HR-10"}\n', mtime=0))
+for name in ("big", "small"):
+    data = (root / name / "corpus.jsonl.gz").read_bytes()
+    (root / name / "digest").write_text("%s %d\n" % (hashlib.sha256(data).hexdigest(), len(data)))
+PY
+  read -r big_digest big_size < "$LCFIX/big/digest"
+  read -r small_digest small_size < "$LCFIX/small/digest"
+  lc_count() {
+    api_get "/collections" | python3 -c "
+import json,sys
+print([c['object_count'] for c in json.load(sys.stdin)['collections'] if c['name']=='$LC'][0])"
+  }
+  # The retained index lists exactly one digest under corpus.jsonl.gz, with its
+  # size, and the blob hashes to it; any earlier digest's blob is gone.
+  lc_retained() {
+    (cd "$REPO_ROOT" && docker compose exec -T api python - "$LC" "$1" "$2" "${3:-}" <<'PY'
+import hashlib, sys
+from services import sources
+collection, digest, size, earlier = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+documents = sources.load_index(collection)["documents"]
+entry = documents.get(digest) or {}
+h = hashlib.sha256()
+with open(sources.blob_path(collection, digest), "rb") as fh:
+    for block in iter(lambda: fh.read(1 << 20), b""):
+        h.update(block)
+gone = not earlier or not sources.blob_path(collection, earlier).exists()
+ok = (list(documents) == [digest] and entry.get("filenames") == ["corpus.jsonl.gz"]
+      and entry.get("size") == size and h.hexdigest() == digest and gone)
+print({"documents": {d[:12]: e.get("size") for d, e in documents.items()}, "earlier_gone": gone})
+sys.exit(0 if ok else 1)
+PY
+    )
+  }
+  drop_collection "$LC"; make_collection "$LC"
+  ingest "$LC" fixed 1000 0 "$LCFIX/big/corpus.jsonl.gz"
+  read -r status completed chunks <<<"$(python3 -c "
+import json; d=json.load(open('/tmp/vfy_job.json'))
+print(d['status'], d['files_completed'], d['chunks_stored'])")"
+  [ "$status" = completed ] && [ "$completed" = 1 ] && [ "$chunks" -gt 0 ]
+  check "#312: a .jsonl.gz of 9,000,005 lines, 576 MB decompressed, ingests" $? \
+    "status=$status completed=$completed chunks=$chunks $(head -c 300 /tmp/vfy_job.json)"
+  lc_retained "$big_digest" "$big_size"
+  check "#312: its retained original is the uploaded file, byte for byte" $?
+  api_post "/tune/rechunk" "{\"collection\":\"$LC\",\"chunking_strategy\":\"fixed\",\"chunk_size\":300,\"min_chunk_size\":30}" > /tmp/vfy_lc_tj.json
+  lcjob=$(jfield "['job_id']" < /tmp/vfy_lc_tj.json)
+  lcstatus=$(wait_for_job "/tune/job/$lcjob" 1800)
+  api_get "/tune/job/$lcjob" > /tmp/vfy_lc_tj.json
+  read -r lc_total lc_written <<<"$(python3 -c "
+import json; d=json.load(open('/tmp/vfy_lc_tj.json')); print(d['chunks_total'], d['chunks_written'])")"
+  lc_stored=$(lc_count)
+  [ "$lcstatus" = completed ] && [ "$lc_total" = "$lc_written" ] && [ "$lc_written" = "$lc_stored" ] \
+    && [ "$lc_written" -gt "$chunks" ]
+  check "#312: re-chunking it completes, chunks_total = chunks_written = the collection's count" $? \
+    "status=$lcstatus total=$lc_total written=$lc_written stored=$lc_stored before=$chunks"
+  ingest "$LC" fixed 1000 0 "$LCFIX/small/corpus.jsonl.gz"
+  read -r status replaced stored_now <<<"$(python3 -c "
+import json; d=json.load(open('/tmp/vfy_job.json'))
+print(d['status'], d.get('chunks_replaced'), d['chunks_stored'])")"
+  lc_stored=$(lc_count)
+  [ "$status" = completed ] && [ "$replaced" = "$lc_written" ] && [ "$lc_stored" = "$stored_now" ]
+  check "#312: re-ingesting the name replaces every re-chunked chunk" $? \
+    "status=$status replaced=$replaced (want $lc_written) stored=$lc_stored (want $stored_now)"
+  lc_retained "$small_digest" "$small_size" "$big_digest"
+  check "#312: ...and its retained original, the large blob removed" $?
+  drop_collection "$LC"
+  rm -rf "$LCFIX" /tmp/vfy_lc_tj.json
+fi
 
 # ── job status transitions ───────────────────────────────────────────────────
 # `queued` is only observable when the executor is saturated, so this asserts
@@ -47885,8 +52638,11 @@ print(d['status'] + ('-stored' if d['files_completed'] >= 1 else ''))" 2>/dev/nu
     api_get "/ingest/job/$none_job" > /tmp/vfy_restart_none_before.json
     # The running jobs' upload staging, which the restart kills in place (#377).
     staged=$(cd "$REPO_ROOT" && docker compose exec -T api sh -c 'ls -d /app/uploads/ingest-* 2>/dev/null' | sort)
+    # Each killed ingest holds its own staging until its worker ends, so both are there (#483).
+    staged_count=$(printf '%s' "$staged" | grep -c .)
     check "the interrupted ingests have ingest-* staging for the restart to sweep" \
-      "$([ -n "$staged" ] && echo 0 || echo 1)" "no /app/uploads/ingest-* while the jobs ran"
+      "$([ "$staged_count" -ge 2 ] && echo 0 || echo 1)" \
+      "$staged_count /app/uploads/ingest-* while the jobs ran, need one per killed ingest (2): ${staged:-none}"
     _rag_require_lock_owner
     (cd "$REPO_ROOT" && docker compose restart --timeout 0 api) >/dev/null 2>&1
     for _ in $(seq 1 90); do [ "$(api_code "$API/health")" = "200" ] && break; sleep 2; done
@@ -48258,6 +53014,10 @@ check "a failed metrics write keeps the answer; metrics.jsonl is bounded and rel
 check "citation scores convert each metric's distance, best first; missing reads as null (#376)" $?
 (cd "$REPO_ROOT" && docker compose exec -T -e RAG_TEST_PREFIX="$PREFIX" api python - < scripts/verify/citation_score.py)
 check "real Weaviate: cosine, dot and l2-squared scores, and a recreated collection's new metric (#376)" $?
+# hnsw and flat query vectors are the ones Weaviate makes (/api/embed, #936): the
+# embedding model is real, the reformulation and answer controlled.
+(cd "$REPO_ROOT" && docker compose exec -T -e RAG_TEST_PREFIX="$PREFIX" api python - < scripts/verify/query_embedding.py)
+check "hnsw and flat query vectors match Weaviate's (/api/embed): dot and l2-squared collections return their own fixture, scores as semantic's (#936)" $?
 
 drop_collection "$C"; make_collection "$C"
 curl -s -m 600 -X POST "$API/ingest/upload" -F "collection=$C" -F "strategy=fixed" \
@@ -48509,6 +53269,208 @@ if failures:
     print("FAIL " + "; ".join(failures), flush=True)
     sys.exit(1)
 print("PASS citation scores convert by each collection's metric, best first", flush=True)
+```
+
+### scripts/verify/query_embedding.py
+
+```python
+"""The API's query vectors are the ones Weaviate makes, on a real Ollama and Weaviate (#936).
+
+Inside the disposable API container (`03_query.sh`):
+
+    docker compose exec -T -e RAG_TEST_PREFIX="$PREFIX" api python - < scripts/verify/query_embedding.py
+
+Weaviate's text2vec-ollama embeds documents (and `semantic`/`hybrid` questions)
+through Ollama's `/api/embed`, which returns unit-length vectors; the API embeds
+`hnsw`/`flat` questions itself. This first reports, for one text, the norms of
+Ollama's `/api/embeddings` and `/api/embed` vectors and their cosine (step 1 of
+#936, on the verify project's Ollama; in external-Ollama mode the relay refuses
+`/api/embeddings`, #972, and only `/api/embed`'s norm is shown), and fails only
+if `/api/embed`'s vector isn't unit length. Then it creates an owned `dot`
+collection (flat index) and an owned `l2-squared` collection (hnsw index), each
+with its own three fixtures, embedded by Weaviate, and checks that:
+
+- the vector the API makes for a fixture's text matches the one Weaviate stored
+  for a probe object holding only that text (deleted before the questions);
+- a known question returns its own fixture first in the `hnsw` and `flat` modes;
+- each `hnsw`/`flat` citation's score equals the `semantic` mode's for the same
+  chunk (a query vector of another length would change `dot` and `l2-squared`
+  scores).
+
+The question's reformulation and the answer are controlled (no answer-model
+work); the embedding model is real. Its collections are deleted at the end,
+pass or fail.
+"""
+import asyncio
+import math
+import os
+import sys
+import tempfile
+import uuid
+from unittest.mock import AsyncMock, patch
+
+import httpx
+from fastapi.testclient import TestClient
+
+from config import settings
+from main import app
+from auth import testing as auth_testing  # a real session in a temporary store (#25)
+from services import ollama_client
+from services import weaviate_client as wc
+
+prefix = os.environ.get("RAG_TEST_PREFIX", "Vfy") + "QEmbed" + uuid.uuid4().hex[:8]
+
+# metric -> (index type, fixtures, a known question about the second fixture).
+# Lowercase and under 200 characters, so a citation's excerpt is the whole text.
+CASES = {
+    "dot": ("flat", [
+        "the cafeteria opens at seven in the morning and serves breakfast until ten.",
+        "employees must submit travel expense reports within thirty days of returning.",
+        "the parking garage is closed on weekends for cleaning and repairs.",
+    ], "how long do i have to file a travel expense report?"),
+    "l2-squared": ("hnsw", [
+        "the library lends laptops to students for up to two weeks at a time.",
+        "fire drills happen on the first monday of every month at noon.",
+        "the gym pool is heated to twenty-eight degrees all year round.",
+    ], "when are the monthly fire drills held?"),
+}
+
+client = TestClient(app, headers=auth_testing.headers())
+created = []
+failures = []
+
+
+def norm(vector):
+    return math.sqrt(sum(v * v for v in vector))
+
+
+def cosine(a, b):
+    return sum(x * y for x, y in zip(a, b)) / (norm(a) * norm(b))
+
+
+def report(ok, message):
+    print(("PASS " if ok else "FAIL ") + message, flush=True)
+    if not ok:
+        failures.append(message)
+
+
+def step_one():
+    """Both endpoints' vectors for one text on the running Ollama (informational,
+    except that /api/embed must be unit length)."""
+    text = "who approves overtime?"
+    with httpx.Client(timeout=120.0) as http:
+        embed = http.post(f"{ollama_client._BASE}/api/embed",
+                          json={"model": settings.embed_model, "input": text})
+        embed.raise_for_status()
+        unit = embed.json()["embeddings"][0]
+        try:
+            legacy = http.post(f"{ollama_client._BASE}/api/embeddings",
+                               json={"model": settings.embed_model, "prompt": text})
+            legacy.raise_for_status()
+            raw = legacy.json()["embedding"]
+            print(f"INFO {settings.embed_model}: /api/embeddings norm {norm(raw):.4f}, "
+                  f"/api/embed norm {norm(unit):.4f}, cosine {cosine(raw, unit):.6f}", flush=True)
+        except Exception as error:  # noqa: BLE001
+            print(f"INFO /api/embeddings didn't answer: {error!r}; /api/embed norm {norm(unit):.4f}",
+                  flush=True)
+    report(abs(norm(unit) - 1) <= 1e-3, f"/api/embed returns a unit-length vector (norm {norm(unit):.6f})")
+
+
+def create(name, metric, index_type, fixtures):
+    response = client.post("/collections", json={"name": name, "index_type": index_type,
+                                                  "distance_metric": metric})
+    assert response.status_code == 201, response.text
+    created.append(name)
+    coll = wc.get_client().collections.get(name)
+    for i, text in enumerate(fixtures):
+        # Weaviate embeds it (/api/embed); a citation needs source_file and chunk_index.
+        coll.data.insert(properties={"content": text, "source_file": "query-embedding.txt",
+                                     "chunk_index": i})
+    return coll
+
+
+def stored_vector_matches(coll, metric, text):
+    """Weaviate embeds an object's text properties joined by spaces, each preceded by
+    its name (the collection's properties have vectorize_property_name on), so the
+    probe has only `content` and its stored vector is Ollama's /api/embed vector of
+    `content <text>`. The API's vector for that same string must match it: the same
+    endpoint, input and normalisation (the API also sends `keep_alive`, which doesn't
+    change the vector). (The bare text differs, cosine about 0.97, by
+    design: a question is embedded without a property name, as Weaviate's own
+    near_text does; the score checks below cover that.) The probe is deleted before
+    any question is asked."""
+    probe = coll.data.insert(properties={"content": text})
+    try:
+        vector = coll.query.fetch_object_by_id(probe, include_vector=True).vector
+        stored = vector.get("default") if isinstance(vector, dict) else vector
+    finally:
+        coll.data.delete_by_id(probe)
+    mine = asyncio.run(ollama_client.embed("content " + text))
+    ok = (stored is not None and len(stored) == len(mine)
+          and cosine(stored, mine) >= 0.9999 and abs(norm(stored) - norm(mine)) <= 1e-3)
+    detail = ("no stored vector" if stored is None else
+              f"cosine {cosine(stored, mine):.6f}, norms {norm(stored):.4f} and {norm(mine):.4f}")
+    report(ok, f"{metric}: the API's vector for a fixture's document string is the one Weaviate stored ({detail})")
+
+
+def ask(name, question, mode):
+    with patch("services.rag_pipeline.ollama.chat", new=AsyncMock(return_value=question)):
+        response = client.post("/query", json={"collection": name, "question": question,
+                                               "retrieval_mode": mode, "top_k": 3,
+                                               "include_citations": True})
+    if response.status_code != 200:
+        return None, f"{response.status_code} {response.text[:300]}"
+    return response.json()["citations"], None
+
+
+def check_queries(name, metric, fixtures, question):
+    semantic, error = ask(name, question, "semantic")
+    if error:
+        report(False, f"{metric}, semantic mode: {error}")
+        return
+    expected = {c["excerpt"]: c["score"] for c in semantic}
+    for mode in ("hnsw", "flat"):
+        citations, error = ask(name, question, mode)
+        label = f"{metric} collection, {mode} mode"
+        if error:
+            report(False, f"{label}: {error}")
+            continue
+        first = citations[0]["excerpt"] if citations else None
+        report(first == fixtures[1], f"{label}: its own fixture comes first ({first!r})")
+        got = {c["excerpt"]: c["score"] for c in citations}
+        ok = (set(got) == set(expected)
+              and all(isinstance(got[k], (int, float)) and isinstance(expected[k], (int, float))
+                      and abs(got[k] - expected[k]) <= 1e-3 for k in got))
+        report(ok, f"{label}: scores as the semantic mode's ({sorted(got.values(), reverse=True)} "
+                   f"vs {sorted(expected.values(), reverse=True)})")
+
+
+with tempfile.TemporaryDirectory(prefix="query-embedding-") as directory, \
+        patch.object(settings, "upload_dir", directory):
+    try:
+        step_one()
+        for metric, (index_type, fixtures, question) in CASES.items():
+            name = prefix + ("Dot" if metric == "dot" else "L2")
+            coll = create(name, metric, index_type, fixtures)
+            stored_vector_matches(coll, metric, fixtures[0])
+            check_queries(name, metric, fixtures, question)
+    except Exception as error:  # noqa: BLE001
+        failures.append(f"unexpected error: {error!r}")
+    finally:
+        for name in created:
+            try:
+                if wc._collection_exists_sync(name):
+                    response = client.delete("/collections/" + name + "?confirm=true")
+                    if response.status_code != 200:
+                        failures.append(f"cleanup {name}: {response.status_code} {response.text}")
+            except Exception as error:  # noqa: BLE001
+                failures.append(f"cleanup {name}: {error!r}")
+        wc.close_client()
+
+if failures:
+    print("FAIL " + "; ".join(failures), flush=True)
+    sys.exit(1)
+print("PASS hnsw and flat query vectors are Weaviate's: own fixtures first, scores as semantic's", flush=True)
 ```
 
 ### scripts/verify/12_persistence.sh
@@ -49044,11 +54006,11 @@ sys.exit(0 if ok else 1)
 ENDPY
       check "hard stop settles generation with a plain reason and retained pairs" $?
       pid2=$(python3 -c "import json;print(json.load(open('/tmp/vfy_gen2_post.json'))['pairs'][0]['pair_id'])")
-      _rag_require_lock_owner
-      code=$(curl -s -m 1920 -o /tmp/vfy_gen2_regen.json -w '%{http_code}' -X POST \
-        "$API/goldstandard/regenerate" -H 'Content-Type: application/json' \
-        -d "{\"session_id\":\"$SID2\",\"pair_id\":\"$pid2\"}")
-      check_eq "regeneration succeeds after startup settlement" "$code" "200"
+      # The settlement unblocked regeneration unless it answers 409. A 502
+      # PAIR_GENERATION_FAILED is the model's reply being unusable, which the API
+      # says to try again, so only that answer is tried again, 3 attempts at most (#483).
+      regeneration_retry_check "regeneration succeeds after startup settlement" \
+        "$SID2" "$pid2" /tmp/vfy_gen2_regen.json
       api_get "/goldstandard/session/$SID2" > /tmp/vfy_gen2_final.json
       python3 - "$pid2" <<'ENDPY'
 import json,sys
@@ -49141,11 +54103,18 @@ check "test_batch_recovery_fixture.py registered regression checks" $?
 # then the real pulled embedding model copied through a temporary package.
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_model_bundle.py)
 check "bundled-model install safety, E21 install and E22 EMBEDDING_MODEL_MISSING" $?
-(cd "$REPO_ROOT" && docker compose exec -T api python - < scripts/verify/model_integrity.py)
-check "real embedding model exported, installed and refused when mismatched" $?
+# External-Ollama mode (#959): the api mounts no model store, so the real
+# embedding model can't be exported or installed there.
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "real embedding model exported, installed and refused when mismatched" \
+    "external-Ollama mode: the api mounts no model store (#673); the before-release container run covers it (#954)"
+else
+  (cd "$REPO_ROOT" && docker compose exec -T api python - < scripts/verify/model_integrity.py)
+  check "real embedding model exported, installed and refused when mismatched" $?
+fi
 # The package listing reads each manifest without decompressing the package (#383).
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_package_listing.py)
-check "the package listing reads only up to each manifest (#383)" $?
+check "the package listing reads only up to each manifest (#383, #451)" $?
 # Passphrase encryption (#27): the age module against the CCTV vectors, export,
 # import, listing and refusals, with no backend.
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_export_encryption.py)
@@ -49310,6 +54279,13 @@ sys.exit(0 if model and coll.get("embedding_model") == model == man["embedding"]
 ENDPY
 check "E30: a matching collection records its stored model in collection.json and the manifest" $? "$(tail -1 /tmp/vfy_e30_match.txt)"
 
+# E30's mismatch exports ask for models, which external-Ollama mode refuses
+# before the mismatch check (MODELS_NOT_EXPORTABLE, suite 26), so they skip
+# there (#954). The block below is not indented: it holds a heredoc.
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "E30: exports of mismatched collections refuse with the re-embedding remedy and leave nothing behind" \
+    "external-Ollama mode: these exports ask for models, which external mode refuses first (MODELS_NOT_EXPORTABLE, checked by suite 26); the before-release container run covers them (#954)"
+else
 # Collections the API would never create: an equal-width vector from another
 # model's name, a named-vector schema, and no vectorizer. Each export must fail
 # with the re-embedding remedy and leave nothing in the exports folder.
@@ -49359,6 +54335,7 @@ for e30c in "$E30_DRIFT" "$E30_NAMED" "$E30_NONE"; do
 done
 e30_collections drop >/dev/null 2>&1
 check "E30: mismatch fixtures removed" $?
+fi
 
 # ── corruption is detected ───────────────────────────────────────────────────
 python3 - "$EXPORTS/$PKG" <<'ENDPY'
@@ -49406,6 +54383,10 @@ check "invalid retrieval imports preserve live collections and settings" $?
 # with a warning or note; other invalid saved settings fail the export early.
 python3 ./legacy_retrieval.py "$API" "$C" "$EXPORTS" "$REPO_ROOT"
 check "E28: legacy ef is cleared on export and import; invalid saved settings fail early" $?
+# Saved ingest settings the API would refuse to save fail the export before any
+# chunk is read, publishing nothing, through the real export job (E52, #919).
+python3 ./ingest_settings_export.py "$API" "$C" "$EXPORTS" "$REPO_ROOT"
+check "E52: invalid saved ingest settings fail the export early, publishing nothing" $?
 
 # ── evaluation metadata is validated before mutation (E23) ──────────────────
 # Add one evaluation sidecar to a copy of the package and re-sign the manifest,
@@ -49751,6 +54732,10 @@ ENDPY
 check "E29: its package carries the valid source under its digest, and nothing else" $?
 rm -f "$EXPORTS/$E29PKG"
 
+# tune_wait <job-id> <timeout>: a missing job id fails at once rather than
+# polling /tune/job/ for the whole timeout (#580).
+tune_wait() { if [ -n "$1" ]; then wait_for_job "/tune/job/$1" "$2"; else printf 'no job id'; fi; }
+
 # Read boundaries: an unsafe index already on disk (as a pre-fix import would
 # have left it) must not let export or re-chunking read the sentinel.
 plant() {   # plant <abs|link|restore>
@@ -49805,29 +54790,29 @@ for mode in abs link; do
       "$(wait_for_job "/tune/job/$(jfield "['job_id']" < /tmp/vfy_tj.json)" 1800)" "failed"
   fi
   check_eq "E29: ... and leaves the chunk count alone ($mode)" "$(count_of "$C")" "$chunks_before"
+  # An index that fails validation, or a retained original that is a link
+  # (the re-chunk check reads every blob path, #258), is a typed 409, not a
+  # 500, and doesn't block tuning that never reads sources.
+  check_eq "E29: GET /tune reports an on-disk $mode entry as HTTP 409" "$(api_code "$API/tune/$C")" "409"
+  check_eq "E29: ... with error code SOURCE_INDEX_INVALID ($mode)" \
+    "$(api_get "/tune/$C" | jfield "['error']['code']")" "SOURCE_INDEX_INVALID"
   if [ "$mode" = abs ]; then
-    # An index that fails validation is a typed 409, not a 500, and doesn't
-    # block tuning that never reads sources (reindex copies stored records).
-    check_eq "E29: GET /tune reports an on-disk abs entry as HTTP 409" "$(api_code "$API/tune/$C")" "409"
-    check_eq "E29: ... with error code SOURCE_INDEX_INVALID" \
-      "$(api_get "/tune/$C" | jfield "['error']['code']")" "SOURCE_INDEX_INVALID"
+    # Re-indexing copies stored records.
     api_post "/tune/reindex" "{\"collection\":\"$C\"}" > /tmp/vfy_tj.json
+    e29rijob=$(jfield "['job_id']" < /tmp/vfy_tj.json)
     check_eq "E29: re-indexing from stored records still completes with an on-disk abs entry" \
-      "$(wait_for_job "/tune/job/$(jfield "['job_id']" < /tmp/vfy_tj.json)" 1800)" "completed"
+      "$(tune_wait "$e29rijob" 1800)" "completed"
     check_eq "E29: ... and keeps the chunk count (abs)" "$(count_of "$C")" "$chunks_before"
     leak=$(no_sentinel_in_exports); check "E29: ... and nothing in exports holds outside bytes after it (abs)" $? "$leak"
-    # Re-embedding from stored chunk text never reads the sources either, so
-    # without chunking fields it still starts a job (#389).
-    api_post "/tune/reembed" "{\"collection\":\"$C\"}" > /tmp/vfy_tj.json
-    e29rejob=$(jfield "['job_id']" < /tmp/vfy_tj.json)
-    check_eq "E29: re-embedding without chunking fields still starts a job with an on-disk abs entry" \
-      "$(jfield "['status']" < /tmp/vfy_tj.json) $([ -n "$e29rejob" ] && echo job)" "queued job"
-    check_eq "E29: ... and completes (re-embed, abs)" \
-      "$(wait_for_job "/tune/job/$e29rejob" 1800)" "completed"
-    check_eq "E29: ... and keeps the chunk count (re-embed, abs)" "$(count_of "$C")" "$chunks_before"
-  else
-    echo "    (info) GET /tune/$C with the $mode entry planted: HTTP $(api_code "$API/tune/$C")"
   fi
+  # Re-embedding from stored chunk text never reads the sources either, so
+  # without chunking fields it still starts a job (#389), in both modes (#580).
+  api_post "/tune/reembed" "{\"collection\":\"$C\"}" > /tmp/vfy_tj.json
+  e29rejob=$(jfield "['job_id']" < /tmp/vfy_tj.json)
+  check_eq "E29: re-embedding without chunking fields still starts a job with an on-disk $mode entry" \
+    "$(jfield "['status']" < /tmp/vfy_tj.json) $([ -n "$e29rejob" ] && echo job)" "queued job"
+  check_eq "E29: ... and completes (re-embed, $mode)" "$(tune_wait "$e29rejob" 1800)" "completed"
+  check_eq "E29: ... and keeps the chunk count (re-embed, $mode)" "$(count_of "$C")" "$chunks_before"
   plant restore
   check "E29: restored the collection's own source index ($mode)" $?
 done
@@ -49973,6 +54958,12 @@ drop_collection "$iname"
 # Runs the importer inside the API process with its settings patched. E26 copies
 # the embedding model into a temporary store and damages the copy; the live
 # model store is only read. E27 uses the live store and a namespaced answer LLM name.
+# External-Ollama mode (#959): the api mounts no model store to copy or read.
+# The block below is not indented: it holds a heredoc.
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "E26, E27: models on import, damaged and namespaced" \
+    "external-Ollama mode: the api mounts no model store (#673); the before-release container run covers them (#954)"
+else
 (cd "$REPO_ROOT" && docker compose exec -T api python - "$PKG") > /tmp/vfy_models.json 2>/tmp/vfy_models.err <<'ENDPY'
 import json, shutil, sys, tempfile, uuid
 from pathlib import Path
@@ -50051,6 +55042,7 @@ check_eq "E27 the import notes the namespaced model" "$(m e27_note)" "True"
 check_eq "the live model store was only read" "$(m live_untouched)" "True"
 [ -s /tmp/vfy_models.json ] || sed 's/^/      /' /tmp/vfy_models.err | tail -5
 e27c=$(m e27_collection); [ -n "$e27c" ] && [ "$e27c" != "None" ] && [ "$e27c" != "$C" ] && drop_collection "$e27c"
+fi
 
 # ── a model installed from a bundle is reported by Ollama (#452) ─────────────
 # The only suite step that writes to the verify model copy. It installs the
@@ -50060,6 +55052,12 @@ e27c=$(m e27_collection); [ -n "$e27c" ] && [ "$e27c" != "None" ] && [ "$e27c" !
 # that one manifest is written. It runs only when both the api and ollama
 # containers mount rag-verify-ollama-models, never the live volume; stack.sh's
 # copy sync removes anything left behind on the next `up`.
+# External-Ollama mode (#954): there is no ollama container or model copy to
+# install into. The block below is not indented: it holds a heredoc.
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "a model installed from a bundle is reported by Ollama's /api/tags (#452)" \
+    "external-Ollama mode: no ollama container mounts the verify model copy, and rag-docker never writes a model in an external Ollama (#673); the before-release container run covers it (#954)"
+else
 alias_mounts=$(cd "$REPO_ROOT" && for mount in api:/ollama ollama:/root/.ollama; do
   docker inspect -f "{{range .Mounts}}{{if eq .Destination \"${mount#*:}\"}}{{.Name}}{{end}}{{end}}" \
     "$(docker compose ps -q "${mount%%:*}")" 2>/dev/null
@@ -50072,6 +55070,11 @@ from config import settings
 from services import importer, model_bundle as models
 alias, name = "vfy-install-alias:latest", "vfy-install-alias"
 out = {"error": None}
+if Path(settings.ollama_models_dir) != Path("/ollama"):  # the api mount the guard above inspected (#582)
+    out["error"] = (f"OLLAMA_MODELS_DIR is {settings.ollama_models_dir!r}, not /ollama, "
+                    "the path the mount guard checked; nothing was written")
+    print(json.dumps(out))
+    raise SystemExit(0)
 target = models.manifest_path(alias)
 try:
     own = models.manifest_path(settings.embed_model)
@@ -50101,16 +55104,17 @@ finally:
 print(json.dumps(out))
 ENDPY
   al() { python3 -c "import json,sys;print(json.load(open('/tmp/vfy_alias.json')).get(sys.argv[1]))" "$1" 2>/dev/null; }
+  [ "$(al error)" = None ] || printf '      %s\n' "$(al error)"
   check_eq "the throwaway model name isn't reported before it is installed" "$(al reported_before)" "False"
   check_eq "a model installed from a bundle into the verify model copy is reported by Ollama's /api/tags" "$(al reported_after)" "True"
   check_eq "the throwaway model's manifest is removed afterwards" "$(al removed)" "True"
   check_eq "the embedding model's own files are left unchanged" "$(al embed_untouched)" "True"
   check_eq "the temporary bundle folder is removed" "$(al bundle_removed)" "True"
   [ -s /tmp/vfy_alias.json ] || sed 's/^/      /' /tmp/vfy_alias.err | tail -5
-  [ "$(al error)" = None ] || printf '      %s\n' "$(al error)"
 else
   check "the install-then-report check runs only on the verify model copy" 1 \
     "api and ollama must both mount rag-verify-ollama-models; found: '${alias_mounts}'"
+fi
 fi
 
 # ── tuning ───────────────────────────────────────────────────────────────────
@@ -50137,6 +55141,10 @@ check_eq "re-chunk completes" "$tstatus" "completed"
 after_chunks=$(api_get "/tune/job/$tjob" | jfield "['chunks_written']")
 [ "$after_chunks" -gt "$chunks_before" ]
 check "re-chunking with a smaller size yields more chunks" $? "$chunks_before -> $after_chunks"
+# A rebuild writes one chunk set per retained (digest, name) pair (#22), so
+# the re-chunked collection still meets the coverage rule (#258).
+check_eq "re-chunking is still offered after a re-chunk" \
+  "$(api_get "/tune/$C" | jfield "['can_rechunk']")" "True"
 
 # ── re-chunking after a replacement (#22, E17, E32) ──────────────────────────
 # Re-ingesting replaces a name's chunks and retained original, so a rebuild
@@ -50230,6 +55238,63 @@ wait_for_job "/tune/job/$tjob" 900 >/dev/null
 check_eq "re-embedding a chunks-only collection with new chunking is refused" \
   "$(api_get "/tune/job/$tjob" | jfield "['error_code']")" "SOURCES_REQUIRED"
 drop_collection "$SRCLESS"
+
+# ── a partially retained collection refuses re-chunking (#190, #208) ─────────
+# Chunks from policies.txt with no retained original, then a normal upload of
+# policies.md that is retained. Re-chunking from the retained subset alone
+# would drop every policies.txt chunk, so it must be refused before staging.
+MIXED="${PREFIX}Mixedsources"
+drop_collection "$MIXED"; make_collection "$MIXED"
+mixed_ingest() {
+  curl -s -m 600 -X POST "$API/ingest/upload" -F "collection=$MIXED" -F "strategy=fixed" \
+    -F "chunk_size=150" -F "min_chunk_size=40" -F "files=@$FIX/$1" > /tmp/vfy_m.json
+  wait_for_job "/ingest/job/$(jfield "['job_id']" < /tmp/vfy_m.json)" 900 >/dev/null
+}
+mixed_count() { api_get "/collections" | python3 -c "
+import json,sys; print([c['object_count'] for c in json.load(sys.stdin)['collections'] if c['name']=='$MIXED'][0])"; }
+mixed_names() { api_get "/collections" | python3 -c "
+import json,sys; print(sorted(c['name'] for c in json.load(sys.stdin)['collections']))"; }
+mixed_files() { (cd "$REPO_ROOT" && docker compose exec -T api python - "$MIXED") <<'ENDPY'
+import sys
+from services import weaviate_client as wc
+try:
+    coll = wc.get_client().collections.get(sys.argv[1])
+    print(sorted({o.properties.get("source_file") for o in coll.iterator()}))
+finally:
+    wc.close_client()
+ENDPY
+}
+mixed_ingest policies.txt
+(cd "$REPO_ROOT" && docker compose exec -T api sh -c "rm -rf /app/sources/$MIXED") >/dev/null 2>&1
+mixed_ingest policies.md
+mixed_before=$(mixed_count); names_before=$(mixed_names); files_before=$(mixed_files)
+check_eq "the mixed collection holds chunks from both files" "$files_before" "['policies.md', 'policies.txt']"
+for op in rechunk reembed; do
+  api_post "/tune/$op" "{\"collection\":\"$MIXED\",\"chunking_strategy\":\"fixed\",\"chunk_size\":80,\"min_chunk_size\":30}" > /tmp/vfy_tj.json
+  tjob=$(jfield "['job_id']" < /tmp/vfy_tj.json)
+  tune_wait "$tjob" 900 >/dev/null
+  api_get "/tune/job/$tjob" > /tmp/vfy_tjs.json
+  check_eq "#190 $op with new chunking on a partially retained collection is refused" \
+    "$(jfield "['error_code']" < /tmp/vfy_tjs.json)" "SOURCES_REQUIRED"
+  check_eq "#190 ... and names the source file with no retained original" \
+    "$(jfield "['error_detail']['uncovered_source_files']" < /tmp/vfy_tjs.json)" "['policies.txt']"
+  check_eq "#190 ... and omits none" \
+    "$(jfield "['error_detail']['uncovered_source_files_omitted']" < /tmp/vfy_tjs.json)" "0"
+  check_eq "#190 ... and leaves every stored chunk in place" "$(mixed_count)" "$mixed_before"
+  check_eq "#190 ... and leaves both source files' chunks in place" "$(mixed_files)" "$files_before"
+  check_eq "#190 ... and leaves no staging or recovery collection behind" "$(mixed_names)" "$names_before"
+done
+api_post "/tune/reembed" "{\"collection\":\"$MIXED\"}" > /tmp/vfy_tj.json
+tjob=$(jfield "['job_id']" < /tmp/vfy_tj.json)
+check_eq "#190 re-embedding the existing chunk text still completes" \
+  "$(tune_wait "$tjob" 1800)" "completed"
+check_eq "#190 ... and keeps every chunk" "$(mixed_count)" "$mixed_before"
+api_post "/tune/reindex" "{\"collection\":\"$MIXED\",\"index_type\":\"flat\",\"distance_metric\":\"cosine\"}" > /tmp/vfy_tj.json
+tjob=$(jfield "['job_id']" < /tmp/vfy_tj.json)
+check_eq "#190 re-indexing a partially retained collection still completes" \
+  "$(tune_wait "$tjob" 1800)" "completed"
+check_eq "#190 ... and keeps both source files' chunks" "$(mixed_files)" "$files_before"
+drop_collection "$MIXED"
 
 # ── #328 (reviewer): retained originals with no stored chunks ────────────────
 # A file that produces no chunks is still retained at ingest. With nothing to
@@ -50369,6 +55434,12 @@ print(d['status'] + ('-writing' if d['chunks_written'] > 0 else ''))" 2>/dev/nul
     # the restart kills it there.
     builds_during=$(cd "$REPO_ROOT" && docker compose exec -T api sh -c 'ls -d /app/uploads/export-* 2>/dev/null' | sort)
     killed=$(comm -13 <(printf '%s\n' "$builds_before") <(printf '%s\n' "$builds_during") | grep '^/app/uploads/export-' || true)
+    # Reviewer-added (#945): a killed model install's blob copy in the model
+    # store, and a look-alike the sweep must keep, for the restart to sweep.
+    mcopy=/ollama/models/blobs/sha256-$(printf '0%.0s' $(seq 1 64)).vfy945aa.partial
+    mlook=/ollama/models/blobs/sha256-$(printf '0%.0s' $(seq 1 64)).vfy945a.partial
+    (cd "$REPO_ROOT" && docker compose exec -T api sh -c 'test -d /ollama/models/blobs && printf x > "$1" && printf x > "$2"' sh "$mcopy" "$mlook")
+    mplanted=$?
     _rag_require_lock_owner
     (cd "$REPO_ROOT" && docker compose restart --timeout 0 api) >/dev/null 2>&1
     for _ in $(seq 1 90); do [ "$(api_code "$API/health")" = "200" ] && break; sleep 2; done
@@ -50404,6 +55475,11 @@ ENDPY
       "$([ "$left" = checked ] && echo 0 || echo 1)" "still there: $left"
     check "the restart sweep keeps completed packages" "$([ -f "$EXPORTS/$PKG" ] && echo 0 || echo 1)" \
       "$EXPORTS/$PKG is gone"
+    mleft=$(cd "$REPO_ROOT" && docker compose exec -T api sh -c \
+      'for p in "$@"; do if [ -e "$p" ] || [ -L "$p" ]; then echo "${p##*/}"; fi; done; rm -f "$@"' sh "$mcopy" "$mlook")
+    check "the restart removes an interrupted model install's blob copy and keeps a look-alike (#945)" \
+      "$([ "$mplanted" = 0 ] && [ "$mleft" = "${mlook##*/}" ] && echo 0 || echo 1)" \
+      "planted: $mplanted; still there: ${mleft:-nothing}"
   fi
 
   # An import killed part-way reads `failed` with INTERRUPTED (#309): the same
@@ -50458,6 +55534,7 @@ fi
 # originals, the package and the metrics must all land under the stored name.
 SC="$(printf %s "${PREFIX:0:1}" | tr '[:lower:]' '[:upper:]')${PREFIX:1}Spelling"
 SL="$(printf %s "${SC:0:1}" | tr '[:upper:]' '[:lower:]')${SC:1}"
+spsid=""
 drop_collection "$SC"
 api_post "/collections" "{\"name\":\"$SL\"}" > /tmp/vfy_sp_create.json
 check_eq "#372: creating '$SL' answers the stored name" \
@@ -50499,9 +55576,50 @@ else
   spc=$(api_get "/metrics/latency?collection=$SC&history_limit=0" | jfield "['total_records']")
   check "#372: the metrics filter finds the query under both spellings" \
     "$([ -n "$spl" ] && [ "$spl" -ge 1 ] && [ "$spl" = "$spc" ] && echo 0 || echo 1)" "lowercase=$spl stored=$spc"
+  # A gold-standard session generated under the lowercase spelling is filed
+  # under the stored name, so an export of the stored name carries it (#472).
+  api_post "/goldstandard/generate" "{\"collection\":\"$SL\",\"sample_size\":1}" > /tmp/vfy_sp_gen.json
+  spsid=$(jfield "['session_id']" < /tmp/vfy_sp_gen.json)
+  check "#472: a generation under '$SL' starts" "$([ -n "$spsid" ] && echo 0 || echo 1)" \
+    "$(head -c 300 /tmp/vfy_sp_gen.json)"
+  if [ -n "$spsid" ]; then
+    # The packager exports a session whatever its status, so any terminal
+    # status will do: one bad model reply mustn't fail the #472 checks.
+    spstatus=$(wait_for_job "/goldstandard/session/$spsid" 900)
+    case "$spstatus" in completed|failed|partial|cancelled) spdone=0 ;; *) spdone=1 ;; esac
+    check "#472: the generation under '$SL' ends" "$spdone" "status=$spstatus"
+    check_eq "#472: the session is recorded under '$SC'" \
+      "$(api_get "/goldstandard/session/$spsid" | jfield "['collection']")" "$SC"
+    api_post "/export" "{\"encryption\":\"none\",\"collection\":\"$SC\",\"include_models\":false}" > /tmp/vfy_sp_gexp.json
+    spgjob=$(jfield "['job_id']" < /tmp/vfy_sp_gexp.json)
+    check_eq "#472: the export of '$SC' after the generation completes" \
+      "$(wait_for_job "/export/job/$spgjob" 1800)" "completed"
+    spgpkg=$(api_get "/export/job/$spgjob" | jfield "['filename']")
+    python3 - "$EXPORTS/$spgpkg" "$spsid" "$SC" <<'ENDPY'
+import json, sys, tarfile
+pkg, sid, stored = sys.argv[1:]
+want = "goldstandard/%s.json" % sid          # under the package's top folder
+try:
+    with tarfile.open(pkg) as t:
+        member = next(m for m in t.getmembers()
+                      if m.isfile() and (m.name == want or m.name.endswith("/" + want)))
+        session = json.load(t.extractfile(member))
+except Exception as exc:                      # noqa: BLE001 -- reported as the failure
+    print("cannot read %s from %s: %s %s" % (want, pkg, type(exc).__name__, exc)); sys.exit(1)
+ok = session.get("session_id") == sid and session.get("collection") == stored
+print("session_id=%s collection=%s" % (session.get("session_id"), session.get("collection")))
+sys.exit(0 if ok else 1)
+ENDPY
+    check "#472: the export of '$SC' carries the session generated under '$SL'" $? \
+      "package $spgpkg"
+    [ -n "$spgpkg" ] && [ "$spgpkg" != "None" ] && rm -f "$EXPORTS/$spgpkg"
+  fi
 fi
 [ -n "$sppkg" ] && rm -f "$EXPORTS/$sppkg"
 drop_collection "$SC"
+# The session file outlives its collection by design (spec §8 rule 4).
+[ -z "$spsid" ] || (cd "$REPO_ROOT" && docker compose exec -T api \
+  rm -f "/app/uploads/goldstandard_sessions/$spsid.json") >/dev/null 2>&1 || true
 
 # ── downloading a package, and expiry (#677) ─────────────────────────────────
 # A full download through the proxy deletes a package exported here; an
@@ -50589,9 +55707,9 @@ kpub=$(cd "$REPO_ROOT" && docker compose exec -T api grep '^# public key: ' "/ap
 # Two key builds of one collection in the same second (#860), run in the API
 # container with the build's clock fixed to a past second no export uses: the
 # second gets `-2` (RAG_EXPORT_SPECIFICATIONS.md §4.1) and all four files are
-# kept. The collision is forced: two real builds of one collection can differ
-# in <id8> (chunks.jsonl's key order follows Weaviate's, #863), so both builds
-# are given the first build's plain stem through a wrapped package_stem. Only
+# kept. The collision is forced, so the check doesn't depend on two builds
+# getting the same <id8>: both builds are given the first build's plain stem
+# through a wrapped package_stem. Only
 # these builds are patched; export output is unchanged. Every file the builds open for writing in ./exports is recorded through
 # Python's `open` audit event, so "no unencrypted archive" is checked on each
 # write instead of by sampling the folder (#860): only the encrypted package's
@@ -51145,6 +56263,10 @@ Kinds, by the import check that refuses them:
   records, PACKAGE_CORRUPT:  badline baduuid badprops novector wrongwidth countup countdown
 The record kinds re-sign `chunks.jsonl` in the manifest, so the digests still match and only
 the record decides; `countup`/`countdown` change only the manifest, which is not digested.
+
+Every member of the package is checked before anything is extracted, on every Python (#490):
+an absolute name, a `..` in a name, or a member that is neither a regular file nor a
+directory (a link, a device, a FIFO) refuses the package, and nothing is written.
 """
 import hashlib
 import io
@@ -51159,11 +56281,27 @@ KINDS = ("nongzip", "truncated", "symlink", "hardlink", "dotdot", "twodirs", "no
          "wrongwidth", "countup", "countdown")
 
 
+def unsafe(member):
+    """Why a package member may not be extracted, or None (#490): an absolute name, a `..`
+    component, or anything but a regular file or a directory (a link, a device, a FIFO)."""
+    if member.name.startswith("/"):
+        return "an absolute name"
+    if ".." in pathlib.PurePosixPath(member.name).parts:
+        return "a '..' in its name"
+    if not (member.isfile() or member.isdir()):
+        return "not a regular file or a directory"
+    return None
+
+
 def extract(src, work):
     with tarfile.open(src) as tar:
+        for member in tar.getmembers():
+            reason = unsafe(member)
+            if reason:
+                sys.exit(f"{src.name}: refused member '{member.name}': {reason}; nothing was written")
         if hasattr(tarfile, "data_filter"):
             tar.extractall(work, filter="data")
-        else:                                   # the suite's own package, before 3.9.17
+        else:                                   # before 3.9.17: every member was checked above
             tar.extractall(work)
     return next(p for p in work.iterdir() if p.is_dir())
 
@@ -53561,6 +58699,82 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
     }
   }
 
+  // ── ingest time estimate (#614) ─────────────────────────────────────────────
+  // While a job runs, the progress panel shows the measured rate and the time
+  // left ("No estimate yet" before any measurement, "At least ..." when more
+  // work may follow) and each file's chunk count; a finished job keeps the
+  // per-file counts only. Responses are stubbed.
+  r.section('ingest time estimate');
+  {
+    const fp = (file, chunks, stored, extra) => ({ file, chunks, chunks_stored: stored, characters: chunks * 100,
+      characters_stored: stored * 100, chunked: true, failed: false, seconds_left: null, ...extra });
+    const estimateCases = [
+      ['no rate yet', { status: 'running', files_total: 3, files_completed: 0, files_failed: 0, chunks_stored: 0,
+        file_progress: [fp('a.txt', 10, 0, { chunked: false })], files_not_chunked: 2,
+        rate_characters_per_second: null, seconds_left: null, seconds_left_is_minimum: true },
+        ['No estimate yet', 'a.txt', '10 chunks so far · 0 stored'], ['Embedding rate', 'At least ', 'About ']],
+      ['a measured rate', { status: 'running', files_total: 2, files_completed: 1, files_failed: 0, chunks_stored: 15,
+        file_progress: [fp('a.txt', 5, 5, { seconds_left: 0 }), fp('b.txt', 20, 10, { seconds_left: 1800 })], files_not_chunked: 0,
+        rate_characters_per_second: 500, seconds_left: 5400, seconds_left_is_minimum: false },
+        ['Embedding rate: 500 characters/s', 'About 1 h 30 min left', '5 chunks · 5 stored · done',
+         '20 chunks · 10 stored · about 30 min left'], ['No estimate yet', 'At least ']],
+      ['files not reached', { status: 'running', files_total: 3, files_completed: 0, files_failed: 0, chunks_stored: 0,
+        file_progress: [fp('a.txt', 12, 0, { seconds_left: 120 })], files_not_chunked: 2,
+        rate_characters_per_second: 500, seconds_left: 120, seconds_left_is_minimum: true },
+        ['At least 2 min left (2 files not chunked yet)', 'about 2 min left'], ['No estimate yet', 'About 2 min']],
+      ['a split file with more parts', { status: 'running', files_total: 1, files_completed: 0, files_failed: 0, chunks_stored: 40,
+        file_progress: [fp('big.jsonl', 50, 40, { chunked: false, seconds_left: 30 })], files_not_chunked: 0,
+        rate_characters_per_second: 500, seconds_left: 30, seconds_left_is_minimum: true },
+        ['At least under a minute left (more parts may follow)', '50 chunks so far · 40 stored · under a minute left'],
+        ['No estimate yet', 'about under a minute']],
+      // Under a minute reads without "about" (#896).
+      ['under a minute left', { status: 'running', files_total: 1, files_completed: 0, files_failed: 0, chunks_stored: 10,
+        file_progress: [fp('a.txt', 12, 10, { seconds_left: 20 })], files_not_chunked: 0,
+        rate_characters_per_second: 500, seconds_left: 20, seconds_left_is_minimum: false },
+        ['Under a minute left', '12 chunks · 10 stored · under a minute left'],
+        ['About under a minute', 'about under a minute', 'At least ', 'No estimate yet']],
+      ['a finished job', { status: 'partial', files_total: 5, files_completed: 4, files_failed: 1, chunks_stored: 3,
+        file_progress: [fp('bad.txt', 4, 0, { chunked: false, failed: true }), fp('good.txt', 3, 3)], file_progress_omitted: 3,
+        files_not_chunked: 0, rate_characters_per_second: null, seconds_left: null, seconds_left_is_minimum: false },
+        ['3 earlier files not shown', '4 chunks so far · failed', '3 chunks · 3 stored · done'],
+        ['No estimate yet', 'Embedding rate', 'At least ', 'About ']],
+    ];
+    for (const [label, fields, present, absent] of estimateCases) {
+      const fs = require('fs');
+      const small = '/tmp/vfy-estimate.txt';
+      fs.writeFileSync(small, 'Estimate fixture.\n');
+      const jobId = 'vfyest' + estimateCases.findIndex(c => c[0] === label);
+      const s = await session(browser, BASE, 'developer');
+      await s.page.setRequestInterception(true);
+      s.page.on('request', request => {
+        const path = new URL(request.url()).pathname;
+        if (path === '/api/ingest/upload' && request.method() === 'POST')
+          return request.respond({ status: 202, contentType: 'application/json', body: JSON.stringify({ job_id: jobId, status: 'queued', files_queued: 1, collection: 'x' }) });
+        if (path === '/api/ingest/job/' + jobId)
+          return request.respond({ status: 200, contentType: 'application/json', body: JSON.stringify({ job_id: jobId, errors: [], skipped: [], chunks_replaced: 0, split: [], ...fields }) });
+        return request.continue();
+      });
+      try {
+        await s.page.goto(BASE + '/import', { waitUntil: 'networkidle2' }); await sleep(1500);
+        const input = await s.page.$('#file-input');
+        await input.uploadFile(small);
+        await sleep(300);
+        const clicked = await clickByText(s.page, 'Start Ingest');
+        await sleep(4500);
+        const text = await bodyText(s.page);
+        const missing = present.filter(t => !text.includes(t));
+        const extra = absent.filter(t => text.includes(t));
+        r.check(`${label}: the panel shows ${present.map(t => `"${t}"`).join(', ')} and not ${absent.map(t => `"${t}"`).join(', ')} (#614)`,
+                clicked && missing.length === 0 && extra.length === 0,
+                clicked ? `missing ${JSON.stringify(missing)} unexpected ${JSON.stringify(extra)}: ${text.slice(0, 400)}` : 'Start Ingest button not found');
+        r.check(`estimate fixture (${label}) causes no React page errors`, !s.errors.some(e => e.startsWith('pageerror:')));
+      } finally {
+        fs.unlinkSync(small);
+        await s.ctx.close();
+      }
+    }
+  }
+
   // ── health dashboard ───────────────────────────────────────────────────────
   r.section('§10.4 health dashboard');
   {
@@ -54250,6 +59464,184 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
       } finally { await s.ctx.close(); }
     }
 
+    // Transfer, stubbed: opening a finished job while the running job's lookup
+    // is in flight stops that chain too, in both panels (#629). Each lookup of
+    // a running job answers after 1 s; a chain that went on would show the
+    // running job again and look it up again within about 3 s.
+    {
+      const s = await session(browser, BASE, 'developer');
+      try {
+        const mine = { name: 'vfy-developer', kind: 'user' };
+        const exp = (id, done, collection) => ({ job_id: id, status: done ? 'completed' : 'running', collection,
+          chunks_written: done ? 9 : 3, filename: done ? `ragpkg-${id}.tar.gz` : null, size_bytes: done ? 2048 : null,
+          source_document_count: done ? 1 : null, fidelity: done ? 'with-sources' : null, models_bundled: done ? false : null,
+          retrieve_script: done ? true : null, warnings: [], error: null, error_code: null, error_detail: null });
+        const imp = (id, done, filename) => ({ job_id: id, status: done ? 'completed' : 'running', filename, on_conflict: 'rename',
+          collection: done ? 'StubDone629w' : null, original_collection: done ? 'StubDone629w' : null, chunks_written: done ? 4 : 2,
+          fidelity: done ? 'with-sources' : null, renamed: false, notes: [], restored_sessions: [], error: null, error_code: null,
+          error_detail: null });
+        const slow = { '/api/export/job/vfy629we': exp('vfy629we', false, 'StubSlow629'),
+          '/api/import/job/vfy629wi': imp('vfy629wi', false, 'ragpkg-slow629.tar.gz') };
+        const lookups = { '/api/export/job/vfy629we': [], '/api/import/job/vfy629wi': [] };
+        await s.page.setRequestInterception(true);
+        s.page.on('request', request => {
+          const path = new URL(request.url()).pathname;
+          if (path === '/api/export/jobs') return request.respond(json({ jobs: [
+            { ...slow['/api/export/job/vfy629we'], owner: mine, created_at: at(60), finished_at: null },
+            { ...exp('vfy629wf', true, 'StubDone629w'), owner: mine, created_at: at(9000), finished_at: at(8900) }] }));
+          if (path === '/api/import/jobs') return request.respond(json({ jobs: [
+            { ...slow['/api/import/job/vfy629wi'], owner: mine, created_at: at(30), finished_at: null },
+            { ...imp('vfy629wj', true, 'ragpkg-done629w.tar.gz'), owner: mine, created_at: at(9100), finished_at: at(9000) }] }));
+          if (path in lookups) {
+            const lookup = { start: Date.now(), answered: false };
+            lookups[path].push(lookup);
+            setTimeout(() => { lookup.answered = true; request.respond(json(slow[path])).catch(() => {}); }, 1000);
+            return;
+          }
+          if (path === '/api/export/job/vfy629wf') return request.respond(json(exp('vfy629wf', true, 'StubDone629w')));
+          if (path === '/api/import/job/vfy629wj') return request.respond(json(imp('vfy629wj', true, 'ragpkg-done629w.tar.gz')));
+          return request.continue();
+        });
+        await s.page.goto(BASE + '/transfer', { waitUntil: 'networkidle2' });
+        for (const [kind, path, row, shown, running] of [
+          ['export', '/api/export/job/vfy629we', 'StubDone629w', 'ragpkg-vfy629wf.tar.gz', 'Writing… 3 chunks so far.'],
+          ['import', '/api/import/job/vfy629wi', 'ragpkg-done629w.tar.gz', 'Imported as StubDone629w', 'Importing… 2 chunks so far.']]) {
+          const list = lookups[path];
+          const before = list.length;
+          for (let i = 0; i < 100 && list.length === before; i++) await sleep(50);
+          const inflight = list[list.length - 1];
+          const clicked = await clickRow(s.page, row);
+          const clickedAt = Date.now();
+          const inFlight = clicked && list.length > before && !!inflight && !inflight.answered;
+          await sleep(5000);
+          const after = list.filter(l => l.start > clickedAt + 100).length;
+          const text = await bodyText(s.page);
+          r.check(`Transfer: opening another ${kind} while the running one's lookup is in flight stops its polling (#629)`,
+            inFlight && after === 0 && text.includes(shown) && !text.includes(running),
+            `inFlight=${inFlight} lookups after=${after} shown=${text.includes(shown)} running=${text.includes(running)}`);
+        }
+      } finally { await s.ctx.close(); }
+    }
+
+    // Import, stubbed: the Import page polls the job it shows on one chain, and
+    // an answer that arrives after that chain ended changes nothing (#316). The
+    // stub holds every lookup of the jobs named until the check answers it, so
+    // "in flight" is true by construction, as in the #629 checks above. A
+    // chain's first lookup comes 3 s after its job opens.
+    {
+      const mine = { name: 'vfy-developer', kind: 'user' };
+      const ingest = (id, status, done) => ({ job_id: id, status, files_total: 2, files_completed: done, files_failed: 0,
+        chunks_stored: done * 3, errors: [], skipped: [] });
+      const listed = (id, status, done, collection, secondsAgo) => ({ ...ingest(id, status, done), collection,
+        files: ['a.txt', 'b.txt'], owner: mine, created_at: at(secondsAgo),
+        finished_at: status === 'running' ? null : at(secondsAgo - 10) });
+      const outage = { status: 500, contentType: 'application/json',
+        body: JSON.stringify({ error: { code: 'STUB_OUTAGE', message: 'stub outage 316' } }) };
+      const until = async (condition, limit = 8000) => {
+        for (let waited = 0; waited < limit && !condition(); waited += 50) await sleep(50);
+        return condition();
+      };
+      // Answers a held lookup. A request the page has already dropped is ignored.
+      const answer = (lookup, body) => { lookup.answered = true; lookup.request.respond(body).catch(() => {}); };
+      // Opens the Import page with this job list. Lookups of the `held` jobs are
+      // kept for the check; the others answer their job's status at once.
+      const open316 = async (jobs, held) => {
+        const s = await session(browser, BASE, 'developer');
+        const lookups = {};
+        for (const id of held) lookups[id] = [];
+        const listReads = [];
+        await s.page.setRequestInterception(true);
+        s.page.on('request', request => {
+          const path = new URL(request.url()).pathname;
+          if (path === '/api/ingest/jobs') { listReads.push(Date.now()); return request.respond(json({ jobs })); }
+          const id = path.startsWith('/api/ingest/job/') ? path.slice('/api/ingest/job/'.length) : null;
+          if (id && id in lookups) { lookups[id].push({ request, start: Date.now(), answered: false }); return; }
+          const entry = id && jobs.find(j => j.job_id === id);
+          if (entry) return request.respond(json(ingest(entry.job_id, entry.status, entry.files_completed)));
+          return request.continue();
+        });
+        // Held lookups keep connections open, so the page is not waited on to go idle.
+        await s.page.goto(BASE + '/import', { waitUntil: 'domcontentloaded' });
+        return { s, lookups, listReads };
+      };
+
+      // Two answers for the same job that complete in reverse order, and a
+      // stale failure that arrives after success: A is opened, then a finished
+      // job, then A again, so A's first chain still has its lookup in flight
+      // when the second chain's lookup answers "completed".
+      for (const [name, stale] of [
+        ['of two answers that complete in reverse order, the older one is ignored', json(ingest('vfy316a', 'running', 1))],
+        ['a stale failure that arrives after success is ignored', outage]]) {
+        const { s, lookups } = await open316([listed('vfy316a', 'running', 1, 'StubRunning316', 60),
+          listed('vfy316f', 'completed', 2, 'StubFinished316', 3600)], ['vfy316a']);
+        try {
+          const a = lookups.vfy316a;
+          const first = await until(() => a.length >= 1);
+          let reopened = first && await clickRow(s.page, 'StubFinished316');
+          await sleep(200);
+          reopened = reopened && await clickRow(s.page, 'StubRunning316');
+          const second = await until(() => a.length >= 2);
+          if (second) answer(a[1], json(ingest('vfy316a', 'completed', 2)));
+          await s.page.waitForFunction(() => document.body.innerText.includes('Files: 2/2'), { timeout: 5000 }).catch(() => {});
+          if (first) answer(a[0], stale);
+          // A chain that went on would look A up again within 3 s.
+          await sleep(4000);
+          const text = await bodyText(s.page);
+          r.check(`Import: ${name} (#316)`,
+            !!reopened && second && a.length === 2 && text.includes('Job ID: vfy316a') && text.includes('Files: 2/2')
+              && !text.includes('Files: 1/2') && !text.includes("Could not check the import's progress"),
+            `reopened=${reopened} lookups=${a.length} text: ${text.slice(0, 300)}`);
+        } finally { await s.ctx.close(); }
+      }
+
+      // A change of job while a poll is in flight: A's lookup is held, B is
+      // opened, then A's lookup answers with A's result.
+      {
+        const { s, lookups } = await open316([listed('vfy316o', 'running', 1, 'StubOld316', 30),
+          listed('vfy316n', 'running', 0, 'StubNew316', 600)], ['vfy316o']);
+        try {
+          const a = lookups.vfy316o;
+          const inFlight = await until(() => a.length >= 1);
+          const clicked = inFlight && await clickRow(s.page, 'StubNew316');
+          await sleep(300);
+          if (inFlight) answer(a[0], json(ingest('vfy316o', 'completed', 2)));
+          await sleep(500);
+          const text = await bodyText(s.page);
+          r.check('Import: an answer for a job no longer shown is ignored, with a change of job while its poll is in flight (#316)',
+            !!clicked && text.includes('Job ID: vfy316n') && text.includes('Files: 0/2') && !text.includes('Job ID: vfy316o')
+              && !text.includes('Files: 2/2'),
+            `inFlight=${inFlight} clicked=${clicked} text: ${text.slice(0, 300)}`);
+        } finally { await s.ctx.close(); }
+      }
+
+      // Unmount while a poll is in flight: the page is left through the app's
+      // navigation (same document), then the held lookup answers "completed".
+      // An answer still acted on would reload the job list or look A up again.
+      {
+        const { s, lookups, listReads } = await open316([listed('vfy316l', 'running', 1, 'StubLeave316', 30)], ['vfy316l']);
+        try {
+          const a = lookups.vfy316l;
+          const inFlight = await until(() => a.length >= 1);
+          const clicked = inFlight && await s.page.evaluate(() => {
+            window.__vfy316Leave = true;
+            const link = document.querySelector('nav a[href="/qa"]');
+            if (!link) return false; link.click(); return true;
+          });
+          const leftAt = Date.now();
+          await sleep(300);
+          if (inFlight) answer(a[0], json(ingest('vfy316l', 'completed', 2)));
+          await sleep(5000);
+          const lookupsAfter = a.filter(l => l.start > leftAt + 100).length;
+          const readsAfter = listReads.filter(t => t > leftAt + 100).length;
+          const where = await s.page.evaluate(() => ({ path: location.pathname, marker: window.__vfy316Leave === true }));
+          r.check('Import: leaving the page with a poll in flight stops polling, and its answer changes nothing (#316)',
+            !!clicked && where.path === '/qa' && where.marker && lookupsAfter === 0 && readsAfter === 0
+              && !s.errors.some(e => e.startsWith('pageerror:')),
+            `inFlight=${inFlight} path=${where.path} sameDocument=${where.marker} lookups after=${lookupsAfter} list reads after=${readsAfter}`);
+        } finally { await s.ctx.close(); }
+      }
+    }
+
     // An Engineer sees the owner of each job: a user, an API key, or unknown.
     {
       const s = await session(browser, BASE, 'engineer');
@@ -54455,6 +59847,170 @@ jobs:
         with:
           path: ${{ runner.temp }}/ollama-models
           key: ${{ steps.models.outputs.key }}
+
+  # External-Ollama mode (#673) on Linux, as README "External Ollama (native)"
+  # sets it up there: the pinned native Ollama (the release the README says it
+  # was tested with), its release asset checked by sha256 against the digest the
+  # release publishes before anything is extracted, and installed as the
+  # release's install script would (binary, user, systemd unit; the script
+  # itself fetches the binary unchecked, so it isn't run). It is bound to the
+  # docker0 address with a systemd drop-in, never 0.0.0.0, and its models
+  # pulled, as a user would; rag-docker itself never pulls into it. Then
+  # `stack.sh up --external-ollama` and suite 26, with
+  # RAG_SKIP_SLOW=1 as the job above. The native model store is cached by
+  # release and model names.
+  external-ollama:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      RAG_SKIP_SLOW: '1'
+      OLLAMA_VERSION: 0.40.18
+      # The published sha256 of ollama-linux-amd64.tar.zst in the v0.40.18 release.
+      OLLAMA_SHA256: b82649006cb5b54ed1237fa2d1a26a7f939a4fd03150033759acbff7ff315adf
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The suites run this PR's code; leave no token in its git config.
+          persist-credentials: false
+
+      # The names the contained stack would pull, read from the base file
+      # before any overlay is in play.
+      - name: Read the model names
+        id: models
+        run: |
+          names=$(bash ollama/compose-models.sh) \
+            || { echo "could not read the model names (ollama/compose-models.sh)" >&2; exit 1; }
+          names=$(echo $names)
+          [ -n "$names" ] || { echo "no model names from ollama/compose-models.sh" >&2; exit 1; }
+          echo "models: $names"
+          {
+            echo "names=$names"
+            echo "key=native-ollama-$OLLAMA_VERSION-${names// /-}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install native Ollama
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q zstd
+          tarball="$RUNNER_TEMP/ollama-linux-amd64.tar.zst"
+          curl -fsSL -o "$tarball" \
+            "https://github.com/ollama/ollama/releases/download/v$OLLAMA_VERSION/ollama-linux-amd64.tar.zst"
+          echo "$OLLAMA_SHA256  $tarball" | sha256sum -c -
+          zstd -dc "$tarball" | sudo tar -xf - -C /usr/local
+          rm -f "$tarball"
+          id ollama >/dev/null 2>&1 || sudo useradd -r -s /bin/false -U -m -d /usr/share/ollama ollama
+          printf '%s\n' '[Unit]' 'Description=Ollama Service' 'After=network-online.target' '' \
+            '[Service]' 'ExecStart=/usr/local/bin/ollama serve' 'User=ollama' 'Group=ollama' \
+            'Restart=always' 'RestartSec=3' '' '[Install]' 'WantedBy=default.target' \
+            | sudo tee /etc/systemd/system/ollama.service
+          sudo systemctl daemon-reload
+          sudo systemctl enable --now ollama
+          ollama --version
+
+      # README "External Ollama (native)", Linux: the docker0 address only.
+      - name: Bind Ollama to the docker0 address
+        id: bind
+        run: |
+          addr=$(ip -4 -o addr show docker0 | awk '{print $4}' | cut -d/ -f1 | head -1)
+          [ -n "$addr" ] || { echo "no docker0 address" >&2; exit 1; }
+          sudo mkdir -p /etc/systemd/system/ollama.service.d
+          printf '[Service]\nEnvironment="OLLAMA_HOST=%s:11434"\n' "$addr" \
+            | sudo tee /etc/systemd/system/ollama.service.d/rag-docker.conf
+          sudo systemctl daemon-reload
+          sudo systemctl restart ollama
+          for i in $(seq 1 60); do
+            curl -fs "http://$addr:11434/api/version" && break
+            sleep 1
+          done
+          curl -fs "http://$addr:11434/api/version"
+          echo "addr=$addr" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the native models
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/native-models
+          key: ${{ steps.models.outputs.key }}
+
+      - name: Pull the models into the native Ollama
+        env:
+          NAMES: ${{ steps.models.outputs.names }}
+          ADDR: ${{ steps.bind.outputs.addr }}
+          HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: |
+          store=/usr/share/ollama/.ollama/models
+          if [ "$HIT" = true ]; then
+            sudo mkdir -p "$store"
+            sudo cp -a "$RUNNER_TEMP/native-models/." "$store/"
+            sudo chown -R ollama:ollama /usr/share/ollama/.ollama
+            rm -rf "$RUNNER_TEMP/native-models"
+            sudo systemctl restart ollama
+            sleep 3
+          fi
+          for model in $NAMES; do
+            OLLAMA_HOST="$ADDR:11434" ollama pull "$model"
+          done
+          OLLAMA_HOST="$ADDR:11434" ollama list
+
+      - name: Start the verify project in external-Ollama mode
+        run: |
+          bash scripts/verify/stack.sh up --external-ollama | tee "$RUNNER_TEMP/stack-up.log"
+          grep '^export ' "$RUNNER_TEMP/stack-up.log" > "$RUNNER_TEMP/verify-env.sh"
+          . "$RUNNER_TEMP/verify-env.sh"
+          sed -n 's/^export \([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' "$RUNNER_TEMP/verify-env.sh" \
+            | while read -r var; do printf '%s=%s\n' "$var" "${!var}"; done >> "$GITHUB_ENV"
+
+      - name: Run the external-Ollama suite
+        run: bash scripts/verify/all.sh 26_external_ollama
+
+      - name: Collect the compose logs
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/verify-logs"
+          sudo journalctl -u ollama --no-pager > "$RUNNER_TEMP/verify-logs/ollama.log" 2>&1 || true
+          cd /
+          env -u COMPOSE_FILE docker compose -p rag-verify ps -a > "$RUNNER_TEMP/verify-logs/ps.txt" 2>&1 || true
+          env -u COMPOSE_FILE docker compose -p rag-verify logs --no-color --timestamps > "$RUNNER_TEMP/verify-logs/compose.log" 2>&1 || true
+
+      - name: Upload the compose logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compose-logs-external-ollama
+          path: ${{ runner.temp }}/verify-logs
+
+      - name: Remove the verify project
+        if: always()
+        run: bash scripts/verify/stack.sh down
+
+      # On a cache miss: the native store's models/ tree, once every model is
+      # listed. A failure here fails only this step.
+      - name: Copy the native models out for the cache
+        id: export
+        if: always() && steps.models.outcome == 'success' && steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        env:
+          NAMES: ${{ steps.models.outputs.names }}
+          ADDR: ${{ steps.bind.outputs.addr }}
+        run: |
+          listed=$(OLLAMA_HOST="$ADDR:11434" ollama list | awk 'NR > 1 {print $1}')
+          for model in $NAMES; do
+            case "$model" in *:*) want=$model ;; *) want=$model:latest ;; esac
+            printf '%s\n' "$listed" | grep -qx "$want" || { echo "$model isn't listed; not caching" >&2; exit 1; }
+          done
+          rm -rf "$RUNNER_TEMP/native-models"
+          sudo cp -a /usr/share/ollama/.ollama/models "$RUNNER_TEMP/native-models"
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/native-models"
+
+      - name: Save the native models
+        if: always() && steps.export.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/native-models
+          key: ${{ steps.models.outputs.key }}
 ```
 
 ### scripts/tests/test_ci_workflow.py
@@ -54467,7 +60023,10 @@ copies, run by `01_infrastructure.sh`.
 
 Reads .github/workflows/verify.yml as text: its trigger, permissions and
 action pins, the stack.sh up / all.sh / stack.sh down sequence on the
-disposable verify project, the compose logs artifact and the model cache. Also
+disposable verify project, the compose logs artifact and the model cache, in
+the `verify` job; and the `external-ollama` job (#673), which installs the
+pinned native Ollama from its release asset checked by sha256, binds
+it to the docker0 address and runs suite 26 in `stack.sh up --external-ollama`. Also
 checks the README badge and the copies embedded in IMPLEMENTATION.md. The
 workflow's real run is the pull request's own; this keeps its rules from
 drifting. Standard library only; no Docker or stack needed.
@@ -54495,6 +60054,28 @@ echo '{"name": "rag-docker", "services": {"ollama": {"environment": {"LLM_MODEL"
 
 def workflow():
     return (ROOT / WORKFLOW).read_text()
+
+
+def job(text, name):
+    """One job's lines, from its `  <name>:` line to the next job or the end."""
+    lines = text.splitlines()
+    start = lines.index('  {}:'.format(name))
+    block = [lines[start]]
+    for line in lines[start + 1:]:
+        if re.match(r'^  [A-Za-z0-9_-]+:\s*$', line) or (line and not line.startswith((' ', '#'))):
+            break
+        block.append(line)
+    while block and (not block[-1].strip() or block[-1].lstrip().startswith('#')):
+        block.pop()
+    return '\n'.join(block) + '\n'
+
+
+def verify_job():
+    return job(workflow(), 'verify')
+
+
+def external_job():
+    return job(workflow(), 'external-ollama')
 
 
 def code(text):
@@ -54543,10 +60124,14 @@ class TriggerAndPermissionTests(unittest.TestCase):
                          ['on:', '  pull_request:', '    branches: [develop, main]'])
         self.assertNotIn('pull_request_target', text)
 
-    def test_one_job_on_ubuntu_latest_with_a_timeout(self):
+    def test_two_jobs_on_ubuntu_latest_with_a_timeout(self):
         text = workflow()
-        self.assertEqual(re.findall(r'^    runs-on: (.*)$', text, re.M), ['ubuntu-latest'])
-        self.assertRegex(text, r'(?m)^    timeout-minutes: \d+$')
+        self.assertEqual(re.findall(r'^  ([A-Za-z0-9_-]+):\s*$', text.split('\njobs:\n', 1)[1], re.M),
+                         ['verify', 'external-ollama'])
+        self.assertEqual(re.findall(r'^    runs-on: (.*)$', text, re.M), ['ubuntu-latest', 'ubuntu-latest'])
+        for name in ('verify', 'external-ollama'):
+            with self.subTest(job=name):
+                self.assertRegex(job(text, name), r'(?m)^    timeout-minutes: \d+$')
 
     def test_least_privilege_and_no_secrets(self):
         text = workflow()
@@ -54564,13 +60149,14 @@ class TriggerAndPermissionTests(unittest.TestCase):
                 self.assertRegex(value, r'^actions/[a-z-]+(/[a-z-]+)?@[0-9a-f]{40} # v\d+\.\d+\.\d+$')
 
     def test_checkout_leaves_no_credentials(self):
-        _, step = step_with(workflow(), 'actions/checkout@')
-        self.assertIn('persist-credentials: false', step)
+        for text in (verify_job(), external_job()):
+            _, step = step_with(text, 'actions/checkout@')
+            self.assertIn('persist-credentials: false', step)
 
 
 class SuiteTests(unittest.TestCase):
     def test_skip_slow_on_the_verify_project_never_the_live_stack(self):
-        text = code(workflow())
+        text = code(verify_job())
         self.assertRegex(text, r"(?m)^      RAG_SKIP_SLOW: '1'$")
         for refused in ('RAG_VERIFY_LIVE', 'stack.sh run'):
             with self.subTest(refused=refused):
@@ -54578,7 +60164,7 @@ class SuiteTests(unittest.TestCase):
         self.assertIsNone(re.search(r'docker compose[^\n]* up\b', text), 'docker compose up is used')
 
     def test_up_suite_logs_upload_down_in_order(self):
-        text = workflow()
+        text = verify_job()
         order = [step_with(text, needle)[0] for needle in (
             'bash scripts/verify/stack.sh up', 'bash scripts/verify/all.sh',
             'docker compose -p rag-verify logs', 'actions/upload-artifact@',
@@ -54586,7 +60172,7 @@ class SuiteTests(unittest.TestCase):
         self.assertEqual(order, sorted(order))
 
     def test_logs_upload_and_down_always_run(self):
-        text = workflow()
+        text = verify_job()
         for needle in ('docker compose -p rag-verify logs', 'actions/upload-artifact@',
                        'bash scripts/verify/stack.sh down'):
             with self.subTest(step=needle):
@@ -54597,7 +60183,7 @@ class ModelCacheTests(unittest.TestCase):
     def test_key_is_the_models_the_entrypoint_pulls(self):
         # The names ollama/compose-models.sh resolves from the ollama service's LLM
         # settings, which the entrypoint pulls (#671).
-        text = workflow()
+        text = verify_job()
         _, step = step_with(text, 'id: models')
         self.assertIn('names=$(bash ollama/compose-models.sh) \\\n', step)
         self.assertIn('|| { echo "could not read the model names (ollama/compose-models.sh)" >&2; exit 1; }', step)
@@ -54616,7 +60202,7 @@ class ModelCacheTests(unittest.TestCase):
                          'ollama-models-llama3.1:8b-nomic-embed-text')
 
     def test_restored_before_start_and_saved_only_after_a_miss(self):
-        text = workflow()
+        text = verify_job()
         restore, restore_step = step_with(text, 'actions/cache/restore@')
         start, _ = step_with(text, 'bash scripts/verify/stack.sh up')
         export, export_step = step_with(text, 'id: export')
@@ -54629,6 +60215,76 @@ class ModelCacheTests(unittest.TestCase):
             self.assertIn('key: ${{ steps.models.outputs.key }}', step)
         self.assertIn("steps.cache.outputs.cache-hit != 'true'", export_step)
         self.assertIn('/copy/models', export_step)
+        self.assertIn("steps.export.outcome == 'success'", save_step)
+
+
+class ExternalOllamaJobTests(unittest.TestCase):
+    """The external-Ollama job (#673): README "External Ollama (native)" on Linux."""
+
+    def test_pins_the_tested_release_and_checks_its_binary(self):
+        text = external_job()
+        self.assertRegex(text, r"(?m)^      OLLAMA_VERSION: 0\.40\.18$")
+        # The release asset's published digest; the install script isn't used, since it
+        # fetches the binary without a checksum (#940's evaluation).
+        self.assertRegex(text, r"(?m)^      OLLAMA_SHA256: [0-9a-f]{64}$")
+        self.assertNotIn('install.sh', code(text))
+        self.assertNotIn('OLLAMA_INSTALL_SHA256', text)
+        _, step = step_with(text, 'name: Install native Ollama')
+        self.assertIn('https://github.com/ollama/ollama/releases/download/v$OLLAMA_VERSION/'
+                      'ollama-linux-amd64.tar.zst', step)
+        self.assertIn('echo "$OLLAMA_SHA256  $tarball" | sha256sum -c -', step)
+        self.assertNotIn('ollama.com/download', step)
+        # The check comes before anything is extracted, and nothing is piped into a shell.
+        self.assertLess(step.index('sha256sum -c -'), step.index('tar -xf'))
+        self.assertLess(step.index('sha256sum -c -'), step.index('systemctl enable --now ollama'))
+        self.assertNotRegex(code(text), r'\|[ \t]*(sudo[ \t]+)?(ba)?sh\b')
+        self.assertIn('0.40.18', (ROOT / 'README.md').read_text())
+
+    def test_the_pinned_digest_is_the_one_the_readme_gives(self):
+        digest = re.search(r"(?m)^      OLLAMA_SHA256: ([0-9a-f]{64})$", external_job()).group(1)
+        self.assertIn(digest, (ROOT / 'README.md').read_text())
+
+    def test_binds_ollama_to_docker0_never_every_address(self):
+        text = code(external_job())
+        _, step = step_with(text, 'name: Bind Ollama to the docker0 address')
+        self.assertIn('ip -4 -o addr show docker0', step)
+        self.assertIn('Environment="OLLAMA_HOST=%s:11434"', step)
+        self.assertNotIn('0.0.0.0', text)
+
+    def test_up_external_suite_logs_upload_down_in_order(self):
+        text = external_job()
+        order = [step_with(text, needle)[0] for needle in (
+            'name: Install native Ollama', 'name: Bind Ollama', 'name: Pull the models',
+            'bash scripts/verify/stack.sh up --external-ollama',
+            'bash scripts/verify/all.sh 26_external_ollama',
+            'docker compose -p rag-verify logs', 'actions/upload-artifact@',
+            'bash scripts/verify/stack.sh down')]
+        self.assertEqual(order, sorted(order))
+        for needle in ('docker compose -p rag-verify logs', 'actions/upload-artifact@',
+                       'bash scripts/verify/stack.sh down'):
+            with self.subTest(step=needle):
+                self.assertIn('if: always()', step_with(text, needle)[1])
+        self.assertRegex(code(text), r"(?m)^      RAG_SKIP_SLOW: '1'$")
+        for refused in ('RAG_VERIFY_LIVE', 'stack.sh run'):
+            with self.subTest(refused=refused):
+                self.assertNotIn(refused, code(text))
+
+    def test_native_model_cache_by_release_and_names(self):
+        text = external_job()
+        _, names = step_with(text, 'id: models')
+        self.assertIn('names=$(bash ollama/compose-models.sh)', names)
+        self.assertIn('echo "key=native-ollama-$OLLAMA_VERSION-${names// /-}"', names)
+        restore, restore_step = step_with(text, 'actions/cache/restore@')
+        pull, _ = step_with(text, 'name: Pull the models')
+        export, export_step = step_with(text, 'id: export')
+        save, save_step = step_with(text, 'actions/cache/save@')
+        down, _ = step_with(text, 'bash scripts/verify/stack.sh down')
+        self.assertLess(restore, pull)
+        self.assertLess(down, export)
+        self.assertLess(export, save)
+        for step in (restore_step, save_step):
+            self.assertIn('key: ${{ steps.models.outputs.key }}', step)
+        self.assertIn("steps.cache.outputs.cache-hit != 'true'", export_step)
         self.assertIn("steps.export.outcome == 'success'", save_step)
 
 
@@ -54995,11 +60651,17 @@ volume, and starts the stack without building or pulling.
 #
 # Install this project on a machine with NO internet access.
 #
-#   bash install-offline.sh
+#   bash install-offline.sh [--telemetry] [--external-ollama]
 #
 # Run it from inside the extracted bundle directory. It loads the pre-built
 # Docker images, restores the Ollama model weights into the project's volume,
 # and starts the stack without building or pulling anything.
+#
+# --external-ollama (#673) installs for an Ollama on this host instead of the
+# stack's own (README "External Ollama (native)"): the model weights aren't
+# restored (rag-docker never writes to an Ollama it doesn't run), the stack
+# starts with docker-compose.external-ollama.yml, and the `ollama pull` lines
+# for the models are printed, to run on the Ollama host.
 #
 # Requires only Docker Desktop (running) on the target Mac.
 
@@ -55007,11 +60669,18 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 [ -f offline/images.tar.gz ] || { echo "ERROR: offline/images.tar.gz missing. This is the source-only package, not the offline bundle (see package-offline.sh)." >&2; exit 1; }
-[ -f offline/ollama_models.tar.gz ] || { echo "ERROR: offline/ollama_models.tar.gz missing." >&2; exit 1; }
 
 TELEMETRY=0
-if [ "${1:-}" = --telemetry ]; then TELEMETRY=1; shift; fi
-[ "$#" = 0 ] || { echo "Usage: bash install-offline.sh [--telemetry]" >&2; exit 2; }
+EXTERNAL=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --telemetry) TELEMETRY=1; shift ;;
+    --external-ollama) EXTERNAL=1; shift ;;
+    *) echo "Usage: bash install-offline.sh [--telemetry] [--external-ollama]" >&2; exit 2 ;;
+  esac
+done
+[ "$EXTERNAL" = 1 ] || [ -f offline/ollama_models.tar.gz ] \
+  || { echo "ERROR: offline/ollama_models.tar.gz missing." >&2; exit 1; }
 if [ "$TELEMETRY" = 1 ]; then
   # Validate bytes against tracked platform identities before docker load sees them.
   COLLECTOR_STAGE="$(mktemp -d)"
@@ -55021,12 +60690,19 @@ if [ "$TELEMETRY" = 1 ]; then
   export COMPOSE_FILE="$PWD/docker-compose.yml:$PWD/docker-compose.telemetry.yml:$COLLECTOR_STAGE/offline.yml"
   export COMPOSE_PROFILES=telemetry
 fi
+if [ "$EXTERNAL" = 1 ]; then
+  # Last, after telemetry's files when both are given.
+  export COMPOSE_FILE="${COMPOSE_FILE:-$PWD/docker-compose.yml}:$PWD/docker-compose.external-ollama.yml"
+fi
 
 docker info >/dev/null 2>&1 || { echo "ERROR: Docker is not running. Start Docker Desktop and retry." >&2; exit 1; }
 
 echo "==> Loading Docker images (no network used)"
 docker load -i offline/images.tar.gz
 
+if [ "$EXTERNAL" = 1 ]; then
+  echo "==> External Ollama: the model weights are not restored (#673)"
+else
 echo "==> Restoring Ollama model weights"
 # `compose run` resolves the project's ollama_models volume for us, so this does
 # not depend on the directory name. The ollama image ships tar and was just
@@ -55036,6 +60712,7 @@ RESTORE_PULL=""
 docker compose run --rm --no-deps ${RESTORE_PULL:+$RESTORE_PULL} --entrypoint sh \
   -v "$PWD/offline:/backup:ro" \
   ollama -c 'tar xzf /backup/ollama_models.tar.gz -C /root/.ollama && ls /root/.ollama'
+fi
 
 echo "==> Starting the stack (--no-build: nothing is compiled or pulled)"
 if [ "$TELEMETRY" = 1 ]; then
@@ -55045,16 +60722,39 @@ else
 fi
 
 echo
-echo "Waiting for services to report healthy..."
+# Five services, six with telemetry. With an external Ollama (#673) the
+# ollama-relay takes the ollama service's place (#966).
+EXPECTED=$((5 + TELEMETRY))
+if [ "$EXTERNAL" = 1 ]; then
+  echo "Waiting for the $EXPECTED services to be running (docker compose up has already waited for weaviate and api to report healthy)..."
+else
+  echo "Waiting for the $EXPECTED services to be running (docker compose up has already waited for weaviate, ollama and api to report healthy)..."
+fi
+running=0
 for i in $(seq 1 60); do
   running=$(docker compose ps --services --filter status=running | wc -l | tr -d ' ')
-  [ "$running" = "$((5 + TELEMETRY))" ] && break
+  [ "$running" = "$EXPECTED" ] && break
   sleep 5
 done
 docker compose ps
+if [ "$running" != "$EXPECTED" ]; then
+  echo "ERROR: only $running of $EXPECTED services are running after 5 minutes. See 'docker compose ps' above, and 'docker compose logs <service>' for one that isn't running." >&2
+  exit 1
+fi
 
 echo
-echo "If the requested services are up, open http://localhost:8080"
+echo "The requested services are up: open http://localhost:8080"
+if [ "$EXTERNAL" = 1 ]; then
+  echo "On the Ollama host, pull the models rag-docker uses (it never pulls them itself):"
+  # Read from the base file alone: the overlay leaves the ollama service out,
+  # and its settings are where the model names are.
+  for model in $(COMPOSE_FILE="$PWD/docker-compose.yml" COMPOSE_PROFILES= bash ollama/compose-models.sh); do
+    echo "  ollama pull $model"
+  done
+  echo "Then check the setup:"
+  echo "  bash scripts/check-external-ollama.sh"
+  exit 0
+fi
 echo "Verify the models were restored (no download should occur):"
 echo "  docker compose exec ollama ollama list"
 ```
@@ -56727,6 +62427,7 @@ class Batch:
     def __enter__(self): return self
     def add_object(self, properties, uuid=None, vector=None):
         self.pending.append({'id': str(uuid), 'vector': copy.deepcopy(vector), 'properties': copy.deepcopy(properties)})
+        self.owner.events.append(('add', self.name))
         if self.owner.mutate_arguments:
             properties['content'] = 'SDK argument mutation'; vector[0] = 999
     def __exit__(self, *exc):
@@ -56744,9 +62445,12 @@ class Collections:
         self.data = {'OwnedReindex': copy.deepcopy(initial)}; self.deleted = []; self.created = []; self.closed = []
         self.fail = lambda name: False; self.corrupt = lambda name: False
         self.change_source = self.mutate_arguments = False
+        self.events = []
     def get(self, name):
         def iterator(include_vector=False):
+            self.events.append(('walk', name))
             for record in self.data[name]:
+                self.events.append(('read', name))
                 yield SimpleNamespace(uuid=record['id'], properties=copy.deepcopy(record['properties']), vector={'default':copy.deepcopy(record['vector'])} if include_vector else None)
         return SimpleNamespace(iterator=iterator, batch=SimpleNamespace(dynamic=lambda: Batch(self, name), failed_objects=[]), aggregate=SimpleNamespace(over_all=lambda **kwargs: SimpleNamespace(total_count=len(self.data[name]))))
     def delete(self, name): self.deleted.append(name); del self.data[name]
@@ -56849,12 +62553,12 @@ class ReindexTests(unittest.TestCase):
         from concurrent.futures import ThreadPoolExecutor
         from services import ingest_pipeline as ingest
         parsed=threading.Event();release=threading.Event();snapshot=threading.Event();attempted=threading.Event()
-        original_read=tuning._existing_records
+        original_read=tuning._record_snapshot
         def read(name):snapshot.set();return original_read(name)
         def parse(path):parsed.set();assert release.wait(3);return 'Owned active upload',[]
         def insert(name,chunks):self.backend.data[name].append({'id':str(uuid.uuid4()),'vector':[.125,0.,-.25],'properties':chunks[0]})
         job={'status':'queued','chunks_stored':0,'files_completed':0,'files_failed':0,'files_total':1,'errors':[]}
-        with tempfile.TemporaryDirectory() as temp,patch.object(tuning,'_existing_records',side_effect=read),patch.object(ingest,'_jobs',{'owned_ingest':job}),patch.object(ingest,'_parse_file',side_effect=parse),patch.object(ingest,'do_chunk',return_value=['Owned active upload']),patch.object(tuning.wc,'_insert_chunks_sync',side_effect=insert),patch.object(tuning.wc,'_source_has_chunks_sync',return_value=False),patch.object(ingest.sources,'store'),ThreadPoolExecutor() as pool:
+        with tempfile.TemporaryDirectory() as temp,patch.object(tuning,'_record_snapshot',side_effect=read),patch.object(ingest,'_jobs',{'owned_ingest':job}),patch.object(ingest,'_parse_file',side_effect=parse),patch.object(ingest,'do_chunk',return_value=['Owned active upload']),patch.object(tuning.wc,'_insert_chunks_sync',side_effect=insert),patch.object(tuning.wc,'_source_has_chunks_sync',return_value=False),patch.object(ingest.sources,'store'),ThreadPoolExecutor() as pool:
             path=Path(temp)/'owned.txt';path.write_text('Owned active upload')
             upload=pool.submit(ingest._process_job_sync,'owned_ingest',[path],Path(temp),'OwnedReindex','fixed',150,0,.5,40)
             self.assertTrue(parsed.wait(2))
@@ -56969,11 +62673,77 @@ class ReindexTests(unittest.TestCase):
                 self.assertEqual(set(self.backend.data),{'OwnedReindex'})
     def test_reembed_retains_its_explicit_regeneration_path(self):
         def embed(name,props):
+            props=list(props)   # the re-embed reader streams; this fixture holds two
             self.backend.data[name]=[{'id':'49000000-0000-4000-8000-000000000100','vector':[4.,5.,6.],'properties':copy.deepcopy(props[0])},
                                      {'id':'49000000-0000-4000-8000-000000000101','vector':[4.,5.,6.],'properties':copy.deepcopy(props[1])}]
         self.embedding.side_effect=embed; job=self.run_job('reembed')
         self.assertEqual(job['status'],'completed'); self.embedding.assert_called_once(); self.stale.assert_called_once()
         self.assertNotEqual(self.backend.data['OwnedReindex'],self.original)
+    def test_reindex_copies_stream_without_holding_the_collection(self):
+        # #583: each copy pass adds its first record before its source walk ends.
+        self.original=[{'id':'49000000-0000-4000-8000-00000000002'+str(i),'vector':[0.125,float(i),-0.25],
+                        'properties':{'content':'Owned inert '+str(i),'chunk_index':i,'source_file':'owned.txt'}} for i in range(5)]
+        self.backend.data['OwnedReindex']=copy.deepcopy(self.original); job=self.run_job()
+        self.assertEqual(job['status'],'completed'); self.assertEqual(job['chunks_total'],5); self.assertEqual(job['chunks_written'],5)
+        self.assertEqual(self.backend.data['OwnedReindex'],self.original)
+        events=self.backend.events; stage='OwnedReindex__tuning_owned'
+        for source,target in (('OwnedReindex',stage),(stage,'OwnedReindex')):
+            with self.subTest(source=source,target=target):
+                first=events.index(('add',target))
+                walk=max(i for i in range(first) if events[i]==('walk',source))
+                self.assertEqual(events[walk+1:first],[('read',source)])
+    def test_reembed_reads_stored_chunks_lazily_on_every_pass(self):
+        # #583: re-embed hands _rebuild a reader that walks the collection on every pass.
+        with patch.object(tuning,'_rebuild',return_value=2) as rebuild: job=self.run_job('reembed')
+        self.assertEqual(job['status'],'completed'); self.assertEqual(job['chunks_total'],2)
+        chunks=rebuild.call_args.args[1]; self.assertIsInstance(chunks,tuning._StoredChunks); self.assertNotIsInstance(chunks,list)
+        for _ in range(2):
+            walks=self.backend.events.count(('walk','OwnedReindex'))
+            self.assertEqual(list(chunks),[record['properties'] for record in self.original])
+            self.assertEqual(self.backend.events.count(('walk','OwnedReindex')),walks+1)
+    def test_record_snapshot_is_removed_after_success_and_failure(self):
+        # #583: the disk-backed fingerprint snapshot never outlives its job.
+        real=tuning.batch_write.ExpectedRecords; paths=[]
+        class Recorded(real):
+            def __init__(self,*args,**kwargs):
+                super().__init__(*args,**kwargs); paths.append(self.path)
+        for fail in (False,True):
+            with self.subTest(fail=fail):
+                self.backend=Collections(self.original); paths.clear()
+                self.backend.fail=(lambda name:name=='OwnedReindex') if fail else (lambda name:False)
+                with patch.object(tuning.wc,'get_client',return_value=SimpleNamespace(collections=self.backend)),\
+                     patch.object(tuning.wc,'_create_collection_sync',side_effect=self.backend.create),\
+                     patch.object(tuning.batch_write,'ExpectedRecords',Recorded):
+                    job=self.run_job()
+                self.assertEqual(job['status'],'failed' if fail else 'completed'); self.assertTrue(paths)
+                self.assertFalse([path for path in paths if path.exists() or path.parent.exists()])
+    def test_duplicate_stored_uuid_keeps_its_refusal_message(self):
+        # #583: duplicates are refused by the snapshot's unique key, with the same message.
+        self.backend.data['OwnedReindex'].append(copy.deepcopy(self.original[0])); job=self.run_job()
+        self.assertEqual(job['status'],'failed'); self.assertEqual(job['error_code'],'TUNE_FAILED')
+        self.assertIn('Reindex received duplicate stored UUID '+self.original[0]['id'],job['error']); self.assertEqual(self.backend.created,[])
+    def test_post_cutover_failure_with_verified_original_marks_nothing(self):
+        # #583/#884: after cutover, the intact check compares the new collection with the
+        # original's snapshot; when it verifies, nothing is marked stale and no copy is kept.
+        class FailingProgress(dict):
+            def __setitem__(self,key,value):
+                if key=='chunks_written' and value: raise RuntimeError('Owned progress failure after cutover')
+                super().__setitem__(key,value)
+        tuning._jobs['owned']=FailingProgress(status='queued',chunks_written=0,notes=[])
+        tuning._run('owned','OwnedReindex','reindex',{'index_type':'flat','distance_metric':'dot'})
+        job=tuning._jobs['owned']
+        self.assertEqual(job['status'],'failed'); self.assertIn('Owned progress failure after cutover',job['error'])
+        self.assertIn('OwnedReindex',self.backend.deleted); self.assertEqual(self.backend.data['OwnedReindex'],self.original)
+        self.stale.assert_not_called(); self.assertEqual(set(self.backend.data),{'OwnedReindex'})
+    def test_final_copy_from_staging_is_checked_against_the_original_snapshot(self):
+        # #583: after cutover the copy is read from staging; a staging change after its
+        # check is caught against the original's snapshot, not against staging itself.
+        stage='OwnedReindex__tuning_owned'; begin=tuning.collection_recovery.begin_cutover
+        def corrupt_then_begin(owner):
+            self.backend.data[stage][0]['properties']['content']='Owned staging drift'; return begin(owner)
+        with patch.object(tuning.collection_recovery,'begin_cutover',side_effect=corrupt_then_begin): job=self.run_job()
+        self.assertEqual(job['status'],'failed'); self.assertEqual(job['chunks_written'],0)
+        self.assertIn('readback changed',job['error']); self.stale.assert_called_once()
 
 if __name__=='__main__': unittest.main()
 ```
@@ -57825,6 +63595,28 @@ class LifecycleTests(unittest.TestCase):
 if __name__=='__main__':unittest.main()
 ```
 
+### api/services/folder_sync.py
+
+```python
+"""Folder fsync shared by the API's atomic saves (#488)."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+
+def sync_folder(path: Path) -> None:
+    """fsync a folder, so a rename into it survives a power loss (#445).
+
+    The descriptor is closed even when the fsync fails; the error propagates.
+    """
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+```
+
 ### api/services/settings_store.py
 
 ```python
@@ -57835,8 +63627,11 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import tempfile
 import threading
+
+from services.folder_sync import sync_folder as _sync_folder  # shared helper (#488)
 
 log = logging.getLogger(__name__)
 
@@ -57844,14 +63639,10 @@ log = logging.getLogger(__name__)
 # One lock also covers collection names that map to the same sanitized path.
 _write_lock = threading.Lock()
 
-
-def _sync_folder(path: Path) -> None:
-    """fsync a folder, so a rename into it survives a power loss (#445)."""
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+# The temporary names publish makes: "." + the saved file's name (a safe name,
+# A-Z, a-z, 0-9 and _, plus ".json") + "." + tempfile's 8 random characters
+# (a-z, 0-9 and _) + ".tmp" (#488).
+_LEFTOVER = re.compile(r"\.[A-Za-z0-9_]+\.json\.[a-z0-9_]{8}\.tmp")
 
 
 def publish(path: Path, config: dict) -> None:
@@ -57860,8 +63651,9 @@ def publish(path: Path, config: dict) -> None:
     Serialize the whole transaction within this API process. Exclusive temporary
     names ensure even independent processes cannot rename each other's payloads.
     A later successful save may supersede this value after atomic replacement.
-    The folder is fsynced after the replacement (#445); if that fails, the save
-    raises with the new value already in place.
+    The temporary file is fsynced before the replacement (#488), and the folder
+    after it (#445); if the folder's fsync fails, the save raises with the new
+    value already in place.
     """
     with _write_lock:
         payload = json.dumps(config, indent=2, sort_keys=True)
@@ -57873,6 +63665,8 @@ def publish(path: Path, config: dict) -> None:
             ) as output:
                 temporary = Path(output.name)
                 output.write(payload)
+                output.flush()
+                os.fsync(output.fileno())
             temporary.replace(path)
             temporary = None
             _sync_folder(path.parent)
@@ -57882,6 +63676,26 @@ def publish(path: Path, config: dict) -> None:
                     temporary.unlink(missing_ok=True)
                 except OSError:
                     log.warning("Could not remove settings temporary file %s", temporary)
+
+
+def remove_interrupted_saves(folder: Path) -> None:
+    """Remove the temporary files of saves a crash interrupted in `folder` (#488).
+
+    The saved files are whole: a save replaces one only once its temporary file
+    is complete. Called once at startup, before any request, so no save is in
+    progress. Only the names publish makes, at the top of the folder, are
+    removed; a link is removed without following it, and a leftover that can't
+    be removed is logged and kept. A missing folder is not created; an error
+    listing the folder is the sweep failing, which the caller logs.
+    """
+    if not folder.is_dir():
+        return
+    for leftover in folder.iterdir():
+        if _LEFTOVER.fullmatch(leftover.name):
+            try:
+                leftover.unlink()
+            except OSError:
+                log.exception("Could not remove interrupted settings write %s", leftover)
 ```
 
 ### scripts/tests/test_settings_implementation.py
@@ -57920,6 +63734,7 @@ import errno
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -57929,7 +63744,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, os.environ.get('RAG_TEST_API_DIR') or str(Path(__file__).resolve().parents[2] / 'api'))
+API_DIR = os.environ.get('RAG_TEST_API_DIR') or str(Path(__file__).resolve().parents[2] / 'api')
+sys.path.insert(0, API_DIR)
 from config import settings
 from services import ingest_config, retrieval_config, settings_store
 
@@ -58211,6 +64027,158 @@ class SettingsPersistenceTests(unittest.TestCase):
                 self.assertEqual(service.load(old['collection']), old)
                 self.assertEqual(list(service._dir().glob('*.tmp')), [])
 
+    def test_the_temporary_file_is_fsynced_before_the_replacement(self):
+        # #488: like the registry save, the temporary file is on disk before it
+        # replaces the saved settings.
+        for service in SERVICES:
+            with self.subTest(service=service.__name__), self.fixture(service):
+                old, attempted, _ = self.values(service)
+                service.save(old)
+                events = []
+                with self.recorded(events):
+                    service.save(attempted)
+                names = [event[0] for event in events]
+                self.assertEqual(names.count('replace'), 1, events)
+                self.assertIn('fsync file', names[:names.index('replace')], events)
+                self.assertEqual(service.load(old['collection']), attempted)
+
+    def test_a_failed_temporary_file_sync_preserves_old_value(self):
+        real_fsync = os.fsync
+
+        def fsync(fd):
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, 'injected file sync fault')
+            return real_fsync(fd)
+
+        for service in SERVICES:
+            with self.subTest(service=service.__name__):
+                self.assert_failure_preserves_old_value(service,
+                    patch.object(os, 'fsync', side_effect=fsync), OSError)
+
+    def test_the_startup_sweep_removes_only_interrupted_saves(self):
+        # #488: only the temporary names publish makes, at the top of the folder.
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            folder = base / 'ingest_configs'
+            folder.mkdir()
+            outside = base / 'outside.json'
+            outside.write_text('keep')
+            removed = ['.A.json.abcd_123.tmp', '.Some_Name_2.json.zz9_x0yq.tmp']
+            for name in removed:
+                (folder / name).write_text('{"chunk_')
+            (folder / '.B.json.linkleft.tmp').symlink_to(outside)
+            kept = ['A.json', '.A.json.abc.tmp', '.A.json.abcdefgh.tmpx', 'A.json.abcdefgh.tmp',
+                    '.A-b.json.abcdefgh.tmp', '.A.json.ABCDEFGH.tmp', '.A.txt.abcdefgh.tmp']
+            for name in kept:
+                (folder / name).write_text('keep')
+            (folder / 'sub').mkdir()
+            (folder / 'sub' / '.C.json.abcdefgh.tmp').write_text('keep')
+            stuck = folder / '.D.json.abcdefgh.tmp'
+            stuck.mkdir()
+            with self.assertLogs('services.settings_store', 'ERROR') as logs:
+                settings_store.remove_interrupted_saves(folder)
+            self.assertEqual(sorted(p.name for p in folder.iterdir()),
+                             sorted(kept + ['sub', stuck.name]))
+            self.assertIn(str(stuck), '\n'.join(logs.output))
+            self.assertEqual(outside.read_text(), 'keep')
+            self.assertEqual((folder / 'sub' / '.C.json.abcdefgh.tmp').read_text(), 'keep')
+            missing = base / 'retrieval_configs'
+            settings_store.remove_interrupted_saves(missing)
+            self.assertFalse(missing.exists())
+
+    def test_startup_removes_interrupted_settings_saves(self):
+        # #488: a real lifespan run, in a child process with the backend sweeps
+        # mocked, removes leftovers in both settings folders and keeps the saves.
+        script = """
+import asyncio, sys
+from unittest.mock import AsyncMock, patch
+sys.path.insert(0, sys.argv[1])
+from main import app, lifespan
+from services import importer, packager, weaviate_client as wc
+async def run():
+    with patch.object(wc, 'sweep_staging', new=AsyncMock(return_value=[])), \\
+         patch.object(importer, 'sweep_interrupted_imports', return_value=[]), \\
+         patch.object(importer, 'sweep_stale_workdirs', return_value=[]), \\
+         patch.object(packager, 'sweep_build_leftovers', return_value=[]), \\
+         patch.object(wc, 'close_client'):
+        async with lifespan(app):
+            print('SERVING')
+asyncio.run(run())
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            uploads = Path(directory) / 'uploads'
+            saved, leftovers = [], []
+            for name in ('ingest_configs', 'retrieval_configs'):
+                folder = uploads / name
+                folder.mkdir(parents=True)
+                (folder / 'Kept.json').write_text('{"collection": "Kept"}')
+                saved.append(folder / 'Kept.json')
+                leftovers.append(folder / '.Kept.json.k1x9_q2z.tmp')
+                leftovers[-1].write_text('{"coll')
+            env = {**os.environ, 'UPLOAD_DIR': str(uploads),
+                   'EXPORTS_DIR': str(Path(directory) / 'exports'),
+                   'SOURCES_DIR': str(Path(directory) / 'sources')}
+            result = subprocess.run([sys.executable, '-c', script, API_DIR], capture_output=True,
+                                    text=True, timeout=120, cwd=API_DIR, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('SERVING', result.stdout, result.stderr)
+            self.assertEqual([p for p in leftovers if p.exists()], [], result.stderr)
+            self.assertEqual([p.read_text() for p in saved], ['{"collection": "Kept"}'] * 2)
+
+    def test_a_failed_settings_sweep_is_logged_and_startup_carries_on(self):
+        # Reviewer-added (#488): each folder's sweep failing is logged alone; the
+        # other folder's sweep, the later sweeps and startup carry on.
+        script = """
+import asyncio, logging, sys
+from unittest.mock import AsyncMock, patch
+logging.basicConfig(level=logging.INFO, stream=sys.stderr)
+sys.path.insert(0, sys.argv[1])
+failing = sys.argv[2]
+from main import app, lifespan
+from services import importer, packager, weaviate_client as wc
+from services import ingest_config, retrieval_config
+module = {'ingest_configs': ingest_config, 'retrieval_configs': retrieval_config}[failing]
+staging = AsyncMock(return_value=[])
+async def run():
+    with patch.object(module, 'remove_interrupted_saves',
+                      side_effect=OSError(5, 'injected settings sweep fault')), \\
+         patch.object(wc, 'sweep_staging', new=staging), \\
+         patch.object(importer, 'sweep_interrupted_imports', return_value=[]), \\
+         patch.object(importer, 'sweep_stale_workdirs', return_value=[]), \\
+         patch.object(packager, 'sweep_build_leftovers', return_value=[]), \\
+         patch.object(wc, 'close_client'):
+        async with lifespan(app):
+            print('SERVING')
+    print('LATER SWEEPS RAN' if staging.await_count == 1 else 'LATER SWEEPS SKIPPED')
+asyncio.run(run())
+"""
+        messages = {'ingest_configs': 'Startup sweep of interrupted ingest settings writes failed',
+                    'retrieval_configs': 'Startup sweep of interrupted retrieval settings writes failed'}
+        for failing, other in (('ingest_configs', 'retrieval_configs'),
+                               ('retrieval_configs', 'ingest_configs')):
+            with self.subTest(failing=failing), tempfile.TemporaryDirectory() as directory:
+                uploads = Path(directory) / 'uploads'
+                leftovers = {}
+                for name in (failing, other):
+                    folder = uploads / name
+                    folder.mkdir(parents=True)
+                    leftovers[name] = folder / '.Kept.json.k1x9_q2z.tmp'
+                    leftovers[name].write_text('{"coll')
+                env = {**os.environ, 'UPLOAD_DIR': str(uploads),
+                       'EXPORTS_DIR': str(Path(directory) / 'exports'),
+                       'SOURCES_DIR': str(Path(directory) / 'sources')}
+                result = subprocess.run([sys.executable, '-c', script, API_DIR, failing],
+                                        capture_output=True, text=True, timeout=120,
+                                        cwd=API_DIR, env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('SERVING', result.stdout, result.stderr)
+                self.assertIn('LATER SWEEPS RAN', result.stdout, result.stderr)
+                self.assertIn(messages[failing], result.stderr)
+                self.assertNotIn(messages[other], result.stderr)
+                self.assertIn('injected settings sweep fault', result.stderr)
+                self.assertTrue(leftovers[failing].exists(), result.stderr)
+                self.assertFalse(leftovers[other].exists(), result.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
@@ -58343,7 +64311,7 @@ class SourceIndexBoundaryTests(unittest.TestCase):
                  patch.object(tuning, "_jobs", {"owned": {}}), \
                  patch.object(tuning.sources, "has_sources", side_effect=AssertionError("sources read")), \
                  patch.object(tuning, "_existing_chunks", return_value=[]), \
-                 patch.object(tuning, "_existing_records", return_value=[]), \
+                 patch.object(tuning, "_record_snapshot", return_value=[]), \
                  patch.object(tuning, "_rebuild", return_value=0), \
                  patch.object(tuning.goldstandard, "mark_stale", return_value=0):
                 tuning._run("owned", "Invalid", operation, {})
@@ -58522,6 +64490,69 @@ class SourceIndexBoundaryTests(unittest.TestCase):
         self.assertEqual((job["status"], job["files_completed"], job["files_failed"],
                           job["chunks_stored"]), ("completed", 1, 0, 1))
 
+    def unreadable(self, collection):
+        """A retained folder with one stored blob and an index that isn't JSON (#52)."""
+        retained = sources.collection_dir(collection)
+        retained.mkdir(parents=True)
+        content = b"stored before the index broke"
+        (retained / hashlib.sha256(content).hexdigest()).write_bytes(content)
+        (retained / "index.json").write_text("{not json")
+        return retained
+
+    def snapshot(self, folder):
+        return {p.name: p.read_bytes() for p in folder.iterdir()}
+
+    def test_tune_options_reports_an_unreadable_index_as_typed_error(self):
+        # #52: an unreadable index read as empty, so the options said chunks-only.
+        from routers import tuning as tuning_router
+        retained = self.unreadable("Unreadable")
+        before = self.snapshot(retained)
+        with patch.object(tuning_router.wc, "collection_exists", new_callable=AsyncMock,
+                          return_value=True):
+            response = asyncio.run(tuning_router.tune_options("Unreadable"))
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(json.loads(response.body)["error"]["code"], "SOURCE_INDEX_INVALID")
+        self.assertEqual(self.snapshot(retained), before)
+
+    def test_export_refuses_an_unreadable_index(self):
+        # #52: export read an unreadable index as empty and shipped chunks-only.
+        retained = self.unreadable("Unreadable")
+        before = self.snapshot(retained)
+        with patch.object(packager, "exports_dir", return_value=self.root), \
+             patch.object(packager, "read_chunks", return_value=iter(())), \
+             patch.object(packager.wc, "_collection_config_sync", return_value={"embedding_model": settings.embed_model}), \
+             patch.object(packager, "_ingest_config", return_value=None), \
+             patch.object(packager.retrieval_config, "resolve", return_value=({}, True)), \
+             patch.object(packager, "_goldstandard_sessions", return_value=[]):
+            with self.assertRaisesRegex(ValueError, "Unreadable retained source index"):
+                packager.build("Unreadable")
+        self.assertFalse(list(self.root.glob("*.tar.gz")))
+        self.assertEqual(self.snapshot(retained), before)
+
+    def test_ingest_keeps_an_unreadable_index_and_retains_nothing(self):
+        # #52: a corrupt index followed by an ingest became an index holding
+        # only the new file. The chunks are stored, the file completes, and the
+        # retained folder is left exactly as it was.
+        retained = self.unreadable("Unreadable")
+        before = self.snapshot(retained)
+        work = self.root / "job"                 # the job removes its own folder when it ends
+        work.mkdir()
+        upload = work / "accepted.txt"
+        upload.write_text("accepted text")
+        job_id = "source-index-unreadable"
+        job = {"status": "queued", "files_total": 1, "files_completed": 0,
+               "files_failed": 0, "chunks_stored": 0, "errors": []}
+        with patch.dict(ingest_pipeline._jobs, {job_id: job}, clear=True), \
+             patch.object(ingest_pipeline, "_parse_file", return_value=("accepted text", [])), \
+             patch.object(ingest_pipeline.wc, "_insert_chunks_sync") as insert, \
+             patch.object(ingest_pipeline.wc, "_source_has_chunks_sync", return_value=False):
+            ingest_pipeline._process_job_sync(job_id, [upload], work,
+                                              "Unreadable", "fixed", 150, 0, 0.85, 0)
+        insert.assert_called_once()
+        self.assertEqual((job["status"], job["files_completed"], job["files_failed"],
+                          job["chunks_stored"]), ("completed", 1, 0, 1))
+        self.assertEqual(self.snapshot(retained), before)
+
     def chunks_file(self, package, *digests):
         """chunks.jsonl with one record per digest (None writes a null link)."""
         records = [{"id": f"00000000-0000-4000-8000-00000000000{i}", "vector": [0.5],
@@ -58564,6 +64595,45 @@ class SourceIndexBoundaryTests(unittest.TestCase):
         packager.verify_digests(pkg, manifest)
         importer._validate_package_sources(pkg, manifest)
 
+    def test_export_writes_null_for_a_name_under_two_digests_with_one_missing(self):
+        # #520: an old index lists doc.txt under two digests and one blob is gone.
+        # The name is still ambiguous, so its chunks and parts link to neither.
+        kept_content, unique_content = b"kept version", b"unique source"
+        kept = hashlib.sha256(kept_content).hexdigest()
+        gone = hashlib.sha256(b"gone version").hexdigest()
+        unique = hashlib.sha256(unique_content).hexdigest()
+        retained = sources.collection_dir("Ambiguous")
+        retained.mkdir(parents=True)
+        (retained / kept).write_bytes(kept_content)
+        (retained / unique).write_bytes(unique_content)
+        (retained / "index.json").write_text(json.dumps({
+            "version": 1, "documents": {
+                kept: {"filenames": ["doc.txt"]},
+                gone: {"filenames": ["doc.txt"]},
+                unique: {"filenames": ["unique.txt"]},
+            }}))
+        stored = [Mock(uuid=f"00000000-0000-4000-8000-00000000000{i}", vector=[0.5],
+                       properties={"content": f"chunk {i}", "source_file": name})
+                  for i, name in enumerate(("doc.txt", "doc.txt (part 2)", "unique.txt"))]
+        backend = Mock()
+        backend.collections.get.return_value.iterator.return_value = iter(stored)
+        with patch.object(packager, "exports_dir", return_value=self.root), \
+             patch.object(packager.wc, "get_client", return_value=backend), \
+             patch.object(packager.wc, "_collection_config_sync", return_value={"embedding_model": settings.embed_model}), \
+             patch.object(packager.wc, "_meta_sync", return_value={}), \
+             patch.object(packager, "_ingest_config", return_value=None), \
+             patch.object(packager, "_export_retrieval_settings", return_value=({}, True)), \
+             patch.object(packager, "_goldstandard_sessions", return_value=[]):
+            result = packager.build("Ambiguous")
+        opened = self.root / "ambiguous"
+        opened.mkdir()
+        pkg, manifest = packager.open_package(self.root / result["filename"], opened)
+        links = [r["source_sha256"] for r in packager.iter_chunks_file(pkg)]
+        self.assertEqual(links, [None, None, unique])
+        self.assertEqual({p.name for p in (pkg / "sources").iterdir()}, {"index.json", kept, unique})
+        packager.verify_digests(pkg, manifest)
+        importer._validate_package_sources(pkg, manifest)
+
     def test_import_refuses_a_chunk_naming_a_source_not_in_the_package(self):
         content = b"retained source"
         digest = hashlib.sha256(content).hexdigest()
@@ -58586,6 +64656,23 @@ class SourceIndexBoundaryTests(unittest.TestCase):
                     importer._validate_package_sources(package, {"fidelity": fidelity})
                 self.assertEqual(raised.exception.code, "PACKAGE_CORRUPT")
                 self.assertEqual(raised.exception.detail, {"file": "chunks.jsonl", "line": line})
+
+    def test_chunk_source_check_refuses_invalid_json_and_skips_blank_lines(self):
+        # Reviewer (#509): check 3a's new parse names the bad line; blank lines and
+        # non-object records are left to the insert-time checks.
+        content = b"retained source"
+        digest = hashlib.sha256(content).hexdigest()
+        (self.package / "sources" / digest).write_bytes(content)
+        (self.package / "sources" / "index.json").write_text(json.dumps(self.index(digest)))
+        good = json.dumps({"id": "00000000-0000-4000-8000-000000000000", "vector": [0.5],
+                           "properties": {"content": "c"}, "source_sha256": digest})
+        (self.package / "chunks.jsonl").write_text(good + "\n\n[1, 2]\n" + good + "\n")
+        importer._validate_package_sources(self.package, {"fidelity": "with-sources"})
+        (self.package / "chunks.jsonl").write_text(good + "\n\n{not json\n")
+        with self.assertRaises(PackageError) as raised:
+            importer._validate_package_sources(self.package, {"fidelity": "with-sources"})
+        self.assertEqual(raised.exception.code, "PACKAGE_CORRUPT")
+        self.assertEqual(raised.exception.detail, {"file": "chunks.jsonl", "line": 3})
 
     def test_unresolvable_chunk_source_fails_before_embedding_or_live_work(self):
         content = b"retained source"
@@ -58610,6 +64697,40 @@ class SourceIndexBoundaryTests(unittest.TestCase):
         check_embedding.assert_not_called()
         models.assert_not_called()
         backend.assert_not_called()
+
+    def test_chunk_source_check_and_ingest_settings_check_coexist(self):
+        # Reviewer (#509 with #510): check 3a runs first; once it passes, the
+        # ingest-settings preflight still refuses malformed settings before models
+        # or any backend call, and a package failing both names chunks.jsonl.
+        content = b"retained source"
+        digest = hashlib.sha256(content).hexdigest()
+        (self.package / "sources" / digest).write_bytes(content)
+        (self.package / "sources" / "index.json").write_text(json.dumps(self.index(digest)))
+        (self.package / "ingest_config.json").write_text('{"chunk_size": "invalid"}')
+        manifest = {"fidelity": "with-sources", "files": {},
+                    "collection": {"name": "Coexist"}}
+        (self.package / "manifest.json").write_text(json.dumps(manifest))
+        absent = hashlib.sha256(b"elsewhere").hexdigest()
+        cases = (((digest, None), {"file": "ingest_config.json"}),
+                 ((digest, absent), {"file": "chunks.jsonl", "line": 2}))
+        for links, detail in cases:
+            with self.subTest(links=links):
+                self.chunks_file(self.package, *links)
+                job = {"status": "queued"}
+                with patch.object(settings, "upload_dir", str(self.root)), \
+                     patch.object(importer, "_jobs", {"owned": job}), \
+                     patch.object(importer, "_active", {"owned.tar.gz"}), \
+                     patch.object(packager, "exports_dir", return_value=self.root), \
+                     patch.object(packager, "open_package", return_value=(self.package, manifest)), \
+                     patch.object(importer, "_check_embedding"), \
+                     patch.object(importer, "_ensure_models") as models, \
+                     patch.object(importer.wc, "get_client") as backend:
+                    importer._run("owned", "owned.tar.gz", "replace")
+                self.assertEqual(job["status"], "failed")
+                self.assertEqual(job["error_code"], "PACKAGE_CORRUPT")
+                self.assertEqual(job["error_detail"], detail)
+                models.assert_not_called()
+                backend.assert_not_called()
 
 
 class ManifestFilesBoundaryTests(unittest.TestCase):
@@ -59106,6 +65227,25 @@ class RetrievalImportTests(unittest.TestCase):
         self.assertEqual(self.exported, ['embed:v1'])
         self.assertEqual(manifest['bundled_models'], ['embed:v1'])
 
+    def test_a_name_with_no_path_in_the_store_is_compared_as_written(self):
+        # `user/m` has no folder in the store (split_ref refuses it), so it is
+        # compared by its exact string: named twice it is tried once, named once
+        # it warns and the other model is still bundled whole (#494).
+        for llm in ('user/m', 'chat:v2'):
+            with self.subTest(llm=llm):
+                for leftover in self.exports.iterdir():
+                    leftover.unlink()
+                result, manifest = self.build_with_models(
+                    {'user/m'}, embed_model='user/m', llm_model=llm)
+                pkg, _ = self.extracted(result)
+                self.assertEqual(self.exported, ['user/m'] if llm == 'user/m' else ['user/m', 'chat:v2'])
+                failed = [w for w in manifest['warnings'] if 'could not be bundled' in w]
+                self.assertEqual(len(failed), 1, failed)
+                self.assertTrue(failed[0].startswith("model 'user/m' could not be bundled"))
+                expected = [] if llm == 'user/m' else ['chat:v2']
+                self.assertEqual(manifest['bundled_models'], expected)
+                self.assertEqual(model_bundle.bundled_models(pkg), expected)
+
     def test_a_model_named_with_and_without_its_tag_is_one_model(self):
         # `embed` and `embed:latest` share models/embed/latest/; a second copy
         # failing used to delete the first's files while the manifest kept
@@ -59302,6 +65442,9 @@ class ModelTagFolderTests(unittest.TestCase):
             self.stack.enter_context(patch.object(settings, key, str(value)))
         self.stack.enter_context(patch.object(retrieval_config, '_DIR', None))
         self.stack.enter_context(patch.object(importer, '_log'))
+        # Contained-mode bundling and install: suite 05 runs this file in the API
+        # container, which has RAG_EXTERNAL_OLLAMA=true in an external-Ollama run (#981).
+        self.stack.enter_context(patch.object(settings, 'rag_external_ollama', False))
         self.manifests = {model: self.put_model(model) for model in ('foo:a', 'foo:b', 'bar:x')}
 
     def put_model(self, model):
@@ -59401,14 +65544,14 @@ class ModelTagFolderTests(unittest.TestCase):
         notes = self.ensure(pkg, manifest, 'foo:a', 'bar:y')
         self.assertEqual(self.installed('foo:a'), self.manifests['foo:a'])
         self.assertIsNone(self.installed('bar:y'))  # develop: bar:x's
-        self.assertIn("model 'bar' is absent and not bundled; queries will fail until it is pulled", notes)
+        self.assertIn("model 'bar:y' is absent and not bundled; queries will fail until it is pulled", notes)
         self.assertEqual(manifest['bundled_models'], ['bar:x', 'foo:a'])
 
     def test_an_old_package_folder_installs_for_the_one_tag_its_manifest_names(self):
         pkg, manifest = self.legacy_package('foo:a', ('foo:a', 'bar:x'))
         notes = self.ensure(pkg, manifest, 'foo:a', 'bar:x')
         self.assertEqual(self.installed('foo:a'), self.manifests['foo:a'])
-        self.assertIn("model 'bar' is absent and not bundled; queries will fail until it is pulled", notes)
+        self.assertIn("model 'bar:x' is absent and not bundled; queries will fail until it is pulled", notes)
         self.assertEqual(model_bundle.bundled_models(pkg, manifest), ['foo:a'])
 
     def test_an_old_package_folder_shared_by_two_tags_counts_as_not_bundled(self):
@@ -59426,10 +65569,80 @@ class ModelTagFolderTests(unittest.TestCase):
         pkg, manifest = self.legacy_package('bar:x', ('foo:a', 'bar:x'))
         shutil.copytree(self.store / 'models', self.target / 'models', dirs_exist_ok=True)  # foo:a present
         notes = self.ensure(pkg, manifest, 'foo:a', 'bar:y')
-        self.assertIn("model 'foo' already present; left untouched", notes)
+        self.assertIn("model 'foo:a' already present; left untouched", notes)
         self.assertIsNone(self.installed('bar:y'))  # develop: bar:x's
-        self.assertIn("model 'bar' is absent and not bundled; queries will fail until it is pulled", notes)
+        self.assertIn("model 'bar:y' is absent and not bundled; queries will fail until it is pulled", notes)
         self.assertEqual(model_bundle.bundled_models(pkg, manifest), ['bar:x'])
+
+    # Reviewer additions (PR #496 testing review).
+    def test_the_embedding_model_under_another_tag_is_refused_as_missing(self):
+        pkg, manifest = self.export('foo:a', 'bar:x')
+        with self.assertRaises(packager.PackageError) as caught:
+            self.ensure(pkg, manifest, 'foo:b', 'bar:x')
+        self.assertEqual(caught.exception.code, 'EMBEDDING_MODEL_MISSING')
+        self.assertIn('does not bundle it', str(caught.exception))
+        self.assertEqual(caught.exception.detail['bundled'], ['bar:x', 'foo:a'])
+        self.assertEqual(caught.exception.detail['package_model'], 'foo:a')
+        self.assertIsNone(self.installed('foo:b'))
+        self.assertIsNone(self.installed('foo:a'))
+
+    def test_an_untagged_model_is_bundled_and_installed_as_latest(self):
+        self.manifests['baz:latest'] = self.put_model('baz:latest')
+        pkg, manifest = self.export('baz', 'foo:b')
+        self.assertEqual(manifest['bundled_models'], ['baz:latest', 'foo:b'])
+        self.assertIn('models/baz/latest/manifest.json', manifest['files'])
+        notes = self.ensure(pkg, manifest, 'baz', 'foo:b')
+        self.assertEqual(self.installed('baz:latest'), self.manifests['baz:latest'])
+        self.assertEqual(self.installed('foo:b'), self.manifests['foo:b'])
+        self.assertEqual(sum('installed from the package' in note for note in notes), 2, notes)
+
+    def test_an_old_package_folder_named_without_a_tag_installs_as_latest(self):
+        self.manifests['baz:latest'] = self.put_model('baz:latest')
+        pkg, manifest = self.legacy_package('baz:latest', ('baz', 'bar:x'))
+        self.assertEqual(model_bundle.bundled_models(pkg, manifest), ['baz:latest'])
+        notes = self.ensure(pkg, manifest, 'baz:latest', 'bar:x')
+        self.assertEqual(self.installed('baz:latest'), self.manifests['baz:latest'])
+        self.assertIn("model 'bar:x' is absent and not bundled; queries will fail until it is pulled", notes)
+
+    def test_an_old_package_folder_without_a_package_manifest_is_not_bundled(self):
+        pkg, _ = self.legacy_package('foo:a', ('foo:a', 'bar:x'))
+        self.assertEqual(model_bundle.bundled_models(pkg), [])
+        self.assertIsNone(model_bundle.bundled_source(pkg, 'foo:a'))
+        with self.assertRaises(FileNotFoundError):
+            with patch.object(settings, 'ollama_models_dir', str(self.target)):
+                model_bundle.install_model(pkg, 'foo:a')
+        self.assertIsNone(self.installed('foo:a'))
+
+    def test_every_message_names_the_model_by_name_and_tag(self):
+        # Every _ensure_models message names name:tag, so a configured foo:b
+        # suggests `ollama pull foo:b`, never foo (foo:latest); `detail` keeps
+        # the bare name (maintainer decision, 2026-11-25, #498).
+        def damage(model):
+            digest = json.loads(self.manifests[model])['layers'][0]['digest']
+            (self.target / 'models' / 'blobs' / digest.replace(':', '-')).write_bytes(b'changed')
+
+        pkg, manifest = self.export('foo:a', 'bar:x')
+        with self.assertRaises(packager.PackageError) as caught:
+            self.ensure(pkg, manifest, 'foo:b', 'bar:x')
+        self.assertEqual(caught.exception.code, 'EMBEDDING_MODEL_MISSING')
+        self.assertIn("embedding model 'foo:b'", str(caught.exception))
+        self.assertIn('ollama pull foo:b`', str(caught.exception))
+        self.assertEqual(caught.exception.detail['model'], 'foo')
+
+        shutil.copytree(self.store / 'models', self.target / 'models', dirs_exist_ok=True)
+        damage('foo:b')
+        with self.assertRaises(packager.PackageError) as caught:
+            self.ensure(pkg, manifest, 'foo:b', 'bar:x')
+        self.assertEqual(caught.exception.code, 'MODEL_INTEGRITY_FAILED')
+        self.assertIn("embedding model 'foo:b'", str(caught.exception))
+        self.assertIn('ollama pull foo:b`', str(caught.exception))
+        self.assertEqual(caught.exception.detail, {'model': 'foo'})
+
+        damage('bar:x')
+        notes = self.ensure(pkg, manifest, 'foo:a', 'bar:x')
+        self.assertIn("model 'foo:a' already present; left untouched", notes)
+        self.assertIn("model 'bar:x' is installed but its files don't match their checksums; "
+                      "restore or re-pull it before querying", notes)
 
 
 # Ingest settings in a package (#510): the save contract, except that chunk_size and
@@ -59570,6 +65783,136 @@ class IngestImportTests(unittest.TestCase):
         self.assertEqual(ingest_config.load('Renamed'), {**validated, 'collection': 'Renamed'})
         self.assertEqual(validated['collection'], 'Corpus')
         self.assertEqual(validated['chunk_size'], 800)
+
+    def test_legacy_bound_edges_and_non_overlap_strategies_are_accepted(self):
+        # Reviewer (#510): the pre-#53 edges, chunk_size 1 and min_chunk_size 0, and
+        # chunk_overlap >= chunk_size for strategies the overlap rule doesn't cover.
+        for data in [{'chunking_strategy': 'fixed', 'chunk_size': 1, 'chunk_overlap': 0,
+                      'min_chunk_size': 0},
+                     {'chunking_strategy': 'semantic', 'chunk_size': 100, 'chunk_overlap': 200,
+                      'similarity_threshold': 0, 'min_chunk_size': 0},
+                     {'chunking_strategy': 'fixed', 'chunk_size': 50, 'chunk_overlap': 50,
+                      'similarity_threshold': 1}]:
+            with self.subTest(data=data):
+                validated = ingest_config.validate(data, 'Corpus')
+                for key, value in data.items():
+                    self.assertEqual(validated[key], value)
+        for data in [{'chunk_size': 1}, {'chunk_size': '0'}, {'min_chunk_size': '-1'}]:
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                ingest_config.validate(data, 'Corpus')
+
+    def test_symlinked_ingest_settings_are_refused(self):
+        # Reviewer (#510): the is_symlink branch of check 4c.
+        target = self.root / 'outside.json'
+        target.write_text('{}')
+        (self.pkg / 'ingest_config.json').symlink_to(target)
+        with self.assertRaises(packager.PackageError) as caught:
+            importer._read_ingest_config(self.pkg, 'Corpus')
+        self.assertEqual(caught.exception.code, 'PACKAGE_CORRUPT')
+        self.assertEqual(caught.exception.detail, {'file': 'ingest_config.json'})
+
+    def test_retrieval_settings_are_checked_before_ingest_settings(self):
+        # Reviewer (#510): check 4c runs after 4b, so 4b's refusal is the one reported.
+        (self.pkg / 'retrieval_config.json').write_text('{')
+        self.archive('{')
+        with patch.object(importer, '_ensure_models') as models, \
+             patch.object(importer, '_build') as build:
+            importer._jobs['test'] = {'status': 'queued'}
+            importer._run('test', 'fixture.tar.gz', 'abort')
+        result = importer._jobs['test']
+        self.assertEqual(result['status'], 'failed', result)
+        self.assertEqual(result['error_detail'], {'file': 'retrieval_config.json'}, result)
+        models.assert_not_called()
+        build.assert_not_called()
+
+    # Export (#515): saved settings are checked as import check 4c does, before any
+    # chunk is read, so a package never holds settings its import would refuse.
+    def export(self):
+        with patch.object(packager, 'read_chunks', return_value=[]) as chunks, \
+             patch.object(packager.wc, '_collection_config_sync',
+                          return_value={'embedding_model': settings.embed_model}) as collection, \
+             patch.object(packager, '_goldstandard_sessions', return_value=[]), \
+             patch.object(packager.sources, 'load_index', return_value={'documents': {}}), \
+             patch.object(packager.wc, '_meta_sync', return_value={'version': 'test'}):
+            try:
+                return packager.build('Corpus'), chunks, collection
+            except ValueError as exc:
+                exc.mocks = (chunks, collection)
+                raise
+
+    def packaged(self, filename):
+        with tarfile.open(self.exports / filename) as archive:
+            archive.extractall(self.root / 'extracted', filter='data')
+        return next((self.root / 'extracted').iterdir())
+
+    def test_export_refuses_invalid_saved_ingest_settings(self):
+        saved = ingest_config._path('Corpus')
+        for value in INVALID_INGEST:
+            if value is None:   # None is no saved settings, not invalid ones.
+                continue
+            with self.subTest(value=value):
+                saved.write_text(json.dumps(value))
+                before = saved.read_bytes()
+                with self.assertRaises(ValueError) as caught:
+                    self.export()
+                message = str(caught.exception)
+                self.assertIn("'Corpus'", message)
+                self.assertIn('Chunking Configuration page', message)
+                if not isinstance(value, dict):
+                    self.assertIn('not a JSON object', message)
+                elif {'chunk_size', 'chunk_overlap'} <= value.keys():   # the overlap rule names no field
+                    self.assertIn('chunk_overlap must be smaller', message)
+                else:
+                    self.assertIn(next(iter(value)), message)
+                for mock in caught.exception.mocks:   # refused before any chunk is read
+                    mock.assert_not_called()
+                self.assertEqual(list(self.exports.iterdir()), [])
+                self.assertEqual(saved.read_bytes(), before)
+
+    def test_export_packages_valid_saved_ingest_settings_as_validated(self):
+        cases = [
+            # Saved before the #53 bounds: exported as it is, never clamped.
+            ({'chunking_strategy': 'fixed', 'chunk_size': 20, 'chunk_overlap': 10,
+              'similarity_threshold': None, 'min_chunk_size': 8000},
+             {'chunking_strategy': 'fixed', 'chunk_size': 20, 'chunk_overlap': 10,
+              'similarity_threshold': None, 'min_chunk_size': 8000}),
+            ({}, dict(ingest_config.DEFAULTS)),
+            ({'collection': 'OldName', 'is_default': True, 'legacy_field': 'ignored',
+              'chunking_strategy': 'fixed', 'chunk_size': '150', 'chunk_overlap': '20',
+              'min_chunk_size': '40'},
+             {**ingest_config.DEFAULTS, 'chunking_strategy': 'fixed', 'chunk_size': 150,
+              'chunk_overlap': 20, 'min_chunk_size': 40}),
+        ]
+        saved = ingest_config._path('Corpus')
+        for data, expected in cases:
+            with self.subTest(data=data):
+                saved.write_text(json.dumps(data))
+                before = saved.read_bytes()
+                result, _, _ = self.export()
+                pkg = self.packaged(result['filename'])
+                packaged = json.loads((pkg / 'ingest_config.json').read_text())
+                self.assertEqual(packaged, {'collection': 'Corpus', **expected})
+                self.assertEqual(importer._read_ingest_config(pkg, 'Corpus'), packaged)
+                manifest = json.loads((pkg / 'manifest.json').read_text())
+                self.assertEqual(manifest['chunking'], {
+                    'strategy': expected['chunking_strategy'],
+                    'chunk_size': expected['chunk_size'],
+                    'chunk_overlap': expected['chunk_overlap']})
+                self.assertEqual(saved.read_bytes(), before)
+                shutil.rmtree(self.root / 'extracted')
+                for leftover in self.exports.iterdir():
+                    leftover.unlink()
+
+    def test_export_leaves_out_unreadable_saved_ingest_settings(self):
+        ingest_config._path('Corpus').write_text('{')
+        result, _, _ = self.export()
+        self.assertFalse((self.packaged(result['filename']) / 'ingest_config.json').exists())
+
+    def test_export_leaves_out_saved_ingest_settings_that_cannot_be_read(self):
+        # Reviewer (#515): a saved path that can't be read counts as no settings too.
+        ingest_config._path('Corpus').mkdir()
+        result, _, _ = self.export()
+        self.assertFalse((self.packaged(result['filename']) / 'ingest_config.json').exists())
 
 
 if __name__ == '__main__':
@@ -60210,6 +66553,8 @@ async function startAndPoll(page, half) {
   await release(page, HALVES[half].start, HALVES[half].started, 'POST');
   await pending(page, HALVES[half].poll);
 }
+// What the export panel shows while its job waits `queued` for the collection's writer guard (#520).
+const QUEUED_EXPORT = 'Queued: waiting for another job on this collection to finish.';
 const retrying = half => `Could not check ${HALVES[half].progress}, retrying: ${DOWN}`;
 const stopped = half => `Stopped checking ${HALVES[half].progress} after 30 failed attempts; the ${half} may still be running. Last error: ${DOWN}`;
 
@@ -60282,6 +66627,15 @@ async function runTransferPageTests(browser, base, reporter) {
     await release(page, HALVES.export.start, HALVES.export.started, 'POST');
     await sleep(400);
     assert.equal(await count(page, HALVES.export.poll), 0, 'a poll was sent after the page was left');
+  }]);
+  cases.push(['export: a queued export says it is waiting, not writing, until it runs (#520)', async page => {
+    await startAndPoll(page, 'export');
+    await release(page, HALVES.export.poll, exportJob('queued', { chunks_written: 0 }));
+    await waitText(page, QUEUED_EXPORT);
+    await waitText(page, 'Writing…', true);
+    await release(page, HALVES.export.poll, exportJob('running'));
+    await waitText(page, 'Writing… 1 chunks so far.');
+    await waitText(page, QUEUED_EXPORT, true);
   }]);
   for (const [status, code, msg] of [[409, 'SOURCE_INDEX_INVALID', 'Retained source index is invalid.'],
                                      [503, 'SERVICE_UNAVAILABLE', 'Synthetic tune options failure.'],
@@ -60440,6 +66794,49 @@ async function runTransferPageTests(browser, base, reporter) {
     await pending(page, '/api/import', 'POST');
     assert.deepEqual(await sentBody(page, '/api/import'), { filename: KEYED, on_conflict: 'abort', key: keyText });
     assert.ok(!(await text(page)).includes('AGE-SECRET-KEY'), 'the key is shown as text');
+  }, { hold: ['GET /api/packages'] }]);
+  cases.push(['import encryption: a key file read that ends after another package was chosen is dropped (#860)', async page => {
+    // The #860 fix was already in develop when this case was added, so it
+    // passes without new code: it guards that fix, through the held-read
+    // harness below (#864), rather than testing a new one.
+    // A second package encrypted with its own key, so the key file input stays
+    // shown when the selection moves to it.
+    const OTHER = 'ragpkg-vfytransfera-20261021-0000-dddd2222.tar.gz.age';
+    await release(page, '/api/packages', json(200, { packages: [...packagesBody.packages, keyedPackage, { ...keyedPackage, filename: OTHER }] }));
+    await page.waitForFunction(n => [...document.querySelectorAll('option')].some(o => o.value === n), { timeout: 5000 }, OTHER);
+    // The page's file reads are held until the case releases them (#864), so
+    // "the read ends after another package was chosen" is true by construction.
+    await page.evaluate(() => {
+      const read = Blob.prototype.text;
+      window.heldReads = [];
+      Blob.prototype.text = function () { return new Promise(resolve => window.heldReads.push(() => resolve(read.call(this)))); };
+    });
+    const chooseKeyFile = () => page.evaluate(() => {
+      const input = document.querySelector('input[type=file]');
+      const files = new DataTransfer();
+      files.items.add(new File(['# public key: age1vfy\nAGE-SECRET-KEY-1VFYNOTAREALKEY\n'], 'vfy.key'));
+      input.files = files.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const heldReads = n => page.waitForFunction(k => window.heldReads.length === k, { timeout: 5000 }, n);
+    const releaseRead = () => page.evaluate(() => window.heldReads.shift()());
+    const selected = name => page.waitForFunction(n => [...document.querySelectorAll('select')].some(s => s.value === n), { timeout: 5000 }, name);
+    await selectPackage(page, KEYED);
+    await waitText(page, 'This package is encrypted with its own key.');
+    await chooseKeyFile();
+    await heldReads(1);
+    await selectPackage(page, OTHER);
+    await selected(OTHER);
+    await releaseRead();
+    await sleep(300);
+    assert.ok(!(await text(page)).includes('Chosen: vfy.key.'), 'a key file read for the previous package was kept');
+    assert.deepEqual(await button(page, 'import'), { label: 'Import', disabled: true }, 'Import enabled with the previous package\'s key');
+    // The held read does reach the page: the same file chosen for this package is kept.
+    await chooseKeyFile();
+    await heldReads(1);
+    await releaseRead();
+    await waitText(page, 'Chosen: vfy.key.');
+    await expectButton(page, 'import', false);
   }, { hold: ['GET /api/packages'] }]);
   cases.push(['import encryption: an encrypted package is labelled, asks for its passphrase and sends it; a plain one sends none (#27)', async page => {
     const label = await page.evaluate(n => [...document.querySelectorAll('option')].find(o => o.value === n)?.textContent || '', SEALED);
@@ -63667,6 +70064,121 @@ if __name__ == '__main__':
     sys.exit(run(*sys.argv[1:]))
 ```
 
+### scripts/verify/ingest_settings_export.py
+
+```python
+"""Live E52 acceptance: invalid saved ingest settings fail the export (#515, #919).
+
+Writes the collection's saved ingest settings file directly in the API
+container, as an older API or a hand edit could leave it (the API's own save
+refuses these values), then checks through the real export job that each
+invalid file fails the export with an error naming the collection, the failing
+field and the Chunking Configuration page, that no package is published, and
+that the refused export leaves the saved file as it was written (#932). The
+collection's saved settings file is restored on exit.
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import urllib.request
+
+# The suite's session (#25); found beside this file however the file is loaded.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import auth_headers  # noqa: E402
+
+# Each invalid saved file and what its error must name: JSON that isn't an
+# object, a field of the wrong type and an invalid value, as E52 lists them.
+CASES = [([], 'not a JSON object'),
+         ({'chunk_size': 'invalid'}, 'chunk_size'),
+         ({'chunk_size': 0}, 'chunk_size')]
+
+READ = ('import json, sys\n'
+        'from services import ingest_config\n'
+        'p = ingest_config._path(sys.argv[1])\n'
+        'print(json.dumps(p.read_text() if p.exists() else None))\n')
+WRITE = ('import sys\n'
+         'from services import ingest_config\n'
+         'ingest_config._path(sys.argv[1]).write_text(sys.argv[2])\n')
+REMOVE = ('import sys\n'
+          'from services import ingest_config\n'
+          'ingest_config._path(sys.argv[1]).unlink(missing_ok=True)\n')
+
+
+def run(api, collection, exports, repo_root):
+    exports = Path(exports)
+    failures = []
+
+    def request(path, body=None):
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(api.rstrip('/') + path, data=data,
+                                     headers={'Content-Type': 'application/json', **auth_headers.headers()})
+        with urllib.request.urlopen(req, timeout=60) as response:
+            return json.load(response)
+
+    def wait(path, timeout=900):
+        deadline = time.monotonic() + timeout
+        while True:
+            job = request(path)
+            if job['status'] in ('failed', 'completed'):
+                return job
+            if time.monotonic() >= deadline:
+                raise AssertionError(f'{path} timed out: {job}')
+            time.sleep(0.5)
+
+    def in_api(code, *args):
+        """Runs `code` in the API container, where the saved settings live."""
+        return subprocess.run(['docker', 'compose', 'exec', '-T', 'api', 'python', '-c', code,
+                               collection, *args], cwd=repo_root, check=True,
+                              capture_output=True, text=True).stdout
+
+    def expect(name, ok, detail=''):
+        print(('PASS ' if ok else 'FAIL ') + name + ('' if ok else f'  -- {detail}'))
+        if not ok:
+            failures.append(name)
+
+    def listing():
+        return sorted(p.name for p in exports.iterdir())
+
+    def saved_file():
+        """The saved settings file's text, or None when there is none."""
+        return json.loads(in_api(READ).strip().splitlines()[-1])
+
+    saved = saved_file()
+    try:
+        for value, needle in CASES:
+            # Bypasses the save contract, which refuses these values.
+            in_api(WRITE, json.dumps(value))
+            written = saved_file()
+            before = listing()
+            job = wait('/export/job/' + request('/export', {'collection': collection, 'encryption': 'none',
+                                                            'include_models': False})['job_id'])
+            error = job.get('error') or ''
+            expect(f'invalid saved ingest settings {value!r}: export fails', job['status'] == 'failed', job)
+            expect(f'invalid saved ingest settings {value!r}: the error names the collection, '
+                   f'{needle!r} and the Chunking Configuration page',
+                   f"'{collection}'" in error and needle in error
+                   and 'Chunking Configuration page' in error, error)
+            expect(f'invalid saved ingest settings {value!r}: no package or staging is left',
+                   listing() == before, sorted(set(listing()) ^ set(before)))
+            after = saved_file()
+            expect(f'invalid saved ingest settings {value!r}: the saved settings file is unchanged',
+                   after == written, {'written': written, 'after': after})
+    finally:
+        if saved is None:
+            in_api(REMOVE)
+        else:
+            in_api(WRITE, saved)
+    print(f'{len(failures)} invalid saved ingest settings check(s) failed')
+    return 1 if failures else 0
+
+
+if __name__ == '__main__':
+    sys.exit(run(*sys.argv[1:]))
+```
+
 ### scripts/verify/llm_sanity.py
 
 ```python
@@ -63778,7 +70290,7 @@ class Config:
     endpoint: str = field(default="", repr=False)
     headers: dict = field(default_factory=dict, repr=False)
     service: str = "rag-api"
-    version: str = "1.3.1"
+    version: str = "1.4.0"
     environment: str = "development"
     traces: bool = True
     logs: bool = True
@@ -63879,7 +70391,7 @@ class Config:
         if batch > queue:
             raise TelemetryConfigError("RAG_OTEL_BATCH_SIZE exceeds RAG_OTEL_QUEUE_SIZE")
         return cls(True, endpoint.rstrip("/"), headers,
-                   identifier("SERVICE_NAME", "rag-api"), identifier("SERVICE_VERSION", "1.3.1"),
+                   identifier("SERVICE_NAME", "rag-api"), identifier("SERVICE_VERSION", "1.4.0"),
                    identifier("ENVIRONMENT", "development"),
                    boolean("TRACES", True), boolean("LOGS", True), boolean("METRICS", True),
                    number("SAMPLE_RATIO", 1, 0, 1, False), queue, batch,
@@ -63905,6 +70417,7 @@ SPAN_NAMES |= ROUTES | frozenset(("rag.request", "rag.reformulate", "rag.retriev
     "rag.parse", "rag.chunk", "rag.store", "rag.retain", "rag.package", "rag.validate",
     "rag.rebuild", "rag.pair", "rag.regenerate", "rag.failure_report",
     "ollama.chat", "ollama.embed", "ollama.models", "ollama.health",
+    "ollama.version", "ollama.ps",
     "weaviate.connect", "weaviate.health", "weaviate.create", "weaviate.delete",
     "weaviate.exists", "weaviate.list", "weaviate.meta", "weaviate.config",
     "weaviate.aggregate", "weaviate.query", "weaviate.iterate", "weaviate.batch"))
@@ -65148,7 +71661,7 @@ class TelemetryTests(unittest.TestCase):
                 self.assertNotIn(SECRET.encode(), body)
             traces = ExportTraceServiceRequest.FromString(by_path['/v1/traces'])
             resource = {a.key: a.value.string_value for a in traces.resource_spans[0].resource.attributes}
-            self.assertEqual(resource, {'service.name':'rag-api', 'service.version':'1.3.1', 'deployment.environment.name':'development'})
+            self.assertEqual(resource, {'service.name':'rag-api', 'service.version':'1.4.0', 'deployment.environment.name':'development'})
             span = traces.resource_spans[0].scope_spans[0].spans[0]
             self.assertEqual(span.name, 'rag.operation')
             self.assertFalse(span.events);self.assertFalse(span.links);self.assertFalse(span.status.message)
@@ -65238,7 +71751,7 @@ class TelemetryTests(unittest.TestCase):
                 processor = runtime._providers[0]._multi_log_record_processor._log_record_processors[0]._batch_processor
                 self.assertEqual(len(processor._queue), 2)
                 for queued in processor._queue:
-                    self.assertEqual(dict(queued.resource.attributes), {'service.name':'rag-api', 'service.version':'1.3.1', 'deployment.environment.name':'development'})
+                    self.assertEqual(dict(queued.resource.attributes), {'service.name':'rag-api', 'service.version':'1.4.0', 'deployment.environment.name':'development'})
                     self.assertFalse(queued.resource.schema_url)
                     self.assertEqual(queued.instrumentation_scope.name, 'rag.telemetry')
                     self.assertFalse(queued.instrumentation_scope.version)
@@ -65599,6 +72112,8 @@ class TelemetryTests(unittest.TestCase):
                                                                      recover=lambda:(order.append('recover') or [])),
                                     # The export package sweep (#677), a task cancelled at shutdown.
                                     package_retention=SimpleNamespace(sweeper=lambda:asyncio.sleep(3600)),
+                                    # The start-up model check (#673), a task cancelled at shutdown.
+                                    ollama_startup=SimpleNamespace(log_missing_models=lambda:asyncio.sleep(3600)),
                                     audit=SimpleNamespace(record=lambda *args,**kwargs:order.append('audit'),
                                                           login_flusher=lambda:asyncio.sleep(3600),
                                                           flush_logins=lambda:order.append('flush')))
@@ -68561,7 +75076,8 @@ class Offline(unittest.TestCase):
 
 class Installer(unittest.TestCase):
     def test_default_and_optional_commands_and_missing_payload(self):
-        for mode in ('default', 'optional', 'containerd', 'wrong-loaded', 'missing'):
+        # telemetry-timeout: 5 of 6 services run on every poll; slow-start: 4, 5, then 6.
+        for mode in ('default', 'optional', 'containerd', 'wrong-loaded', 'missing', 'telemetry-timeout', 'slow-start'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
                 for sub in ('scripts', 'telemetry', 'offline', 'bin'):
@@ -68575,7 +75091,7 @@ class Installer(unittest.TestCase):
                 (root/'telemetry/image.json').write_text(json.dumps({'config_ids':{'arm64':identity}}))
                 (root/'offline/images.tar.gz').touch()
                 (root/'offline/ollama_models.tar.gz').touch()
-                if mode in ('optional', 'containerd', 'wrong-loaded'):
+                if mode in ('optional', 'containerd', 'wrong-loaded', 'telemetry-timeout', 'slow-start'):
                     target = root/'offline/collector.tar'
                     archive(target, config, layer)
                     (root/'offline/collector.json').write_text(json.dumps({'architecture':'arm64',
@@ -68601,11 +75117,20 @@ elif a[:2]==['image','save']:
    data=b'wrong'; item=tarfile.TarInfo('config'); item.size=len(data)
    tar.addfile(item,io.BytesIO(data))
 elif a[:2]==['compose','ps'] and '--services' in a:
- for i in range(int(os.environ['TEST_COUNT'])): print('service'+str(i))
+ with open(os.environ['TEST_LOG']) as f: polls=sum(1 for x in f if json.loads(x)[:2]==['compose','ps'] and '--services' in json.loads(x))
+ counts=os.environ['TEST_COUNT'].split(',')
+ for i in range(int(counts[min(polls,len(counts))-1])): print('service'+str(i))
 """)
                 stub.chmod(0o755)
+                sleep = root/'bin/sleep'
+                sleep.write_text(r"""#!/usr/bin/env python3
+import json,os,sys
+with open(os.environ['TEST_LOG'],'a') as f: f.write(json.dumps(['sleep']+sys.argv[1:])+'\n')
+""")
+                sleep.chmod(0o755)
                 env = {**os.environ, 'PATH':str(root/'bin')+os.pathsep+os.environ['PATH'],
-                       'TEST_LOG':str(root/'calls'), 'TEST_ID':identity if mode=='optional' else 'sha256:'+'b'*64, 'TEST_CONFIG':identity, 'TEST_MODE':mode, 'TEST_COUNT':'5' if mode=='default' else '6'}
+                       'TEST_LOG':str(root/'calls'), 'TEST_ID':identity if mode in ('optional', 'telemetry-timeout', 'slow-start') else 'sha256:'+'b'*64, 'TEST_CONFIG':identity, 'TEST_MODE':mode,
+                       'TEST_COUNT':{'default':'5', 'telemetry-timeout':'5', 'slow-start':'4,5,6'}.get(mode, '6')}
                 run = subprocess.run(['bash', str(root/'install-offline.sh'), *([] if mode=='default' else ['--telemetry'])],
                                      env=env, text=True, capture_output=True)
                 calls = [json.loads(x) for x in (root/'calls').read_text().splitlines()]
@@ -68617,10 +75142,23 @@ elif a[:2]==['compose','ps'] and '--services' in a:
                     self.assertNotEqual(run.returncode,0)
                     self.assertFalse(any(x[0]=='load' or x[:2]==['compose','up'] for x in calls))
                     continue
+                polls = calls.count(['compose','ps','--services','--filter','status=running'])
+                if mode == 'telemetry-timeout':
+                    # One service still missing after 60 polls fails the install (#937).
+                    self.assertEqual(run.returncode,1,run.stdout+run.stderr)
+                    self.assertEqual((polls, calls.count(['sleep','5'])), (60, 60))
+                    self.assertEqual(calls[-1],['compose','ps'])
+                    self.assertIn('ERROR: only 5 of 6 services are running after 5 minutes.',run.stderr)
+                    self.assertNotIn('http://localhost:8080',run.stdout)
+                    continue
                 self.assertEqual(run.returncode,0,run.stderr)
+                if mode == 'slow-start':
+                    # The wait stops at the first poll that sees every service (#937).
+                    self.assertEqual((polls, calls.count(['sleep','5'])), (3, 2))
+                    self.assertIn('The requested services are up: open http://localhost:8080',run.stdout.splitlines())
                 up = next(x for x in calls if x[:2]==['compose','up'])
                 restore = next(x for x in calls if x[:2]==['compose','run'])
-                if mode in ('optional', 'containerd', 'wrong-loaded'):
+                if mode in ('optional', 'containerd', 'wrong-loaded', 'slow-start'):
                     self.assertIn('--pull',up); self.assertIn('never',up)
                     self.assertIn('--pull=never',restore)
                 else:
@@ -69039,7 +75577,7 @@ services:
     environment:
       RAG_OTEL_ENABLED: "${RAG_VERIFY_OTEL_ENABLED:-true}"
       RAG_OTEL_PROTOCOL: http/protobuf
-      RAG_OTEL_SERVICE_VERSION: "1.3.1"
+      RAG_OTEL_SERVICE_VERSION: "1.4.0"
       RAG_OTEL_QUEUE_SIZE: "256"
       RAG_OTEL_BATCH_SIZE: "64"
       RAG_OTEL_ENDPOINT: http://otel-collector:4318
@@ -69245,6 +75783,7 @@ Disposable directories only; nothing reaches a backend. The lifespan case runs
 in a child process, so the module stores of this process stay unbound.
 """
 import asyncio
+import gc
 import io
 import json
 import os
@@ -70100,6 +76639,234 @@ class StartTests(StoreTestCase):
         self.assertEqual(exporter._starting, {})
         self.release_export(name, started[0])
 
+    def test_an_export_cancelled_before_its_worker_runs_is_settled(self):
+        # #529: a task ended before its worker thread started frees the slot and
+        # the registration, then reads failed with the #521 message, error_code null.
+        # Cancelled before its first step, it never handed its worker to the
+        # executor, so no worker can come late and it keeps no bookkeeping (#926).
+        module, store, calls = self.harness("export")
+        name = "Vfy529Queued"
+        seen = []
+        changed = store._changed
+
+        def spy(record, status_changed):
+            if status_changed:
+                seen.append((("export", record["job_id"]) in collection_writes.active_jobs(name),
+                             exporter._active.get(name)))
+            changed(record, status_changed)
+
+        async def run():
+            before = asyncio.all_tasks()
+            job_id = await exporter.start_export_job(name)
+            (task,) = asyncio.all_tasks() - before - {asyncio.current_task()}
+            task.cancel()                    # it hasn't run a step: no worker is submitted
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            for _ in range(500):
+                if store[job_id]["status"] in jobstore.TERMINAL:
+                    break
+                await asyncio.sleep(0.01)
+            return job_id
+
+        with patch.object(store, "_changed", side_effect=spy), \
+                self.assertLogs("services.exporter", "WARNING") as logs:
+            job_id = asyncio.run(run())
+        record = self.on_disk("export", job_id)
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual(record["error"], "CancelledError: the export was cancelled before it "
+                                          "finished. Start the export again.")
+        self.assertIsNone(record.get("error_code"))
+        self.assertEqual(seen, [(False, None)])
+        self.assertIsNone(exporter.active_job_for(name))
+        self.assertEqual(collection_writes.active_jobs(name), [])
+        self.assertEqual(calls, [])
+        self.assertNotIn(job_id, exporter._abandoned)
+        self.assertNotIn(job_id, exporter._started)
+        warned = [r for r in logs.records if "cancelled before it started" in r.getMessage()]
+        self.assertEqual(len(warned), 1, logs.output)
+        self.assertIsNone(warned[0].exc_info)
+
+    def test_an_export_cancelled_after_its_worker_was_submitted_is_settled(self):
+        # #529, #926: a task cancelled once its worker is waiting in the executor
+        # is settled the same way and keeps an _abandoned entry, so a worker whose
+        # thread then starts late finds its job settled and runs nothing.
+        module, store, calls = self.harness("export")
+        name = "Vfy926Queued"
+        real = asyncio.to_thread
+        handed = asyncio.Event()             # the worker is waiting in the executor
+
+        async def queued(fn, *args, **kwargs):
+            if getattr(fn, "__name__", "") == "_worker":
+                handed.set()
+                await asyncio.Event().wait()     # queued: no thread ever takes it
+            return await real(fn, *args, **kwargs)
+
+        async def run():
+            before = asyncio.all_tasks()
+            job_id = await exporter.start_export_job(name)
+            (task,) = asyncio.all_tasks() - before - {asyncio.current_task()}
+            await asyncio.wait_for(handed.wait(), 10)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            for _ in range(500):
+                if store[job_id]["status"] in jobstore.TERMINAL:
+                    break
+                await asyncio.sleep(0.01)
+            return job_id
+
+        with patch.object(asyncio, "to_thread", side_effect=queued):
+            job_id = asyncio.run(run())
+        self.addCleanup(exporter._abandoned.discard, job_id)
+        record = self.on_disk("export", job_id)
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual(record["error"], "CancelledError: the export was cancelled before it "
+                                          "finished. Start the export again.")
+        self.assertIsNone(record.get("error_code"))
+        self.assertIsNone(exporter.active_job_for(name))
+        self.assertEqual(collection_writes.active_jobs(name), [])
+        self.assertEqual(calls, [])
+        self.assertIn(job_id, exporter._abandoned)
+        # a worker that starts late finds its job settled and does nothing
+        exporter._worker(job_id, name, False)
+        self.assertEqual(calls, [])
+        self.assertNotIn(job_id, exporter._abandoned)
+        self.assertNotIn(job_id, exporter._started)
+
+    def test_an_export_whose_worker_started_is_not_settled_by_its_task(self):
+        # #529: once the worker runs, it settles its own job, even if its task
+        # is cancelled meanwhile (the thread carries on).
+        module, store, calls = self.harness("export")
+        name = "Vfy529Running"
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def worker(*args, **kwargs):
+            entered.set()
+            release.wait(10)
+
+        async def run():
+            loop = asyncio.get_running_loop()
+            before = asyncio.all_tasks()
+            job_id = await exporter.start_export_job(name)
+            (task,) = asyncio.all_tasks() - before - {asyncio.current_task()}
+            self.assertTrue(await loop.run_in_executor(None, entered.wait, 10))
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            await asyncio.sleep(0)               # the done callback has run
+            state = (store[job_id]["status"], exporter._active.get(name),
+                     job_id in exporter._started, job_id in exporter._abandoned)
+            release.set()
+            return job_id, state
+
+        with patch.object(exporter, "_run", side_effect=worker):
+            job_id, state = asyncio.run(run())
+        self.assertEqual(state, ("queued", job_id, False, False))
+        self.release_export(name, job_id)
+
+    def test_an_export_whose_task_fails_before_its_worker_runs_is_settled(self):
+        # #529, #926: a task that ends with an error before its worker runs
+        # (to_thread itself raised, as when the executor is shut down) is settled
+        # like a cancelled one: slot and registration freed, then failed,
+        # error_code null. The error is the exception's own type and message, and
+        # the warning carries its traceback.
+        module, store, calls = self.harness("export")
+        name = "Vfy529Refused"
+        real = asyncio.to_thread
+
+        async def refusing(fn, *args, **kwargs):
+            if getattr(fn, "__name__", "") == "_worker":
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            return await real(fn, *args, **kwargs)
+
+        async def run():
+            before = asyncio.all_tasks()
+            job_id = await exporter.start_export_job(name)
+            (task,) = asyncio.all_tasks() - before - {asyncio.current_task()}
+            with self.assertRaises(RuntimeError):
+                await task
+            for _ in range(500):
+                if store[job_id]["status"] in jobstore.TERMINAL:
+                    break
+                await asyncio.sleep(0.01)
+            return job_id
+
+        with patch.object(asyncio, "to_thread", side_effect=refusing), \
+                self.assertLogs("services.exporter", "WARNING") as logs:
+            job_id = asyncio.run(run())
+        # A marked task whose to_thread raised keeps its entry: a documented
+        # leftover (#926), cleared here.
+        self.assertIn(job_id, exporter._abandoned)
+        self.addCleanup(exporter._abandoned.discard, job_id)
+        record = self.on_disk("export", job_id)
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual(record["error"], "RuntimeError: cannot schedule new futures after shutdown")
+        self.assertIsNone(record.get("error_code"))
+        warned = [r for r in logs.records if "failed before it started" in r.getMessage()]
+        self.assertEqual(len(warned), 1, logs.output)
+        self.assertIsInstance(warned[0].exc_info[1], RuntimeError)
+        self.assertEqual(str(warned[0].exc_info[1]), "cannot schedule new futures after shutdown")
+        self.assertIsNone(exporter.active_job_for(name))
+        self.assertEqual(collection_writes.active_jobs(name), [])
+        self.assertEqual(calls, [])
+
+    def test_a_failed_pre_worker_export_task_is_not_reported_as_unretrieved(self):
+        # #926: the done callback retrieves the task's exception, so asyncio
+        # doesn't also report "Task exception was never retrieved" for a task
+        # nobody awaits, as the route's task isn't; the warning carries it.
+        module, store, calls = self.harness("export")
+        name = "Vfy926Unretrieved"
+        reported = []
+        real = asyncio.to_thread
+
+        async def refusing(fn, *args, **kwargs):
+            if getattr(fn, "__name__", "") == "_worker":
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            return await real(fn, *args, **kwargs)
+
+        async def run():
+            asyncio.get_running_loop().set_exception_handler(
+                lambda _loop, context: reported.append(context))
+            job_id = await exporter.start_export_job(name)   # the task is never awaited
+            for _ in range(500):
+                if store[job_id]["status"] in jobstore.TERMINAL:
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0)
+            gc.collect()                     # a task reports an unretrieved exception when freed
+            return job_id
+
+        with patch.object(asyncio, "to_thread", side_effect=refusing), \
+                self.assertLogs("services.exporter", "WARNING"):
+            job_id = asyncio.run(run())
+        self.addCleanup(exporter._abandoned.discard, job_id)
+        self.assertEqual(self.on_disk("export", job_id)["error"],
+                         "RuntimeError: cannot schedule new futures after shutdown")
+        self.assertEqual([c.get("message") for c in reported], [])
+        self.assertEqual(calls, [])
+
+    def test_an_export_that_runs_to_the_end_leaves_no_bookkeeping(self):
+        # #529: a worker that ran and a task that ended normally leave neither
+        # set holding the job, and the done callback doesn't touch its status.
+        module, store, calls = self.harness("export")
+        name = "Vfy529Done"
+
+        async def run():
+            before = asyncio.all_tasks()
+            job_id = await exporter.start_export_job(name)
+            (task,) = asyncio.all_tasks() - before - {asyncio.current_task()}
+            await task
+            await asyncio.sleep(0)               # the done callback has run
+            return job_id
+
+        job_id = asyncio.run(run())
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn(job_id, exporter._started)
+        self.assertNotIn(job_id, exporter._abandoned)
+        self.assertEqual(store[job_id]["status"], "queued")   # the stub worker wrote nothing
+        self.release_export(name, job_id)
+
     def test_the_route_answers_export_starting_with_no_job_id(self):
         from unittest.mock import AsyncMock
         from models.schemas import ExportRequest
@@ -70117,33 +76884,529 @@ class StartTests(StoreTestCase):
 
 
 class IngestFallbackTests(StoreTestCase):
-    def test_an_error_that_escapes_the_worker_is_saved_with_the_status(self):
+    def on_done(self, record, exc):
+        """Runs `_on_done` on a stored ingest record and a future that failed with
+        `exc`, and returns the record as saved."""
         store = self.bound("ingest")
+        job_id = record["job_id"]
         with patch.object(ingest_pipeline, "_jobs", store):
-            store["ffff0001"] = {"job_id": "ffff0001", "status": "running", "files_total": 1,
-                                 "files_completed": 0, "files_failed": 0, "chunks_stored": 0,
-                                 "errors": [], "skipped": []}
+            store[job_id] = record
             source = Path(ingest_pipeline.__file__).read_text()
             start = source.index("    def _on_done(future")
             end = source.index("    future = asyncio.get_running_loop()", start)
             namespace = {"collection_writes": ingest_pipeline.collection_writes,
-                         "_log": ingest_pipeline._log, "_jobs": store, "job_id": "ffff0001",
+                         "_log": ingest_pipeline._log, "_jobs": store, "job_id": job_id,
                          "asyncio": asyncio, "telemetry": ingest_pipeline.telemetry}
             exec("\n".join(line[4:] for line in source[start:end].splitlines()), namespace)
             loop = asyncio.new_event_loop()
             future = loop.create_future()
-            future.set_exception(RuntimeError("worker crashed"))
+            future.set_exception(exc)
             namespace["_on_done"](future)
             loop.close()
-        record = self.on_disk("ingest", "ffff0001")
+        return self.on_disk("ingest", job_id)
+
+    def test_an_error_that_escapes_the_worker_is_saved_with_the_status(self):
+        record = self.on_done({"job_id": "ffff0001", "status": "running", "files_total": 1,
+                               "files_completed": 0, "files_failed": 0, "chunks_stored": 0,
+                               "errors": [], "skipped": []}, RuntimeError("worker crashed"))
         self.assertEqual((record["status"], record["errors"]), ("failed", ["worker crashed"]))
 
+    def test_a_cancellation_that_escapes_the_worker_is_named_and_counts_stored_files(self):
+        # #529: a cancellation has no message of its own, and the files stored
+        # before it count, as after a restart: partial if any completed.
+        message = ("CancelledError: the ingest was cancelled before it finished. "
+                   "Re-upload the files to try again.")
+        for completed, status in ((0, "failed"), (2, "partial")):
+            with self.subTest(files_completed=completed):
+                job_id = f"ffff052{completed}"
+                record = self.on_done({"job_id": job_id, "status": "running", "files_total": 3,
+                                       "files_completed": completed, "files_failed": 0,
+                                       "chunks_stored": 0, "errors": [], "skipped": []},
+                                      asyncio.CancelledError())
+                self.assertEqual((record["status"], record["errors"], record["files_completed"]),
+                                 (status, [message], completed))
 
 if __name__ == "__main__":
     if not os.environ.get("RAG_TEST_LOG_LEVEL"):
         import logging
         logging.getLogger().setLevel(logging.CRITICAL)
     unittest.main()
+```
+
+### scripts/tests/test_ingest_estimate.py
+
+Run by `02_ingest.sh` in the API image with no network (#614).
+
+```python
+"""How long ingesting a file will take on this machine (issue #614).
+
+The rate store (measured from stored parts, rolling, saved across restarts),
+the estimate a job status computes from it, and the per-file progress the
+ingest job loop records. Weaviate is replaced by an in-memory collection and
+the rate file lives in a temporary upload folder; nothing reaches a backend.
+
+Runs with the API's dependencies, in the API image with no network, as the
+ingest suite runs it:
+
+    docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api \\
+        "$(docker compose images -q api)" python scripts/tests/test_ingest_estimate.py
+
+or on the host with the API's virtualenv: python scripts/tests/test_ingest_estimate.py
+"""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, os.environ.get("RAG_TEST_API_DIR") or str(Path(__file__).resolve().parents[2] / "api"))
+
+from config import settings
+from models.schemas import IngestJobEntry, JobStatusResponse
+from services import chunker, goldstandard, ingest_estimate, ingest_pipeline
+from services import weaviate_client as wc
+
+NOW = datetime(2026, 11, 24, 12, 0, 0, tzinfo=timezone.utc)
+
+
+class UploadDir(unittest.TestCase):
+    """A temporary UPLOAD_DIR and a rate store that starts unloaded."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        patcher = patch.object(settings, "upload_dir", str(self.dir))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        ingest_estimate._reset_for_tests()
+        self.addCleanup(ingest_estimate._reset_for_tests)
+
+    @property
+    def rate_file(self):
+        return self.dir / ingest_estimate.RATE_FILE
+
+    @property
+    def old_rate_file(self):
+        return self.dir / ingest_estimate.OLD_RATE_FILE
+
+    def restart(self):
+        """What an API restart does to the store: the memory is gone, the file stays."""
+        ingest_estimate._reset_for_tests()
+
+
+class RateStoreTests(UploadDir):
+
+    def test_no_rate_before_any_measurement(self):
+        self.assertIsNone(ingest_estimate.rate())
+        self.assertFalse(self.rate_file.exists())
+
+    def test_rate_is_characters_over_seconds_weighted_by_size(self):
+        ingest_estimate.record(10_000, 10.0)   # 1,000 characters/s
+        ingest_estimate.record(100, 1.0)       # 100 characters/s, but small
+        self.assertAlmostEqual(ingest_estimate.rate(), 10_100 / 11.0)
+
+    def test_window_keeps_the_newest_measurements(self):
+        for _ in range(ingest_estimate.RATE_WINDOW):
+            ingest_estimate.record(1_000, 100.0)     # 10 characters/s
+        for _ in range(ingest_estimate.RATE_WINDOW):
+            ingest_estimate.record(1_000, 1.0)       # 1,000 characters/s
+        self.assertAlmostEqual(ingest_estimate.rate(), 1_000.0)
+        saved = json.loads(self.rate_file.read_text())["samples"]
+        self.assertEqual(len(saved), ingest_estimate.RATE_WINDOW)
+
+    def test_the_rate_survives_a_restart(self):
+        ingest_estimate.record(5_000, 2.0)
+        self.restart()
+        self.assertAlmostEqual(ingest_estimate.rate(), 2_500.0)
+        saved = json.loads(self.rate_file.read_text())
+        self.assertEqual(saved, {"samples": [[5_000, 2.0]]})   # counts and times only
+
+    def test_a_malformed_file_is_no_rate_and_the_next_measurement_replaces_it(self):
+        for content in ("not json", '{"samples": 3}', '{"other": []}', '{"samples": [[1, 2, 3]]}'):
+            with self.subTest(content=content):
+                self.rate_file.write_text(content)
+                self.restart()
+                with self.assertLogs(ingest_estimate._log, "WARNING"):
+                    self.assertIsNone(ingest_estimate.rate())
+                ingest_estimate.record(300, 3.0)
+                self.assertAlmostEqual(ingest_estimate.rate(), 100.0)
+                self.restart()
+                self.assertAlmostEqual(ingest_estimate.rate(), 100.0)
+
+    def test_invalid_saved_samples_are_skipped(self):
+        self.rate_file.write_text(json.dumps({"samples": [[0, 1.0], [100, 0], [100, -1],
+                                                          [True, 1.0], [400, 2.0]]}))
+        self.assertAlmostEqual(ingest_estimate.rate(), 200.0)
+
+    def test_measurements_with_nothing_or_no_time_are_ignored(self):
+        for characters, seconds in ((0, 1.0), (100, 0.0), (100, -2.0), (-5, 1.0)):
+            ingest_estimate.record(characters, seconds)
+        self.assertIsNone(ingest_estimate.rate())
+        self.assertFalse(self.rate_file.exists())
+
+    def test_the_rate_file_is_outside_the_startup_sweep(self):
+        # A name the sweep's prefixes match could be removed on every start (#896).
+        from services import importer
+        self.assertEqual(ingest_estimate.RATE_FILE, "embedding-rate.json")
+        self.assertFalse(ingest_estimate.RATE_FILE.startswith(importer._WORKDIR_PREFIXES))
+
+    def test_the_old_rate_file_is_read_until_the_new_one_exists(self):
+        # An instance that measured before the rename keeps its rate (#896).
+        self.old_rate_file.write_text(json.dumps({"samples": [[1_000, 2.0]]}))
+        self.restart()
+        self.assertAlmostEqual(ingest_estimate.rate(), 500.0)
+        ingest_estimate.record(3_000, 2.0)
+        self.assertEqual(json.loads(self.rate_file.read_text()),
+                         {"samples": [[1_000, 2.0], [3_000, 2.0]]})
+        self.assertTrue(self.old_rate_file.exists())           # left where it is
+        self.old_rate_file.write_text(json.dumps({"samples": [[9, 9.0]]}))
+        self.restart()
+        self.assertAlmostEqual(ingest_estimate.rate(), 1_000.0)   # the new file only
+
+    def test_a_malformed_new_rate_file_does_not_fall_back_to_the_old_one(self):
+        # Only a missing new file falls back (#896); an unreadable one means no rate.
+        self.old_rate_file.write_text(json.dumps({"samples": [[1_000, 2.0]]}))
+        self.rate_file.write_text("not json")
+        self.restart()
+        with self.assertLogs(ingest_estimate._log, "WARNING"):
+            self.assertIsNone(ingest_estimate.rate())
+
+    def test_failed_saves_are_logged_once(self):
+        with patch.object(ingest_estimate.settings_store, "publish", side_effect=OSError("disk full")), \
+                self.assertLogs(ingest_estimate._log, "DEBUG") as logs:
+            ingest_estimate.record(1_000, 4.0)
+            ingest_estimate.record(1_000, 4.0)
+        self.assertEqual([r.levelname for r in logs.records], ["WARNING", "DEBUG"])
+        self.assertIsNotNone(logs.records[0].exc_info)
+        self.assertIsNone(logs.records[1].exc_info)
+        self.assertAlmostEqual(ingest_estimate.rate(), 250.0)   # both counted
+
+    def test_a_failed_save_keeps_the_measurement_and_never_raises(self):
+        with patch.object(ingest_estimate.settings_store, "publish", side_effect=OSError("disk full")), \
+                self.assertLogs(ingest_estimate._log, "WARNING"):
+            ingest_estimate.record(1_000, 4.0)
+        self.assertAlmostEqual(ingest_estimate.rate(), 250.0)
+        self.assertFalse(self.rate_file.exists())
+
+
+def running_job(**fields):
+    job = {"job_id": "j1", "status": "running", "files_total": 3, "files_completed": 0,
+           "files_failed": 0, "chunks_stored": 0, "errors": [], "file_progress": [],
+           "file_progress_omitted": 0, "files_started": 0, "file_chunking": False,
+           "storing_since": None}
+    job.update(fields)
+    return job
+
+
+def entry(file, chunks, characters, stored=0, stored_characters=0, chunked=False, failed=False):
+    return {"file": file, "chunks": chunks, "chunks_stored": stored, "characters": characters,
+            "characters_stored": stored_characters, "chunked": chunked, "failed": failed}
+
+
+class ViewTests(UploadDir):
+
+    def test_no_rate_means_no_estimate_yet(self):
+        job = running_job(files_started=1, file_progress=[entry("a.txt", 10, 1_000)])
+        view = ingest_estimate.view(job, NOW)
+        self.assertIsNone(view["rate_characters_per_second"])
+        self.assertIsNone(view["seconds_left"])
+        self.assertIsNone(view["file_progress"][0]["seconds_left"])
+        self.assertEqual(view["files_not_chunked"], 2)
+        self.assertTrue(view["seconds_left_is_minimum"])
+
+    def test_time_left_from_the_saved_rate(self):
+        ingest_estimate.record(1_000, 1.0)                     # 1,000 characters/s
+        job = running_job(files_total=2, files_started=2, file_progress=[
+            entry("a.txt", 5, 4_000, 5, 4_000, chunked=True),
+            entry("b.txt", 20, 30_000, 10, 10_000, chunked=True)])
+        view = ingest_estimate.view(job, NOW)
+        self.assertEqual(view["rate_characters_per_second"], 1_000.0)
+        self.assertEqual([f["seconds_left"] for f in view["file_progress"]], [0.0, 20.0])
+        self.assertEqual(view["seconds_left"], 20.0)
+        self.assertFalse(view["seconds_left_is_minimum"])
+        self.assertEqual(view["files_not_chunked"], 0)
+
+    def test_the_part_being_stored_counts_down_never_below_zero(self):
+        since = (NOW - timedelta(seconds=30)).isoformat()
+        job = running_job(files_total=1, files_started=1, storing_since=since,
+                          file_progress=[entry("a.txt", 100, 100_000, chunked=True)])
+        view = ingest_estimate.view(job, NOW, current_rate=1_000.0)
+        self.assertEqual(view["file_progress"][0]["seconds_left"], 70.0)
+        late = ingest_estimate.view(job, NOW + timedelta(hours=1), current_rate=1_000.0)
+        self.assertEqual(late["file_progress"][0]["seconds_left"], 0.0)
+        self.assertEqual(late["seconds_left"], 0.0)
+        broken = ingest_estimate.view({**job, "storing_since": "yesterday"}, NOW, current_rate=1_000.0)
+        self.assertEqual(broken["file_progress"][0]["seconds_left"], 100.0)
+
+    def test_a_failed_file_has_nothing_left(self):
+        job = running_job(files_total=2, files_started=2, file_progress=[
+            entry("bad.txt", 10, 10_000, failed=True), entry("b.txt", 1, 500, chunked=True)])
+        view = ingest_estimate.view(job, NOW, current_rate=100.0)
+        self.assertEqual([f["seconds_left"] for f in view["file_progress"]], [0.0, 5.0])
+        self.assertFalse(view["seconds_left_is_minimum"])
+
+    def test_a_split_file_with_more_parts_to_come_makes_it_a_minimum(self):
+        job = running_job(files_total=1, files_started=1,
+                          file_progress=[entry("big.jsonl", 9_000, 9_000_000, 9_000, 9_000_000)])
+        view = ingest_estimate.view(job, NOW, current_rate=1_000.0)
+        self.assertEqual(view["seconds_left"], 0.0)
+        self.assertEqual(view["files_not_chunked"], 0)
+        self.assertTrue(view["seconds_left_is_minimum"])
+
+    def test_a_file_being_parsed_is_not_chunked(self):
+        # Started, no entry yet (#896): not chunked, so the time left is a minimum.
+        parsing = running_job(files_total=1, files_started=1, file_chunking=True)
+        view = ingest_estimate.view(parsing, NOW, current_rate=1_000.0)
+        self.assertEqual(view["files_not_chunked"], 1)
+        self.assertEqual(view["seconds_left"], 0.0)
+        self.assertTrue(view["seconds_left_is_minimum"])
+        second = running_job(files_total=2, files_started=2, file_chunking=True, file_progress=[
+            entry("a.txt", 5, 4_000, 5, 4_000, chunked=True)])
+        view = ingest_estimate.view(second, NOW, current_rate=1_000.0)
+        self.assertEqual(view["files_not_chunked"], 1)
+        self.assertTrue(view["seconds_left_is_minimum"])
+        for job in (parsing, second):               # a record without the field, as before
+            del job["file_chunking"]
+            view = ingest_estimate.view(job, NOW, current_rate=1_000.0)
+            self.assertEqual(view["files_not_chunked"], 0)
+            self.assertFalse(view["seconds_left_is_minimum"])
+
+    def test_only_a_running_job_has_an_estimate(self):
+        ingest_estimate.record(1_000, 1.0)
+        for status in ("queued", "completed", "partial", "failed"):
+            with self.subTest(status=status):
+                job = running_job(status=status, files_started=1,
+                                  file_progress=[entry("a.txt", 10, 1_000, 5, 500)])
+                view = ingest_estimate.view(job, NOW)
+                self.assertIsNone(view["rate_characters_per_second"])
+                self.assertIsNone(view["seconds_left"])
+                self.assertFalse(view["seconds_left_is_minimum"])
+                self.assertIsNone(view["file_progress"][0]["seconds_left"])
+                self.assertEqual(view["file_progress"][0]["chunks"], 10)   # counts stay
+
+    def test_an_old_record_reads_back_with_empty_fields(self):
+        ingest_estimate.record(1_000, 1.0)
+        old = {"job_id": "old", "status": "completed", "files_total": 2, "files_completed": 2,
+               "files_failed": 0, "chunks_stored": 7, "errors": []}
+        view = ingest_estimate.view(old, NOW)
+        self.assertEqual(view, {"file_progress": [], "file_progress_omitted": 0,
+                                "files_not_chunked": None, "rate_characters_per_second": None,
+                                "seconds_left": None, "seconds_left_is_minimum": False})
+        status = JobStatusResponse(**{**old, **view})
+        self.assertEqual(status.file_progress, [])
+        listed = IngestJobEntry.model_validate(old)
+        self.assertEqual((listed.file_progress, listed.seconds_left), ([], None))
+
+    def test_the_status_and_the_list_take_the_fields(self):
+        job = running_job(files_started=1, storing_since=NOW.isoformat(),
+                          file_progress=[entry("a.txt", 10, 1_000)])
+        status = JobStatusResponse(**{**job, **ingest_estimate.view(job, NOW, current_rate=50.0)})
+        self.assertEqual(status.file_progress[0].seconds_left, 20.0)
+        self.assertEqual((status.seconds_left, status.rate_characters_per_second), (20.0, 50.0))
+        self.assertNotIn("storing_since", status.model_dump())
+        self.assertNotIn("files_started", status.model_dump())
+        self.assertNotIn("file_chunking", status.model_dump())
+        listed = IngestJobEntry.model_validate(job)        # the job list: no computed times
+        self.assertEqual(listed.file_progress[0].chunks, 10)
+        self.assertIsNone(listed.file_progress[0].seconds_left)
+        self.assertIsNone(listed.rate_characters_per_second)
+
+    def test_the_status_route_adds_the_estimate(self):
+        from routers import ingest
+        import asyncio
+        ingest_estimate.record(2_000, 1.0)
+        job_id = "e" + uuid.uuid4().hex[:7]
+        ingest_pipeline._jobs[job_id] = running_job(
+            job_id=job_id, files_started=1, file_progress=[entry("a.txt", 10, 4_000)])
+        self.addCleanup(ingest_pipeline._jobs.pop, job_id, None)
+        answer = asyncio.run(ingest.job_status(job_id))
+        self.assertEqual(answer.rate_characters_per_second, 2_000.0)
+        self.assertEqual(answer.seconds_left, 2.0)
+        self.assertEqual(answer.files_not_chunked, 2)
+
+
+class FakeCollection:
+    """Inserted chunks in a list, as test_split_parts.py keeps them."""
+
+    def __init__(self):
+        self.chunks = []
+        self.fail_insert_at = None
+        self.inserts = 0
+
+    def insert(self, collection, chunks):
+        self.inserts += 1
+        if self.fail_insert_at == self.inserts:
+            raise RuntimeError("Weaviate rejected the batch")
+        self.chunks.extend(dict(c) for c in chunks)
+
+    def has(self, collection, name, accept=None):
+        return False
+
+    def delete_new(self, collection, name, created_at):
+        stamp = created_at.isoformat()
+        before = len(self.chunks)
+        self.chunks = [c for c in self.chunks if c["created_at"] != stamp]
+        return before - len(self.chunks)
+
+
+class JobLoopTests(UploadDir):
+
+    def run_job(self, files, chunk_size=1000, backend=None):
+        backend = backend or FakeCollection()
+        tmp = Path(tempfile.mkdtemp())  # the job removes it when it ends
+        paths, names = [], {}
+        for name, data in files:
+            path = tmp / str(len(paths)) / Path(name).name
+            path.parent.mkdir()
+            path.write_bytes(data.encode() if isinstance(data, str) else data)
+            paths.append(path)
+            names[path] = name
+        job_id = "t" + uuid.uuid4().hex[:7]
+        ingest_pipeline._jobs[job_id] = running_job(
+            job_id=job_id, status="queued", files_total=len(paths), chunks_submitted=0,
+            chunks_accepted=0, chunks_replaced=0, skipped=[], split=[])
+        self.addCleanup(ingest_pipeline._jobs.pop, job_id, None)
+        self.seen = []
+        record = ingest_estimate.record
+
+        def spy(characters, seconds):
+            self.seen.append((characters, seconds))
+            record(characters, seconds)
+
+        with patch.object(wc, "_insert_chunks_sync", side_effect=backend.insert), \
+                patch.object(wc, "_source_has_chunks_sync", side_effect=backend.has), \
+                patch.object(wc, "_delete_new_family_sync", side_effect=backend.delete_new, create=True), \
+                patch.object(wc, "_collection_exists_sync", return_value=True), \
+                patch.object(goldstandard, "mark_stale", return_value=None), \
+                patch.object(ingest_pipeline.sources, "store", return_value=None), \
+                patch.object(ingest_estimate, "record", side_effect=spy):
+            ingest_pipeline._process_job_sync(job_id, paths, tmp, "Coll", "fixed", chunk_size,
+                                              0, 0.85, 0, None, names)
+        return ingest_pipeline._jobs[job_id], backend
+
+    def test_a_whole_file_gets_one_entry_and_one_measurement(self):
+        text = "word " * 2_000                                   # 10,000 characters
+        job, backend = self.run_job([("a.json", json.dumps({"t": text}))])
+        self.assertEqual(job["status"], "completed", job["errors"])
+        [f] = job["file_progress"]
+        characters = sum(len(c["content"]) for c in backend.chunks)
+        self.assertEqual(f, entry("a.json", len(backend.chunks), characters, len(backend.chunks),
+                                  characters, chunked=True))
+        self.assertEqual(len(self.seen), 1)
+        self.assertEqual(self.seen[0][0], characters)
+        self.assertGreater(self.seen[0][1], 0)
+        self.assertIsNotNone(ingest_estimate.rate())             # saved for the next job
+        self.assertEqual((job["files_started"], job["storing_since"]), (1, None))
+        view = ingest_estimate.view(job, NOW)
+        self.assertIsNone(view["seconds_left"])                  # finished: no time left
+
+    def test_a_split_file_has_one_entry_chunked_only_after_its_last_part(self):
+        # 13,000 records of 600 characters: one chunk each under context_aware is
+        # how test_split_parts.py splits; with fixed 1,000 the text is over the
+        # text limit, so the file is read in parts.
+        line = json.dumps({"t": "x" * 700}) + "\n"
+        count = chunker.MAX_TEXT_CHARACTERS // 690 + 500
+        states = []
+        part_stored = ingest_estimate.part_stored
+
+        def watch(job, *args):
+            part_stored(job, *args)
+            states.append(dict(job["file_progress"][-1]))
+
+        with patch.object(ingest_estimate, "part_stored", side_effect=watch):
+            job, backend = self.run_job([("big.jsonl", line * count)])
+        self.assertEqual(job["status"], "completed", job["errors"])
+        self.assertTrue(job["split"], job)
+        [f] = job["file_progress"]
+        self.assertEqual(f["chunks"], len(backend.chunks))
+        self.assertEqual(f["chunks_stored"], len(backend.chunks))
+        self.assertTrue(f["chunked"])
+        self.assertGreaterEqual(len(states), 2)
+        self.assertTrue(all(not s["chunked"] for s in states))  # never before the end
+        self.assertEqual(len(self.seen), len(states))           # one measurement a part
+
+    def test_a_failed_store_is_not_a_measurement_and_the_file_is_failed(self):
+        backend = FakeCollection()
+        backend.fail_insert_at = 1
+        job, _ = self.run_job([("a.json", json.dumps({"t": "hello world"})), ("b.json", json.dumps({"t": "fine"}))],
+                              backend=backend)
+        self.assertEqual(job["status"], "partial")
+        bad, good = job["file_progress"]
+        self.assertEqual((bad["file"], bad["failed"], bad["chunked"]), ("a.json", True, False))
+        self.assertEqual(bad["chunks_stored"], 0)
+        self.assertEqual((good["failed"], good["chunked"]), (False, True))
+        self.assertEqual(len(self.seen), 1)                     # only b.json's store
+
+    def test_a_file_that_fails_before_any_chunks_has_no_entry_but_is_started(self):
+        job, _ = self.run_job([("broken.json", "{not json"), ("b.json", json.dumps({"t": "ok"}))])
+        self.assertEqual([f["file"] for f in job["file_progress"]], ["b.json"])
+        self.assertEqual(job["files_started"], 2)
+        self.assertEqual(job["files_failed"], 1)
+
+    def test_a_one_file_job_read_before_its_first_part(self):
+        # With a saved rate, the status while the file is parsed must not read as
+        # nothing left (#896): the file is not chunked yet.
+        ingest_estimate.record(1_000, 1.0)
+        views = []
+        part_chunked = ingest_estimate.part_chunked
+
+        def watch(job, *args, **kwargs):
+            views.append(ingest_estimate.view(job, NOW))
+            part_chunked(job, *args, **kwargs)
+
+        with patch.object(ingest_estimate, "part_chunked", side_effect=watch):
+            job, _ = self.run_job([("a.json", json.dumps({"t": "word " * 500}))])
+        self.assertEqual(job["status"], "completed", job["errors"])
+        first = views[0]
+        self.assertEqual(first["files_not_chunked"], 1)
+        self.assertTrue(first["seconds_left_is_minimum"])
+        self.assertEqual(first["seconds_left"], 0.0)
+        self.assertIs(job["file_chunking"], False)
+        self.assertEqual(ingest_estimate.view(job, NOW)["files_not_chunked"], 0)
+
+    def test_a_last_file_failing_before_any_chunks_clears_the_flag(self):
+        job, _ = self.run_job([("b.json", json.dumps({"t": "ok"})), ("broken.json", "{not json")])
+        self.assertEqual(job["files_failed"], 1)
+        self.assertEqual([f["file"] for f in job["file_progress"]], ["b.json"])
+        self.assertIs(job["file_chunking"], False)
+        self.assertEqual(ingest_estimate.view(job, NOW)["files_not_chunked"], 0)
+
+    def test_a_middle_file_failing_before_any_chunks_leaves_earlier_entries_alone(self):
+        job, _ = self.run_job([("a.json", json.dumps({"t": "ok"})), ("broken.json", "{not json"),
+                               ("c.json", json.dumps({"t": "fine"}))])
+        self.assertEqual(job["files_failed"], 1)
+        self.assertEqual([(f["file"], f["failed"], f["chunked"]) for f in job["file_progress"]],
+                         [("a.json", False, True), ("c.json", False, True)])
+        self.assertIs(job["file_chunking"], False)
+
+    def test_the_record_keeps_the_newest_entries(self):
+        files = [(f"f{i}.json", json.dumps({"t": f"text {i}"})) for i in range(5)]
+        with patch.object(ingest_estimate, "FILE_PROGRESS_LIMIT", 2):
+            job, _ = self.run_job(files)
+        self.assertEqual([f["file"] for f in job["file_progress"]], ["f3.json", "f4.json"])
+        self.assertEqual(job["file_progress_omitted"], 3)
+        self.assertEqual(job["files_started"], 5)
+
+    def test_a_record_made_without_the_fields_still_works(self):
+        job = {"files_failed": 0}
+        ingest_estimate.file_started(job)
+        self.assertIs(job["file_chunking"], True)
+        ingest_estimate.part_chunked(job, "a", 2, 20, first=True)
+        self.assertIs(job["file_chunking"], False)
+        self.assertIsNotNone(job["storing_since"])
+        ingest_estimate.part_stored(job, 2, 20, 0.5)
+        ingest_estimate.file_ended(job, failed=False)
+        self.assertEqual(job["file_progress"], [entry("a", 2, 20, 2, 20, chunked=True)])
+        self.assertEqual((job["files_started"], job["storing_since"]), (1, None))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
 ```
 
 ### scripts/tests/test_job_lists.py

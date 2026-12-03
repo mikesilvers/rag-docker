@@ -35,11 +35,18 @@ check "test_batch_recovery_fixture.py registered regression checks" $?
 # then the real pulled embedding model copied through a temporary package.
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_model_bundle.py)
 check "bundled-model install safety, E21 install and E22 EMBEDDING_MODEL_MISSING" $?
-(cd "$REPO_ROOT" && docker compose exec -T api python - < scripts/verify/model_integrity.py)
-check "real embedding model exported, installed and refused when mismatched" $?
+# External-Ollama mode (#959): the api mounts no model store, so the real
+# embedding model can't be exported or installed there.
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "real embedding model exported, installed and refused when mismatched" \
+    "external-Ollama mode: the api mounts no model store (#673); the before-release container run covers it (#954)"
+else
+  (cd "$REPO_ROOT" && docker compose exec -T api python - < scripts/verify/model_integrity.py)
+  check "real embedding model exported, installed and refused when mismatched" $?
+fi
 # The package listing reads each manifest without decompressing the package (#383).
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_package_listing.py)
-check "the package listing reads only up to each manifest (#383)" $?
+check "the package listing reads only up to each manifest (#383, #451)" $?
 # Passphrase encryption (#27): the age module against the CCTV vectors, export,
 # import, listing and refusals, with no backend.
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_export_encryption.py)
@@ -204,6 +211,13 @@ sys.exit(0 if model and coll.get("embedding_model") == model == man["embedding"]
 ENDPY
 check "E30: a matching collection records its stored model in collection.json and the manifest" $? "$(tail -1 /tmp/vfy_e30_match.txt)"
 
+# E30's mismatch exports ask for models, which external-Ollama mode refuses
+# before the mismatch check (MODELS_NOT_EXPORTABLE, suite 26), so they skip
+# there (#954). The block below is not indented: it holds a heredoc.
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "E30: exports of mismatched collections refuse with the re-embedding remedy and leave nothing behind" \
+    "external-Ollama mode: these exports ask for models, which external mode refuses first (MODELS_NOT_EXPORTABLE, checked by suite 26); the before-release container run covers them (#954)"
+else
 # Collections the API would never create: an equal-width vector from another
 # model's name, a named-vector schema, and no vectorizer. Each export must fail
 # with the re-embedding remedy and leave nothing in the exports folder.
@@ -253,6 +267,7 @@ for e30c in "$E30_DRIFT" "$E30_NAMED" "$E30_NONE"; do
 done
 e30_collections drop >/dev/null 2>&1
 check "E30: mismatch fixtures removed" $?
+fi
 
 # ── corruption is detected ───────────────────────────────────────────────────
 python3 - "$EXPORTS/$PKG" <<'ENDPY'
@@ -300,6 +315,10 @@ check "invalid retrieval imports preserve live collections and settings" $?
 # with a warning or note; other invalid saved settings fail the export early.
 python3 ./legacy_retrieval.py "$API" "$C" "$EXPORTS" "$REPO_ROOT"
 check "E28: legacy ef is cleared on export and import; invalid saved settings fail early" $?
+# Saved ingest settings the API would refuse to save fail the export before any
+# chunk is read, publishing nothing, through the real export job (E52, #919).
+python3 ./ingest_settings_export.py "$API" "$C" "$EXPORTS" "$REPO_ROOT"
+check "E52: invalid saved ingest settings fail the export early, publishing nothing" $?
 
 # ── evaluation metadata is validated before mutation (E23) ──────────────────
 # Add one evaluation sidecar to a copy of the package and re-sign the manifest,
@@ -645,6 +664,10 @@ ENDPY
 check "E29: its package carries the valid source under its digest, and nothing else" $?
 rm -f "$EXPORTS/$E29PKG"
 
+# tune_wait <job-id> <timeout>: a missing job id fails at once rather than
+# polling /tune/job/ for the whole timeout (#580).
+tune_wait() { if [ -n "$1" ]; then wait_for_job "/tune/job/$1" "$2"; else printf 'no job id'; fi; }
+
 # Read boundaries: an unsafe index already on disk (as a pre-fix import would
 # have left it) must not let export or re-chunking read the sentinel.
 plant() {   # plant <abs|link|restore>
@@ -699,29 +722,29 @@ for mode in abs link; do
       "$(wait_for_job "/tune/job/$(jfield "['job_id']" < /tmp/vfy_tj.json)" 1800)" "failed"
   fi
   check_eq "E29: ... and leaves the chunk count alone ($mode)" "$(count_of "$C")" "$chunks_before"
+  # An index that fails validation, or a retained original that is a link
+  # (the re-chunk check reads every blob path, #258), is a typed 409, not a
+  # 500, and doesn't block tuning that never reads sources.
+  check_eq "E29: GET /tune reports an on-disk $mode entry as HTTP 409" "$(api_code "$API/tune/$C")" "409"
+  check_eq "E29: ... with error code SOURCE_INDEX_INVALID ($mode)" \
+    "$(api_get "/tune/$C" | jfield "['error']['code']")" "SOURCE_INDEX_INVALID"
   if [ "$mode" = abs ]; then
-    # An index that fails validation is a typed 409, not a 500, and doesn't
-    # block tuning that never reads sources (reindex copies stored records).
-    check_eq "E29: GET /tune reports an on-disk abs entry as HTTP 409" "$(api_code "$API/tune/$C")" "409"
-    check_eq "E29: ... with error code SOURCE_INDEX_INVALID" \
-      "$(api_get "/tune/$C" | jfield "['error']['code']")" "SOURCE_INDEX_INVALID"
+    # Re-indexing copies stored records.
     api_post "/tune/reindex" "{\"collection\":\"$C\"}" > /tmp/vfy_tj.json
+    e29rijob=$(jfield "['job_id']" < /tmp/vfy_tj.json)
     check_eq "E29: re-indexing from stored records still completes with an on-disk abs entry" \
-      "$(wait_for_job "/tune/job/$(jfield "['job_id']" < /tmp/vfy_tj.json)" 1800)" "completed"
+      "$(tune_wait "$e29rijob" 1800)" "completed"
     check_eq "E29: ... and keeps the chunk count (abs)" "$(count_of "$C")" "$chunks_before"
     leak=$(no_sentinel_in_exports); check "E29: ... and nothing in exports holds outside bytes after it (abs)" $? "$leak"
-    # Re-embedding from stored chunk text never reads the sources either, so
-    # without chunking fields it still starts a job (#389).
-    api_post "/tune/reembed" "{\"collection\":\"$C\"}" > /tmp/vfy_tj.json
-    e29rejob=$(jfield "['job_id']" < /tmp/vfy_tj.json)
-    check_eq "E29: re-embedding without chunking fields still starts a job with an on-disk abs entry" \
-      "$(jfield "['status']" < /tmp/vfy_tj.json) $([ -n "$e29rejob" ] && echo job)" "queued job"
-    check_eq "E29: ... and completes (re-embed, abs)" \
-      "$(wait_for_job "/tune/job/$e29rejob" 1800)" "completed"
-    check_eq "E29: ... and keeps the chunk count (re-embed, abs)" "$(count_of "$C")" "$chunks_before"
-  else
-    echo "    (info) GET /tune/$C with the $mode entry planted: HTTP $(api_code "$API/tune/$C")"
   fi
+  # Re-embedding from stored chunk text never reads the sources either, so
+  # without chunking fields it still starts a job (#389), in both modes (#580).
+  api_post "/tune/reembed" "{\"collection\":\"$C\"}" > /tmp/vfy_tj.json
+  e29rejob=$(jfield "['job_id']" < /tmp/vfy_tj.json)
+  check_eq "E29: re-embedding without chunking fields still starts a job with an on-disk $mode entry" \
+    "$(jfield "['status']" < /tmp/vfy_tj.json) $([ -n "$e29rejob" ] && echo job)" "queued job"
+  check_eq "E29: ... and completes (re-embed, $mode)" "$(tune_wait "$e29rejob" 1800)" "completed"
+  check_eq "E29: ... and keeps the chunk count (re-embed, $mode)" "$(count_of "$C")" "$chunks_before"
   plant restore
   check "E29: restored the collection's own source index ($mode)" $?
 done
@@ -867,6 +890,12 @@ drop_collection "$iname"
 # Runs the importer inside the API process with its settings patched. E26 copies
 # the embedding model into a temporary store and damages the copy; the live
 # model store is only read. E27 uses the live store and a namespaced answer LLM name.
+# External-Ollama mode (#959): the api mounts no model store to copy or read.
+# The block below is not indented: it holds a heredoc.
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "E26, E27: models on import, damaged and namespaced" \
+    "external-Ollama mode: the api mounts no model store (#673); the before-release container run covers them (#954)"
+else
 (cd "$REPO_ROOT" && docker compose exec -T api python - "$PKG") > /tmp/vfy_models.json 2>/tmp/vfy_models.err <<'ENDPY'
 import json, shutil, sys, tempfile, uuid
 from pathlib import Path
@@ -945,6 +974,7 @@ check_eq "E27 the import notes the namespaced model" "$(m e27_note)" "True"
 check_eq "the live model store was only read" "$(m live_untouched)" "True"
 [ -s /tmp/vfy_models.json ] || sed 's/^/      /' /tmp/vfy_models.err | tail -5
 e27c=$(m e27_collection); [ -n "$e27c" ] && [ "$e27c" != "None" ] && [ "$e27c" != "$C" ] && drop_collection "$e27c"
+fi
 
 # ── a model installed from a bundle is reported by Ollama (#452) ─────────────
 # The only suite step that writes to the verify model copy. It installs the
@@ -954,6 +984,12 @@ e27c=$(m e27_collection); [ -n "$e27c" ] && [ "$e27c" != "None" ] && [ "$e27c" !
 # that one manifest is written. It runs only when both the api and ollama
 # containers mount rag-verify-ollama-models, never the live volume; stack.sh's
 # copy sync removes anything left behind on the next `up`.
+# External-Ollama mode (#954): there is no ollama container or model copy to
+# install into. The block below is not indented: it holds a heredoc.
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "a model installed from a bundle is reported by Ollama's /api/tags (#452)" \
+    "external-Ollama mode: no ollama container mounts the verify model copy, and rag-docker never writes a model in an external Ollama (#673); the before-release container run covers it (#954)"
+else
 alias_mounts=$(cd "$REPO_ROOT" && for mount in api:/ollama ollama:/root/.ollama; do
   docker inspect -f "{{range .Mounts}}{{if eq .Destination \"${mount#*:}\"}}{{.Name}}{{end}}{{end}}" \
     "$(docker compose ps -q "${mount%%:*}")" 2>/dev/null
@@ -966,6 +1002,11 @@ from config import settings
 from services import importer, model_bundle as models
 alias, name = "vfy-install-alias:latest", "vfy-install-alias"
 out = {"error": None}
+if Path(settings.ollama_models_dir) != Path("/ollama"):  # the api mount the guard above inspected (#582)
+    out["error"] = (f"OLLAMA_MODELS_DIR is {settings.ollama_models_dir!r}, not /ollama, "
+                    "the path the mount guard checked; nothing was written")
+    print(json.dumps(out))
+    raise SystemExit(0)
 target = models.manifest_path(alias)
 try:
     own = models.manifest_path(settings.embed_model)
@@ -995,16 +1036,17 @@ finally:
 print(json.dumps(out))
 ENDPY
   al() { python3 -c "import json,sys;print(json.load(open('/tmp/vfy_alias.json')).get(sys.argv[1]))" "$1" 2>/dev/null; }
+  [ "$(al error)" = None ] || printf '      %s\n' "$(al error)"
   check_eq "the throwaway model name isn't reported before it is installed" "$(al reported_before)" "False"
   check_eq "a model installed from a bundle into the verify model copy is reported by Ollama's /api/tags" "$(al reported_after)" "True"
   check_eq "the throwaway model's manifest is removed afterwards" "$(al removed)" "True"
   check_eq "the embedding model's own files are left unchanged" "$(al embed_untouched)" "True"
   check_eq "the temporary bundle folder is removed" "$(al bundle_removed)" "True"
   [ -s /tmp/vfy_alias.json ] || sed 's/^/      /' /tmp/vfy_alias.err | tail -5
-  [ "$(al error)" = None ] || printf '      %s\n' "$(al error)"
 else
   check "the install-then-report check runs only on the verify model copy" 1 \
     "api and ollama must both mount rag-verify-ollama-models; found: '${alias_mounts}'"
+fi
 fi
 
 # ── tuning ───────────────────────────────────────────────────────────────────
@@ -1031,6 +1073,10 @@ check_eq "re-chunk completes" "$tstatus" "completed"
 after_chunks=$(api_get "/tune/job/$tjob" | jfield "['chunks_written']")
 [ "$after_chunks" -gt "$chunks_before" ]
 check "re-chunking with a smaller size yields more chunks" $? "$chunks_before -> $after_chunks"
+# A rebuild writes one chunk set per retained (digest, name) pair (#22), so
+# the re-chunked collection still meets the coverage rule (#258).
+check_eq "re-chunking is still offered after a re-chunk" \
+  "$(api_get "/tune/$C" | jfield "['can_rechunk']")" "True"
 
 # ── re-chunking after a replacement (#22, E17, E32) ──────────────────────────
 # Re-ingesting replaces a name's chunks and retained original, so a rebuild
@@ -1124,6 +1170,63 @@ wait_for_job "/tune/job/$tjob" 900 >/dev/null
 check_eq "re-embedding a chunks-only collection with new chunking is refused" \
   "$(api_get "/tune/job/$tjob" | jfield "['error_code']")" "SOURCES_REQUIRED"
 drop_collection "$SRCLESS"
+
+# ── a partially retained collection refuses re-chunking (#190, #208) ─────────
+# Chunks from policies.txt with no retained original, then a normal upload of
+# policies.md that is retained. Re-chunking from the retained subset alone
+# would drop every policies.txt chunk, so it must be refused before staging.
+MIXED="${PREFIX}Mixedsources"
+drop_collection "$MIXED"; make_collection "$MIXED"
+mixed_ingest() {
+  curl -s -m 600 -X POST "$API/ingest/upload" -F "collection=$MIXED" -F "strategy=fixed" \
+    -F "chunk_size=150" -F "min_chunk_size=40" -F "files=@$FIX/$1" > /tmp/vfy_m.json
+  wait_for_job "/ingest/job/$(jfield "['job_id']" < /tmp/vfy_m.json)" 900 >/dev/null
+}
+mixed_count() { api_get "/collections" | python3 -c "
+import json,sys; print([c['object_count'] for c in json.load(sys.stdin)['collections'] if c['name']=='$MIXED'][0])"; }
+mixed_names() { api_get "/collections" | python3 -c "
+import json,sys; print(sorted(c['name'] for c in json.load(sys.stdin)['collections']))"; }
+mixed_files() { (cd "$REPO_ROOT" && docker compose exec -T api python - "$MIXED") <<'ENDPY'
+import sys
+from services import weaviate_client as wc
+try:
+    coll = wc.get_client().collections.get(sys.argv[1])
+    print(sorted({o.properties.get("source_file") for o in coll.iterator()}))
+finally:
+    wc.close_client()
+ENDPY
+}
+mixed_ingest policies.txt
+(cd "$REPO_ROOT" && docker compose exec -T api sh -c "rm -rf /app/sources/$MIXED") >/dev/null 2>&1
+mixed_ingest policies.md
+mixed_before=$(mixed_count); names_before=$(mixed_names); files_before=$(mixed_files)
+check_eq "the mixed collection holds chunks from both files" "$files_before" "['policies.md', 'policies.txt']"
+for op in rechunk reembed; do
+  api_post "/tune/$op" "{\"collection\":\"$MIXED\",\"chunking_strategy\":\"fixed\",\"chunk_size\":80,\"min_chunk_size\":30}" > /tmp/vfy_tj.json
+  tjob=$(jfield "['job_id']" < /tmp/vfy_tj.json)
+  tune_wait "$tjob" 900 >/dev/null
+  api_get "/tune/job/$tjob" > /tmp/vfy_tjs.json
+  check_eq "#190 $op with new chunking on a partially retained collection is refused" \
+    "$(jfield "['error_code']" < /tmp/vfy_tjs.json)" "SOURCES_REQUIRED"
+  check_eq "#190 ... and names the source file with no retained original" \
+    "$(jfield "['error_detail']['uncovered_source_files']" < /tmp/vfy_tjs.json)" "['policies.txt']"
+  check_eq "#190 ... and omits none" \
+    "$(jfield "['error_detail']['uncovered_source_files_omitted']" < /tmp/vfy_tjs.json)" "0"
+  check_eq "#190 ... and leaves every stored chunk in place" "$(mixed_count)" "$mixed_before"
+  check_eq "#190 ... and leaves both source files' chunks in place" "$(mixed_files)" "$files_before"
+  check_eq "#190 ... and leaves no staging or recovery collection behind" "$(mixed_names)" "$names_before"
+done
+api_post "/tune/reembed" "{\"collection\":\"$MIXED\"}" > /tmp/vfy_tj.json
+tjob=$(jfield "['job_id']" < /tmp/vfy_tj.json)
+check_eq "#190 re-embedding the existing chunk text still completes" \
+  "$(tune_wait "$tjob" 1800)" "completed"
+check_eq "#190 ... and keeps every chunk" "$(mixed_count)" "$mixed_before"
+api_post "/tune/reindex" "{\"collection\":\"$MIXED\",\"index_type\":\"flat\",\"distance_metric\":\"cosine\"}" > /tmp/vfy_tj.json
+tjob=$(jfield "['job_id']" < /tmp/vfy_tj.json)
+check_eq "#190 re-indexing a partially retained collection still completes" \
+  "$(tune_wait "$tjob" 1800)" "completed"
+check_eq "#190 ... and keeps both source files' chunks" "$(mixed_files)" "$files_before"
+drop_collection "$MIXED"
 
 # ── #328 (reviewer): retained originals with no stored chunks ────────────────
 # A file that produces no chunks is still retained at ingest. With nothing to
@@ -1263,6 +1366,12 @@ print(d['status'] + ('-writing' if d['chunks_written'] > 0 else ''))" 2>/dev/nul
     # the restart kills it there.
     builds_during=$(cd "$REPO_ROOT" && docker compose exec -T api sh -c 'ls -d /app/uploads/export-* 2>/dev/null' | sort)
     killed=$(comm -13 <(printf '%s\n' "$builds_before") <(printf '%s\n' "$builds_during") | grep '^/app/uploads/export-' || true)
+    # Reviewer-added (#945): a killed model install's blob copy in the model
+    # store, and a look-alike the sweep must keep, for the restart to sweep.
+    mcopy=/ollama/models/blobs/sha256-$(printf '0%.0s' $(seq 1 64)).vfy945aa.partial
+    mlook=/ollama/models/blobs/sha256-$(printf '0%.0s' $(seq 1 64)).vfy945a.partial
+    (cd "$REPO_ROOT" && docker compose exec -T api sh -c 'test -d /ollama/models/blobs && printf x > "$1" && printf x > "$2"' sh "$mcopy" "$mlook")
+    mplanted=$?
     _rag_require_lock_owner
     (cd "$REPO_ROOT" && docker compose restart --timeout 0 api) >/dev/null 2>&1
     for _ in $(seq 1 90); do [ "$(api_code "$API/health")" = "200" ] && break; sleep 2; done
@@ -1298,6 +1407,11 @@ ENDPY
       "$([ "$left" = checked ] && echo 0 || echo 1)" "still there: $left"
     check "the restart sweep keeps completed packages" "$([ -f "$EXPORTS/$PKG" ] && echo 0 || echo 1)" \
       "$EXPORTS/$PKG is gone"
+    mleft=$(cd "$REPO_ROOT" && docker compose exec -T api sh -c \
+      'for p in "$@"; do if [ -e "$p" ] || [ -L "$p" ]; then echo "${p##*/}"; fi; done; rm -f "$@"' sh "$mcopy" "$mlook")
+    check "the restart removes an interrupted model install's blob copy and keeps a look-alike (#945)" \
+      "$([ "$mplanted" = 0 ] && [ "$mleft" = "${mlook##*/}" ] && echo 0 || echo 1)" \
+      "planted: $mplanted; still there: ${mleft:-nothing}"
   fi
 
   # An import killed part-way reads `failed` with INTERRUPTED (#309): the same
@@ -1352,6 +1466,7 @@ fi
 # originals, the package and the metrics must all land under the stored name.
 SC="$(printf %s "${PREFIX:0:1}" | tr '[:lower:]' '[:upper:]')${PREFIX:1}Spelling"
 SL="$(printf %s "${SC:0:1}" | tr '[:upper:]' '[:lower:]')${SC:1}"
+spsid=""
 drop_collection "$SC"
 api_post "/collections" "{\"name\":\"$SL\"}" > /tmp/vfy_sp_create.json
 check_eq "#372: creating '$SL' answers the stored name" \
@@ -1393,9 +1508,50 @@ else
   spc=$(api_get "/metrics/latency?collection=$SC&history_limit=0" | jfield "['total_records']")
   check "#372: the metrics filter finds the query under both spellings" \
     "$([ -n "$spl" ] && [ "$spl" -ge 1 ] && [ "$spl" = "$spc" ] && echo 0 || echo 1)" "lowercase=$spl stored=$spc"
+  # A gold-standard session generated under the lowercase spelling is filed
+  # under the stored name, so an export of the stored name carries it (#472).
+  api_post "/goldstandard/generate" "{\"collection\":\"$SL\",\"sample_size\":1}" > /tmp/vfy_sp_gen.json
+  spsid=$(jfield "['session_id']" < /tmp/vfy_sp_gen.json)
+  check "#472: a generation under '$SL' starts" "$([ -n "$spsid" ] && echo 0 || echo 1)" \
+    "$(head -c 300 /tmp/vfy_sp_gen.json)"
+  if [ -n "$spsid" ]; then
+    # The packager exports a session whatever its status, so any terminal
+    # status will do: one bad model reply mustn't fail the #472 checks.
+    spstatus=$(wait_for_job "/goldstandard/session/$spsid" 900)
+    case "$spstatus" in completed|failed|partial|cancelled) spdone=0 ;; *) spdone=1 ;; esac
+    check "#472: the generation under '$SL' ends" "$spdone" "status=$spstatus"
+    check_eq "#472: the session is recorded under '$SC'" \
+      "$(api_get "/goldstandard/session/$spsid" | jfield "['collection']")" "$SC"
+    api_post "/export" "{\"encryption\":\"none\",\"collection\":\"$SC\",\"include_models\":false}" > /tmp/vfy_sp_gexp.json
+    spgjob=$(jfield "['job_id']" < /tmp/vfy_sp_gexp.json)
+    check_eq "#472: the export of '$SC' after the generation completes" \
+      "$(wait_for_job "/export/job/$spgjob" 1800)" "completed"
+    spgpkg=$(api_get "/export/job/$spgjob" | jfield "['filename']")
+    python3 - "$EXPORTS/$spgpkg" "$spsid" "$SC" <<'ENDPY'
+import json, sys, tarfile
+pkg, sid, stored = sys.argv[1:]
+want = "goldstandard/%s.json" % sid          # under the package's top folder
+try:
+    with tarfile.open(pkg) as t:
+        member = next(m for m in t.getmembers()
+                      if m.isfile() and (m.name == want or m.name.endswith("/" + want)))
+        session = json.load(t.extractfile(member))
+except Exception as exc:                      # noqa: BLE001 -- reported as the failure
+    print("cannot read %s from %s: %s %s" % (want, pkg, type(exc).__name__, exc)); sys.exit(1)
+ok = session.get("session_id") == sid and session.get("collection") == stored
+print("session_id=%s collection=%s" % (session.get("session_id"), session.get("collection")))
+sys.exit(0 if ok else 1)
+ENDPY
+    check "#472: the export of '$SC' carries the session generated under '$SL'" $? \
+      "package $spgpkg"
+    [ -n "$spgpkg" ] && [ "$spgpkg" != "None" ] && rm -f "$EXPORTS/$spgpkg"
+  fi
 fi
 [ -n "$sppkg" ] && rm -f "$EXPORTS/$sppkg"
 drop_collection "$SC"
+# The session file outlives its collection by design (spec §8 rule 4).
+[ -z "$spsid" ] || (cd "$REPO_ROOT" && docker compose exec -T api \
+  rm -f "/app/uploads/goldstandard_sessions/$spsid.json") >/dev/null 2>&1 || true
 
 # ── downloading a package, and expiry (#677) ─────────────────────────────────
 # A full download through the proxy deletes a package exported here; an
@@ -1483,9 +1639,9 @@ kpub=$(cd "$REPO_ROOT" && docker compose exec -T api grep '^# public key: ' "/ap
 # Two key builds of one collection in the same second (#860), run in the API
 # container with the build's clock fixed to a past second no export uses: the
 # second gets `-2` (RAG_EXPORT_SPECIFICATIONS.md §4.1) and all four files are
-# kept. The collision is forced: two real builds of one collection can differ
-# in <id8> (chunks.jsonl's key order follows Weaviate's, #863), so both builds
-# are given the first build's plain stem through a wrapped package_stem. Only
+# kept. The collision is forced, so the check doesn't depend on two builds
+# getting the same <id8>: both builds are given the first build's plain stem
+# through a wrapped package_stem. Only
 # these builds are patched; export output is unchanged. Every file the builds open for writing in ./exports is recorded through
 # Python's `open` audit event, so "no unencrypted archive" is checked on each
 # write instead of by sampling the folder (#860): only the encrypted package's

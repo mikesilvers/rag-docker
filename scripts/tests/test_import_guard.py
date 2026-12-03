@@ -10,6 +10,7 @@ collection fails as Weaviate 1.39.6 answers it (422 "class name X already exists
 checked at runtime for #391). Orderings are arranged with events, not sleeps.
 """
 import asyncio
+import gc
 import json
 import os
 import sys
@@ -349,6 +350,121 @@ class ImportGuardTests(unittest.TestCase):
         self.release.set()
         self.assertTrue(self.wait_finished(loop, first_id))
 
+    def test_a_refused_import_leaves_the_claim_with_its_holder(self):
+        # The refused job's own cleanup must not release the first job's claim:
+        # a third import of the target, while the first still builds, is refused too.
+        loop = self.new_loop()
+        self.packages.update({"a.tar.gz": "Held", "b.tar.gz": "Held", "c.tar.gz": "Held"})
+        first_id = self.start(loop, "a.tar.gz", "abort")
+        self.assertTrue(self.wait_arrived(loop, 1), self.job(first_id))
+        second_id = self.start(loop, "b.tar.gz", "abort")
+        self.assertTrue(self.wait_finished(loop, second_id, timeout=2.0), self.job(second_id))
+        self.assert_refused(self.job(second_id), "Held")
+        self.assertEqual(getattr(importer, "_targets", {}), {"Held": first_id})
+        third_id = self.start(loop, "c.tar.gz", "rename")
+        self.assertTrue(self.wait_finished(loop, third_id, timeout=2.0), self.job(third_id))
+        self.assert_refused(self.job(third_id), "Held")
+        self.assertEqual(self.marker_owner("Held"), first_id)
+        self.release.set()
+        self.assertTrue(self.wait_finished(loop, first_id))
+        self.assertEqual(self.job(first_id)["status"], "completed", self.job(first_id))
+        self.assertEqual(self.built, ["Held"])
+
+    def test_the_claim_comes_before_the_deleting_check(self):
+        # The claim is taken before the COLLECTION_DELETING check as well: a
+        # second abort import of a claimed target is refused for the import in
+        # progress, whatever the delete registry says.
+        loop = self.new_loop()
+        self.packages.update({"a.tar.gz": "Gone", "b.tar.gz": "Gone"})
+        first_id = self.start(loop, "a.tar.gz", "abort")
+        self.assertTrue(self.wait_arrived(loop, 1), self.job(first_id))
+        with patch.object(writes, "delete_in_progress", return_value=True):
+            second_id = self.start(loop, "b.tar.gz", "abort")
+            if not self.wait_finished(loop, second_id, timeout=2.0):
+                self.release.set()
+                self.assertTrue(self.wait_finished(loop, second_id), self.job(second_id))
+        self.assert_refused(self.job(second_id), "Gone")
+        self.release.set()
+        self.assertTrue(self.wait_finished(loop, first_id))
+
+    def test_a_refused_import_installs_no_model(self):
+        # The claim comes before model installation: an import refused for the
+        # import in progress never reaches _ensure_models, so it installs nothing.
+        seen = []
+
+        def record(pkg, manifest):
+            seen.append(Path(pkg).name)
+            return []
+        with patch.object(importer, "_ensure_models", side_effect=record):
+            loop = self.new_loop()
+            self.packages.update({"a.tar.gz": "Models", "b.tar.gz": "Models"})
+            first_id = self.start(loop, "a.tar.gz", "abort")
+            self.assertTrue(self.wait_arrived(loop, 1), self.job(first_id))
+            second_id = self.start(loop, "b.tar.gz", "abort")
+            self.assertTrue(self.wait_finished(loop, second_id, timeout=2.0), self.job(second_id))
+            self.assert_refused(self.job(second_id), "Models")
+            self.assertEqual(seen, ["a.tar.gz"])
+            self.release.set()
+            self.assertTrue(self.wait_finished(loop, first_id))
+            self.assertEqual(self.job(first_id)["status"], "completed", self.job(first_id))
+
+    def test_the_target_is_held_during_model_installation(self):
+        # #492's decision: the holder keeps the target for its whole model
+        # install, so a second import is refused while the first still installs.
+        installing = threading.Event()
+        installed = threading.Event()
+        self.addCleanup(installed.set)
+        seen = []
+
+        def install(pkg, manifest):
+            seen.append(Path(pkg).name)
+            if Path(pkg).name == "a.tar.gz":
+                installing.set()
+                assert installed.wait(10)
+            return []
+        with patch.object(importer, "_ensure_models", side_effect=install):
+            loop = self.new_loop()
+            self.packages.update({"a.tar.gz": "Installing", "b.tar.gz": "Installing"})
+            first_id = self.start(loop, "a.tar.gz", "abort")
+            self.assertTrue(wait_until(installing.is_set), self.job(first_id))
+            second_id = self.start(loop, "b.tar.gz", "abort")
+            if not self.wait_finished(loop, second_id, timeout=2.0):
+                # Without the claim the second gets past the install and builds.
+                installed.set()
+                self.release.set()
+                self.assertTrue(self.wait_finished(loop, second_id), self.job(second_id))
+            self.assert_refused(self.job(second_id), "Installing")
+            self.assertEqual(seen, ["a.tar.gz"])
+            self.assertEqual(self.arrived, [])
+            installed.set()
+            self.release.set()
+            self.assertTrue(self.wait_finished(loop, first_id))
+            self.assertEqual(self.job(first_id)["status"], "completed", self.job(first_id))
+            self.assertEqual(self.built, ["Installing"])
+
+    def test_a_target_is_free_again_after_model_installation_fails(self):
+        # A failed model install now happens while the target is claimed: the
+        # job's end still releases it, so the next import of it runs.
+        def install(pkg, manifest):
+            if Path(pkg).name == "a.tar.gz":
+                raise importer.PackageError("EMBEDDING_MODEL_MISSING", "no model",
+                                            {"model": "m"})
+            return []
+        with patch.object(importer, "_ensure_models", side_effect=install):
+            loop = self.new_loop()
+            self.packages.update({"a.tar.gz": "Unmodelled", "b.tar.gz": "Unmodelled"})
+            first_id = self.start(loop, "a.tar.gz", "abort")
+            self.assertTrue(self.wait_finished(loop, first_id))
+            first = self.job(first_id)
+            self.assertEqual((first["status"], first["error_code"]),
+                             ("failed", "EMBEDDING_MODEL_MISSING"), first)
+            self.assertTrue(wait_until(lambda: not getattr(importer, "_targets", {})))
+            self.release.set()
+            second_id = self.start(loop, "b.tar.gz", "abort")
+            self.assertTrue(self.wait_finished(loop, second_id))
+            self.assertEqual(self.job(second_id)["status"], "completed", self.job(second_id))
+            self.assertEqual(self.built, ["Unmodelled"])
+
     def test_a_target_is_free_again_after_its_import_fails(self):
         loop = self.new_loop()
         self.fail_build.add("Broken")
@@ -379,6 +495,166 @@ class ImportGuardTests(unittest.TestCase):
         self.assertTrue(self.wait_finished(loop, job_id))
         self.assertEqual(self.job(job_id)["status"], "completed", self.job(job_id))
 
+    # #871: a task cancelled before its worker starts still ends its job.
+    CANCELLED = ("CancelledError: the import was cancelled before it finished. "
+                 "Start the import again.")
+
+    def start_and_cancel(self, loop, filename, before_cancel=None):
+        """Starts an import, cancels its task (after awaiting `before_cancel(job_id)`
+        when given, else before the task runs a step) and waits for the task to
+        end; returns the job id once the task's done callback has run."""
+        async def run():
+            before = asyncio.all_tasks()
+            job_id = await importer.start_import_job(filename, "abort")
+            (task,) = asyncio.all_tasks() - before - {asyncio.current_task()}
+            if before_cancel is not None:
+                await before_cancel(job_id)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            await asyncio.sleep(0)               # the done callback has run
+            return job_id
+        return loop.run_until_complete(run())
+
+    def test_an_import_cancelled_before_its_worker_runs_is_settled(self):
+        loop = self.new_loop()
+        self.packages["q.tar.gz"] = "Queued"
+        seen = []
+
+        class Record(dict):
+            # Whether the package name is still claimed when the status is written.
+            def update(self, *args, **kwargs):
+                if "status" in dict(*args, **kwargs):
+                    seen.append((dict(*args, **kwargs)["status"], importer.package_busy("q.tar.gz")))
+                dict.update(self, *args, **kwargs)
+
+        async def watch(job_id):
+            # The store here is unbound, so it holds the record object it is given.
+            importer._jobs[job_id] = Record(importer._jobs[job_id])
+
+        with self.assertLogs("services.importer", "WARNING") as logs:
+            job_id = self.start_and_cancel(loop, "q.tar.gz", watch)
+        warned = [r for r in logs.records if "cancelled before it started" in r.getMessage()]
+        self.assertEqual(len(warned), 1, logs.output)    # a warning, without a traceback (#932)
+        self.assertIsNone(warned[0].exc_info)
+        job = self.job(job_id)
+        self.assertEqual((job["status"], job["error_code"], job["error"]),
+                         ("failed", "IMPORT_FAILED", self.CANCELLED), job)
+        self.assertEqual(seen, [("failed", False)])   # the name was free before the status changed
+        self.assertFalse(importer.package_busy("q.tar.gz"))
+        self.assertEqual(self.arrived, [])
+        # a worker that starts late finds its job settled and runs nothing
+        with patch.object(importer, "_run", side_effect=AssertionError("a late worker ran")):
+            importer._worker(job_id, "q.tar.gz", "abort")
+        self.assertNotIn(job_id, importer._abandoned)
+        self.assertNotIn(job_id, importer._started)
+        self.assertEqual(self.job(job_id)["status"], "failed")
+
+    def test_an_import_whose_task_fails_before_its_worker_runs_is_settled(self):
+        # #932: a task that ends with an error before its worker runs (to_thread
+        # itself raised, as when the executor is shut down) frees the package
+        # name, then reads failed IMPORT_FAILED with the error's own type and
+        # message, and the warning carries its traceback.
+        loop = self.new_loop()
+        self.packages["f.tar.gz"] = "Refused"
+        real = asyncio.to_thread
+
+        async def refusing(fn, *args, **kwargs):
+            if getattr(fn, "__name__", "") == "_worker":
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            return await real(fn, *args, **kwargs)
+
+        async def run():
+            before = asyncio.all_tasks()
+            job_id = await importer.start_import_job("f.tar.gz", "abort")
+            (task,) = asyncio.all_tasks() - before - {asyncio.current_task()}
+            with self.assertRaises(RuntimeError):
+                await task
+            await asyncio.sleep(0)               # the done callback has run
+            return job_id
+
+        with patch.object(asyncio, "to_thread", side_effect=refusing), \
+                self.assertLogs("services.importer", "WARNING") as logs:
+            job_id = loop.run_until_complete(run())
+        self.addCleanup(importer._abandoned.discard, job_id)   # out of scope here (#932)
+        job = self.job(job_id)
+        self.assertEqual((job["status"], job["error_code"], job["error"]),
+                         ("failed", "IMPORT_FAILED",
+                          "RuntimeError: cannot schedule new futures after shutdown"), job)
+        self.assertFalse(importer.package_busy("f.tar.gz"))
+        self.assertEqual(self.arrived, [])
+        warned = [r for r in logs.records if "failed before it started" in r.getMessage()]
+        self.assertEqual(len(warned), 1, logs.output)
+        self.assertIsInstance(warned[0].exc_info[1], RuntimeError)
+        self.assertEqual(str(warned[0].exc_info[1]), "cannot schedule new futures after shutdown")
+
+    def test_a_failed_pre_worker_import_task_is_not_reported_as_unretrieved(self):
+        # #932: the done callback retrieves the task's exception, so asyncio
+        # doesn't also report "Task exception was never retrieved" for a task
+        # nobody awaits, as the route's task isn't.
+        loop = self.new_loop()
+        self.packages["u.tar.gz"] = "Unretrieved"
+        reported = []
+        loop.set_exception_handler(lambda _loop, context: reported.append(context))
+        real = asyncio.to_thread
+
+        async def refusing(fn, *args, **kwargs):
+            if getattr(fn, "__name__", "") == "_worker":
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            return await real(fn, *args, **kwargs)
+
+        with patch.object(asyncio, "to_thread", side_effect=refusing), \
+                self.assertLogs("services.importer", "WARNING"):
+            job_id = self.start(loop, "u.tar.gz", "abort")      # the task is never awaited
+            self.assertTrue(self.wait_finished(loop, job_id))
+        self.addCleanup(importer._abandoned.discard, job_id)   # out of scope here (#932)
+        loop.run_until_complete(asyncio.sleep(0))
+        gc.collect()                         # a task reports an unretrieved exception when freed
+        self.assertEqual(self.job(job_id)["error"],
+                         "RuntimeError: cannot schedule new futures after shutdown")
+        self.assertEqual([c.get("message") for c in reported], [])
+
+    def test_an_import_whose_worker_started_is_not_settled_by_its_task(self):
+        loop = self.new_loop()
+        self.packages["r.tar.gz"] = "Running"
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def worker(*args, **kwargs):
+            entered.set()
+            release.wait(10)
+
+        async def worker_in(job_id):
+            self.assertTrue(await asyncio.get_running_loop().run_in_executor(None, entered.wait, 10))
+
+        with patch.object(importer, "_run", side_effect=worker):
+            job_id = self.start_and_cancel(loop, "r.tar.gz", worker_in)
+            state = (self.job(job_id)["status"], importer.package_busy("r.tar.gz"),
+                     job_id in importer._started, job_id in importer._abandoned)
+            release.set()
+        self.assertEqual(state, ("queued", True, False, False))
+        # the stub worker never ran _run's finally, so release what it would have
+        importer._release_package("r.tar.gz")
+
+
+    def test_a_completed_import_is_not_changed_by_its_task_ending(self):
+        # The done callback of a task whose worker ran leaves the job as its
+        # worker settled it, and keeps no bookkeeping for it (#871).
+        loop = self.new_loop()
+        self.packages["c.tar.gz"] = "Completed"
+        self.release.set()
+        before = asyncio.all_tasks(loop)
+        job_id = self.start(loop, "c.tar.gz", "abort")
+        self.assertTrue(self.wait_finished(loop, job_id))
+        pending = [t for t in asyncio.all_tasks(loop) - before if not t.done()]
+        if pending:
+            loop.run_until_complete(asyncio.wait(pending, timeout=5))
+        loop.run_until_complete(asyncio.sleep(0))      # the done callback has run
+        job = self.job(job_id)
+        self.assertEqual((job["status"], job["error_code"], job["error"]), ("completed", None, None), job)
+        self.assertNotIn(job_id, importer._started)
+        self.assertNotIn(job_id, importer._abandoned)
+        self.assertFalse(importer.package_busy("c.tar.gz"))
 
 if __name__ == "__main__":
     unittest.main()

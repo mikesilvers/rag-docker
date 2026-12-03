@@ -431,6 +431,91 @@ controls, and keeps the Collections page's list and Access without "+ New Collec
 
 **Verify.** `scripts/verify/stack.sh run --query-only` (§10.11).
 
+### 2.7 External Ollama Mode (#673)
+
+The stack uses an Ollama it doesn't run, usually one installed natively on the same machine for its GPU, instead of
+its own `ollama` container. It is opt-in: only `docker compose -f docker-compose.yml -f docker-compose.external-ollama.yml
+...` turns it on, alone or listed last after LAN mode's and query-only mode's files; the contained stack stays the
+default. It applies to full and query-only instances. README "External Ollama (native)" is the setup guide for
+macOS, Linux and Windows (Windows not yet verified); tested with Ollama v0.40.18 (on Linux by the CI job; on macOS
+the relay below was checked against it, a full macOS verify run still to come), and older than 0.3.14 isn't
+supported.
+
+**File:** `docker-compose.external-ollama.yml`. Over the base file:
+- `ollama`: `profiles: [contained-ollama]`, never enabled, so it is neither created nor started;
+- `ollama-relay` (#966): `nginx:1.29-alpine` (the `proxy` image), on `rag-internal` with the alias `ollama`,
+  `extra_hosts: ["host.docker.internal:host-gateway"]`, `OLLAMA_RELAY_PORT: "11434"`, and one read-only mount,
+  `proxy/ollama-relay.conf.template` at `/etc/nginx/templates/default.conf.template`; no published port. It listens
+  on `OLLAMA_RELAY_PORT` and forwards only `/api/chat`, `/api/embed`, `/api/tags`, `/api/version` and `/api/ps` (the
+  calls listed below), unbuffered, with no body limit and 3600 s timeouts, to `http://host.docker.internal:<port>`,
+  which reaches the host (Docker Desktop: the host's loopback; Linux: the `docker0` address); it answers any other
+  path, model management included, with 403 itself (#972). Ollama on loopback answers 403 to a request whose `Host` isn't a local name (`localhost`,
+  `*.local`, `*.internal`, a private address), so the name `ollama` can't go to the host directly; the relay's
+  `Host` is `host.docker.internal:<port>`. `api` and `weaviate` set no `extra_hosts`: `OLLAMA_HOST` stays `ollama`,
+  Weaviate's `TEXT2VEC_OLLAMA_APIENDPOINT` and every collection's stored endpoint stay `http://ollama:11434`,
+  nothing is migrated, reindex's endpoint check (§3.1, tuning) keeps passing, and moving between the modes needs
+  nothing but a `down` first: Compose neither stops nor removes a running container of a profile-disabled service,
+  so a contained stack is stopped with `docker compose down` without the overlay (volumes kept) before external
+  mode starts, or its `ollama` container would answer to the relay's name too;
+- `api`: `RAG_EXTERNAL_OLLAMA: "true"`, `depends_on: !override` with `weaviate` healthy and `ollama-relay` started, and `volumes: !override`
+  with the base file's api mounts except `ollama_models:/ollama`. A user's own override file comes before it in the
+  `-f` list; api mounts it adds are dropped unless repeated in a later file.
+
+**The host's Ollama.** Listens on port 11434: on loopback with Docker Desktop, on the `docker0` address on Linux,
+never `0.0.0.0` (it has no authentication). On Linux the `docker0` bind needs a firewall rule as well, since Linux
+accepts packets for that address on any interface: TCP 11434 is accepted on `lo`, `docker0` and `br-+` and dropped on
+every other interface (the README gives the `iptables` lines). It is shared with other apps and models, so rag-docker never pulls,
+creates, copies, deletes or unloads a model in it and never changes its server-wide settings (`OLLAMA_KEEP_ALIVE`,
+`OLLAMA_NUM_PARALLEL`, `OLLAMA_CONTEXT_LENGTH`). Its only calls are `/api/chat`, `/api/embed` (below) and the reads
+`/api/tags`, `/api/version` and `/api/ps`.
+
+**Per-request options, in both modes.** Every `/api/chat` request carries `"options": {"num_ctx": OLLAMA_NUM_CTX}`
+(default 2048) and `"keep_alive": OLLAMA_KEEP_ALIVE` (default `5m`), Ollama 0.3.14's defaults, so the contained
+stack's results don't change. Every embedding request carries `keep_alive` and no `num_ctx`: the embedding model
+keeps its own context (`nomic-embed-text` sets 8192), as Weaviate's own calls do. Weaviate's text2vec-ollama
+embedding calls (ingest of records without a vector, `semantic` and `hybrid` questions) can't carry options; they use
+the Ollama server's settings in either mode.
+
+**Embedding endpoint (#936).** `embed()` calls `POST /api/embed` with `{"model", "input", "keep_alive"}` and returns the
+first of `embeddings` (`[]` when there is none, for an empty text): the endpoint and input Weaviate 1.40.2's
+text2vec-ollama uses (plus `keep_alive`, which doesn't change the vector) for documents and for `semantic` and `hybrid`
+questions, so the API's `hnsw` and `flat` query vectors are the vectors Weaviate makes for the same text. Any error
+status (a missing model's 404 included) is an error. The older `/api/embeddings` isn't called. It returns another
+vector: for `nomic-embed-text` on Ollama 0.3.14 and v0.40.18, `/api/embeddings` returns the model's raw vector and
+`/api/embed` the same vector at unit length (Ollama's `server/routes.go` normalises in `EmbedHandler` only; suite 03
+reports both norms on 0.3.14). Stored vectors are unit length, so a query vector from `/api/embeddings` kept the order
+of results but put `dot` and `l2-squared` citation scores on another scale (cosine is unaffected). Stored vectors are
+Weaviate's either way: nothing needs re-embedding.
+
+**Health (§3.1).** The model check is tag-exact in both modes (a name without a tag is `:latest`). `/health/details`
+reports `services.ollama.version` in both modes. In external mode `resources.memory` is
+`{"status": "external", "note": ...}` with no Docker-memory recommendation, and `resources.ollama_loaded` lists what
+Ollama has loaded (`/api/ps`: `name`, `size`, `size_vram`, `expires_at`), or is `null` with
+`resources.ollama_loaded_note`; information only. A missing model keeps `/health` at 503, as in the contained stack.
+
+**Start-up.** In the background, the API reads `/api/tags` once (10 s at most) and logs one line per missing model:
+`Ollama model missing: <name:tag>. On the Ollama host, run: ollama pull <name:tag>` (external) or `... Run: docker
+compose exec ollama ollama pull <name:tag>` (contained); an unreachable Ollama is one line.
+
+**Packages.** In external mode `model_bundle.store_available()` is false whatever is mounted. Import and the loader
+check the embedding model and the answer model through `/api/tags` and never install a bundled model
+(RAG_EXPORT_SPECIFICATIONS §6.3); `POST /export` with `include_models: true` answers **400 `MODELS_NOT_EXPORTABLE`**.
+`install-offline.sh --external-ollama` restores no model weights, starts with the overlay and prints the
+`ollama pull` lines.
+
+**Checking a setup.** `bash scripts/check-external-ollama.sh` checks on the host what listens on port 11434 (`lsof`
+on macOS, `ss` on Linux; loopback, and on Linux the `docker0` address, are fine, the `docker0` line saying it holds
+only with the firewall rule, which the helper can't see; a wildcard or any other address is a warning; nothing
+listening is a problem, on macOS with a note that `lsof` without root sees only this user's sockets), then runs `python -m ollama_check` in the api container (the mode; in external mode, that `ollama` resolves to
+one IPv4 address, more being a problem that names a leftover contained `ollama` container and the
+`docker compose down --remove-orphans` without the overlay, checked before any request; reaching Ollama and its
+version, each model tag-exact with its `ollama pull` line). Exit 0 all passed, 3 with warnings, 1 a problem, 2 usage;
+`--host-only` runs only the listener check. Both only read.
+
+**Verify.** `scripts/verify/stack.sh run --external-ollama` on a host whose native Ollama follows the guide, and the
+CI job `external-ollama` on Linux (§10.12). In that mode a suite that would pull or delete a model skips
+(`23_llm_split`, whose helper `llm_split.py` also refuses), so the harness never writes to the host's Ollama either.
+
 ---
 
 ## 3. API Service Specification
@@ -482,7 +567,8 @@ The full report, for Developers and AI Engineers, with a session or a service ke
       "llm": { "status": "ok", "latency_ms": 5, "model": "llama3.1:8b" },
       "build_llm": { "status": "ok", "latency_ms": 5, "model": "llama3.1:8b" },
       "embed": { "status": "ok", "latency_ms": 5, "model": "nomic-embed-text" },
-      "same_model": true
+      "same_model": true,
+      "version": "0.3.14"
     }
   },
   "resources": {
@@ -499,7 +585,11 @@ The full report, for Developers and AI Engineers, with a session or a service ke
 
 `llm` is the answer model (`ANSWER_LLM_MODEL`), `build_llm` the build model (`BUILD_LLM_MODEL`), each
 falling back to `LLM_MODEL` (#671); a missing one of either makes the response 503. `same_model` is true when
-they are one model (`x` and `x:latest` are); it never affects the status.
+they are one model (`x` and `x:latest` are); it never affects the status. A model is present only when Ollama lists
+its exact `name:tag`, a name without a tag being `:latest` (#673). `version` is the running Ollama's
+(`GET /api/version`), or `null`; it never affects the status (#673). With an external Ollama (§2.7) `resources` is
+`{"memory": {"status": "external", "note": ...}, "ollama_loaded": [...]}`: no Docker-memory recommendation, and
+what Ollama has loaded, information only.
 
 **Weaviate is probed through the client, not over plain HTTP.** A bare `GET
 /v1/.well-known/ready` cannot detect a client/server version mismatch: the server
@@ -815,11 +905,35 @@ API keeps answering other requests meanwhile.
 
 **Member-count and ratio caps (#28).** Each ZIP may hold at most `max_zip_members` entries (env
 `MAX_ZIP_MEMBERS`, default 5,000), counted per ZIP over every entry in its central directory:
-files, folders, unsupported files, macOS metadata and members whose path leaves the archive. The
-count is checked as soon as the ZIP is opened, before anything else; a count equal to the cap is
-accepted. Over it: 400 `ARCHIVE_TOO_MANY_MEMBERS`, `'<zip>' holds 5,001 entries, more than 5,000,
-the most one zip may hold, so nothing from it was imported. Split it into smaller zips and upload
-them in separate imports.`, `detail` `{"file": "<zip>", "members": [], "members_omitted": 0}`.
+files, folders, unsupported files, macOS metadata and members whose path leaves the archive. A
+count equal to the cap is accepted. Over it: 400 `ARCHIVE_TOO_MANY_MEMBERS`, `'<zip>' holds 5,001
+entries, more than 5,000, the most one zip may hold, so nothing from it was imported. Split it into
+smaller zips and upload them in separate imports.`, `detail` `{"file": "<zip>", "members": [],
+"members_omitted": 0}`. The count is checked three times, all before any member is read and before
+the declared total and the ratio (#928, #947). First, before zipfile opens the ZIP, on its
+declared entry count, the count in its end-of-central-directory record (the ZIP64 record's count,
+for a ZIP64 archive), found as zipfile finds it, also when the ZIP ends with an archive comment: a
+ZIP that declares more than the cap is refused without its central directory being loaded. Second,
+still before zipfile opens it, on the central directory's own file headers, counted one at a time
+from where zipfile would read the directory (data prepended to the archive allowed for) and only
+until the count passes the cap, since zipfile reads every entry the directory holds whatever the
+record declares: a ZIP whose record declares the cap or fewer but whose directory holds more is
+refused without its directory being loaded too, and the message then names the cap + 1 (5,001 by
+default, #947). A record whose central directory would start before the file's first byte, or whose
+ZIP64 locator or record doesn't hold together, is refused as `ARCHIVE_UNREADABLE` there (#947). The
+plain end record's directory offset field isn't compared with the file there: zipfile takes a gap
+between it and where the directory starts as data prepended to the archive, which it accepts, so a
+wrong offset can't be told from prepended data before zipfile opens the ZIP. A wrong offset is
+refused as `ARCHIVE_UNREADABLE` by zipfile's member reads instead, after the count has been checked
+(`test_a_directory_offset_that_doesnt_match_the_file_is_unreadable`,
+`test_a_wrong_offset_doesnt_hide_an_understated_count`, #976). A missing record refuses nothing
+there, and zipfile decides as before: a ZIP it can't open is refused as `ARCHIVE_UNREADABLE`, and
+one it opens is counted next. A damaged directory header before the cap is passed refuses nothing
+there either: zipfile then refuses the ZIP as `ARCHIVE_UNREADABLE`, having loaded at most the
+entries before it. Third, once zipfile has opened the ZIP, on the entries it loaded, as a backstop.
+Once the count passes, zipfile still reads the whole central directory and keeps each entry's name,
+extra field and comment, so its memory can peak at about twice the directory's size. Nothing bounds
+the directory's size but the 512 MB request limit above: an accepted limit (#976).
 
 A member of 1 MiB (1,048,576 bytes) or more, uncompressed, may expand to at most
 `max_zip_member_ratio` (env `MAX_ZIP_MEMBER_RATIO`, default 200) times its compressed size;
@@ -827,9 +941,11 @@ smaller members are exempt, and exactly the ratio is accepted. It is checked on 
 ZIP declares, after the declared total and before any member is read, and again, as a backstop, on
 the bytes the ZIP layer decompresses for each member, after every block read. With CPython's
 zipfile that second check doesn't trigger: zipfile stops reading a member at its declared
-uncompressed size, so a member whose header understates its size fails its CRC check and is
-refused as unreadable (`ARCHIVE_UNREADABLE`, `damaged: Bad CRC-32 ...`), not as
-`ARCHIVE_RATIO_TOO_HIGH`. Only the ZIP layer counts:
+uncompressed size, so a member whose header understates its size usually fails its CRC check
+and is refused as unreadable (`ARCHIVE_UNREADABLE`, `damaged: Bad CRC-32 ...`), not as
+`ARCHIVE_RATIO_TOO_HIGH`. If the header's CRC was also computed over the truncated data, the
+member reads cleanly as a shorter member and isn't refused; that is still safe, since zipfile
+never decompresses beyond the declared size. Only the ZIP layer counts:
 a `.json.gz` or `.jsonl.gz` member's gzip output counts toward the expansion cap, not its ratio.
 Over it, whatever else was found: 400 `ARCHIVE_RATIO_TOO_HIGH`, `'<zip>' can't be imported: its
 member '<member>' expands to more than 200 times its compressed size, which is refused as a
@@ -850,9 +966,9 @@ the retained original is the `.json.gz` itself. A `.json.gz` uploaded directly, 
 
 **JSON Lines (#291).** `.jsonl` and `.jsonl.gz` files (case-insensitive) are queued whether
 uploaded directly or as ZIP members. A `.jsonl.gz` is decompressed while the job reads it (at
-most 512 MB decompressed, nothing decompressed written to disk). Each line becomes one record
-as described in §5.1; chunks have `source_type` `jsonl`, and the retained original is the file
-as uploaded.
+most 2 GiB decompressed, the same as the ZIP expansion cap, nothing decompressed written to
+disk; #312). Each line becomes one record as described in §5.1; chunks have `source_type`
+`jsonl`, and the retained original is the file as uploaded.
 
 **macOS metadata in ZIPs (#378).** A ZIP made with the macOS Finder holds, beside each file, an
 AppleDouble file with its resource fork and extended attributes, `__MACOSX/<folder>/._<name>`,
@@ -949,7 +1065,18 @@ GET /ingest/job/{job_id}
   "chunks_replaced": 0,
   "errors": [],
   "skipped": [],
-  "split": []
+  "split": [],
+  "file_progress": [
+    {"file": "a.pdf", "chunks": 142, "chunks_stored": 142, "characters": 131200,
+     "characters_stored": 131200, "chunked": true, "failed": false, "seconds_left": 0.0},
+    {"file": "b.jsonl", "chunks": 9800, "chunks_stored": 0, "characters": 9620000,
+     "characters_stored": 0, "chunked": false, "failed": false, "seconds_left": 7400.0}
+  ],
+  "file_progress_omitted": 0,
+  "files_not_chunked": 1,
+  "rate_characters_per_second": 1300.0,
+  "seconds_left": 7400.0,
+  "seconds_left_is_minimum": true
 }
 ```
 
@@ -972,8 +1099,38 @@ entry per such file that completed, in order: `<file>: split into N parts, store
 name. A split file is not a failure: it counts once in `files_completed`. Job records written
 before the field existed read back with `[]`.
 
+**Time estimate (#614).** While a job runs, the status says how long the rest will take on
+this machine. `file_progress` has one entry per file the job has started chunking, in order:
+`file` as in `errors`, the chunks made from it so far and the characters of those chunks
+(`chunks`, `characters`), how many of them are stored (`chunks_stored`,
+`characters_stored`), `chunked` (`true` once the whole file is chunked: at once for a file
+stored whole, and for a file split into parts (§5.1.1) only after its last part) and
+`failed`. The record keeps the newest 100 entries; `file_progress_omitted` counts the earlier
+ones. The rate is measured from real ingests only: each stored part (a file stored whole is
+one part) is a measurement of the characters of its chunks over the seconds its store took,
+embedding and the insert check included; a failed store is not one. The instance keeps its
+last 20 measurements in `{UPLOAD_DIR}/embedding-rate.json` (counts and times only; the older
+`ingest-rate.json` is read until that file exists, #896), so a restart keeps the rate, and
+`rate_characters_per_second` is their characters over their seconds.
+Each entry's `seconds_left` is its characters not yet stored over the rate; for the file
+whose part is being stored it counts down by the time that store has been running, never
+below 0, and a failed file's is 0. The job's `seconds_left` is their sum: it counts only work
+already chunked. `files_not_chunked` is how many files the job hasn't reached, plus the file it
+is parsing before its first chunks (#896), and `seconds_left_is_minimum` is `true` while any such
+file, or any unfinished split file's later parts, remain, so the job's time left is then a
+minimum. Before the instance's first measurement the rate and every `seconds_left` are `null`
+(the Import page says "No estimate yet"); there is no default rate. A job that isn't `running`
+has `null` rate and times and `seconds_left_is_minimum` `false`; its `file_progress` counts
+stay. Job records written before these fields existed read back with `file_progress: []`,
+`file_progress_omitted: 0` and the other estimate fields `null`/`false`. `GET /ingest/jobs`
+entries carry `file_progress` as recorded, without the computed times.
+
 `status` values: `"queued"`, `"running"`, `"completed"`, `"partial"` (some files failed),
 `"failed"`.
+An ingest whose worker is ended by a cancellation (`CancelledError`, or another exception that
+isn't an `Exception`) gets "`<ExceptionType>`: the ingest was cancelled before it finished.
+Re-upload the files to try again." in `errors` and reads `partial` when `files_completed > 0`,
+otherwise `failed`, as an interrupted ingest does (#529); its counters stay as they were.
 
 **Job records survive an API restart (#23).** Ingest, export, import and tune job records are
 kept in `{UPLOAD_DIR}/jobs/{kind}/{job_id}.json` (owner-only, atomic replacement), so
@@ -1012,10 +1169,10 @@ A `.jsonl` or `.jsonl.gz` file fails as a whole, with nothing stored, at its fir
 <reason> at column C`, `line N is not UTF-8 text (<reason> at byte B)`, `line N is longer than
 10,000,000 bytes, the most one line can hold; split the record across lines or files`,
 `line N converts to more than 10,000,000 characters of text, the most one record can hold; a
-record is never split` (#621), or, past 1,000,000 lines, `has more than 1,000,000 records,
-the most one file can hold; split the file` (#314). For a `.jsonl.gz` these read `was
+record is never split` (#621), or, past 10,000,000 lines, `has more than 10,000,000 records,
+the most one file can hold; split the file` (#314, #312). For a `.jsonl.gz` these read `was
 decompressed, but line N …` (and `was decompressed, but it has more than …`); a corrupt or truncated gzip gives the
-`.json.gz` message above, and passing the 512 MB limit gives `decompresses to more than 512 MB,
+`.json.gz` message above, and passing the 2 GiB limit gives `decompresses to more than 2 GiB,
 the limit for one compressed file; nothing from it was stored`.
 
 A file stored as parts (§5.1.1, #621) is stored whole or not at all. If any part fails (reading
@@ -1063,6 +1220,8 @@ Returns the saved default chunking configuration for a collection. If no configu
 
 `is_default: true` means no configuration has been explicitly saved — these are system defaults. `is_default: false` means the user has saved a configuration for this collection. The UI uses this flag to show a "using defaults" notice when appropriate.
 
+A saved file that can't be read, isn't JSON, holds JSON that isn't an object, has a field of the wrong type (for example `"chunk_size": "x"` or a fractional `chunk_size`), holds a `NaN` or infinite `similarity_threshold`, or holds the response's own `is_default` key is logged as a warning, and the response is the defaults with `is_default: true`, never an error (#515), as for retrieval settings (#439, #477). Fields of the right type are returned as saved, missing fields are filled from the defaults, and values outside the save rules, including a `chunk_size` or `min_chunk_size` from before the bounds (§8), are returned as saved. The next valid `POST /ingest/config` replaces the file. An export still refuses saved settings the save rules refuse (RAG_EXPORT_SPECIFICATIONS.md §4.2).
+
 ---
 
 ```
@@ -1095,9 +1254,15 @@ acknowledges that request's complete value was published; a later successful sav
 may supersede it. Serialization, temporary write/close or replacement failure
 does not acknowledge success and leaves the last valid configuration readable.
 Failed saves clean up their own temporary file when filesystem permissions
-allow. After the replacement the folder is fsynced, so a power loss right after a
+allow. The temporary file is fsynced before it replaces the saved configuration
+(#488), and a failed fsync is a failed save that leaves the last valid
+configuration. After the replacement the folder is fsynced, so a power loss right after a
 save doesn't lose it (#445); a failed folder fsync doesn't acknowledge the save
-either, though the new value is then already in place. Package import publishes ingest settings through this same lock and
+either, though the new value is then already in place. At startup, before the
+first request, the API removes the temporary files (`.<name>.json.<8 random>.tmp`)
+of saves a crash interrupted in `ingest_configs/` and `retrieval_configs/`; one it
+can't remove is logged and kept, and a sweep that fails is logged and startup
+carries on (#488). Package import publishes ingest settings through this same lock and
 atomic writer. Published files use mode 0600 (API owner read/write), including
 replacements of older files.
 
@@ -1207,7 +1372,7 @@ not returned. Any other failure in the pipeline answers `500 INTERNAL_ERROR` (§
 
 **RAG pipeline (internal steps):**
 1. Reformat user question for retrieval using the answer LLM (`ANSWER_LLM_MODEL`, else `LLM_MODEL`; `llama3.1:8b` by default) (Section 6.1 prompt).
-2. Embed reformulated question — **only for `hnsw` and `flat` modes**: call Ollama `/api/embeddings` directly; for `hybrid` and `semantic` modes, Weaviate handles query embedding internally via `text2vec-ollama`.
+2. Embed reformulated question — **only for `hnsw` and `flat` modes**: call Ollama `/api/embed` directly (as Weaviate does, #936); for `hybrid` and `semantic` modes, Weaviate handles query embedding internally via `text2vec-ollama`.
 3. Retrieve top_k chunks from Weaviate using the specified retrieval mode and its parameters.
 4. Pass original question + retrieved chunks to the answer LLM for synthesis (Section 6.2 or 6.3 prompt).
 5. Format response according to `response_format`.
@@ -2147,8 +2312,9 @@ before the job, as they do at API startup after an interrupted job.
 **What a preparation does**, per document:
 
 1. *Extract* with ingest's own readers; a file ingest would refuse (§5.1: invalid JSON, a JSON Lines line over
-   the limit, `.json` over 30,000,000 bytes, more than 1,000,000 records, a record over 10,000,000 characters,
-   an unreadable encoding, a CSV header over half a part) fails with ingest's reason. A document with no text
+   the limit, `.json` over 30,000,000 bytes, more than 1,000,000 records (10,000,000 lines for JSON Lines), a
+   record over 10,000,000 characters, an unreadable encoding, a CSV header over half a part) fails with ingest's
+   reason. A document with no text
    fails `has no text to prepare`.
 2. *Normalise*: UTF-8 without a byte-order mark, LF, NFC, NUL and other C0 control characters except tab and
    newline, and DEL, removed. JSON and JSON Lines get the encoding only, so records stay unchanged.
@@ -2261,6 +2427,7 @@ Standard error codes:
 | `PACKAGE_NOT_FOUND` | 404 | `GET /packages/{filename}`: no such package in `./exports`, a name outside the rule, or one the caller may not see (#677) |
 | `PACKAGE_BUSY` | 409 | `GET /packages/{filename}`: an import of the package runs or another download of it is in progress (#677) |
 | `ENCRYPTION_REQUIRED` | 400 | `POST /export` with `encryption: "none"` in LAN mode (#676) |
+| `MODELS_NOT_EXPORTABLE` | 400 | `POST /export` with `include_models: true` with an external Ollama (§2.7, #673) |
 | `KEY_FILE_REQUIRED` | 400 | `POST /import` of a package encrypted with a key, sent without `key` (#676) |
 | `KEY_FILE_INVALID` | 400 | `POST /import` with a `key` that isn't the text of an age X25519 key file (#676) |
 | `KEY_FILE_NOT_EXPECTED` | 400 | `POST /import` with a `key` for an unencrypted package (#676) |
@@ -2483,7 +2650,12 @@ that file is still in `./exports`; `GET /export/jobs` entries carry both (#676).
 collection's writer guard reads `queued` (#509). On failure `error`
 carries the reason and `filename` stays null. An export whose build is cancelled
 reads `failed`, with an `error` saying it was cancelled before it finished and to
-start it again (#521). Export, import and tune job records persist
+start it again (#521); its `error_code` and `error_detail` stay `null`, as on the generic
+failure path (there is no dedicated code). An export whose task is cancelled before its worker
+starts reads `failed` the same way, and its collection's export slot and delete registration
+are released before the status changes (#529); one whose task fails with an error before its
+worker starts is settled the same way, with an `error` giving that error's type and message
+(#926). Export, import and tune job records persist
 across an API restart like ingest's (§3.1.3); a job the restart interrupted reads `failed`
 with `error_code` `INTERRUPTED` and an `error` saying the API restarted while it was running. A failed build leaves nothing
 behind: the staging directory and the partial archive are both removed, and the
@@ -2599,6 +2771,17 @@ GET /import/job/{job_id}
 `error_code` is one of the codes in `RAG_EXPORT_SPECIFICATIONS.md` §11 and
 `error_detail` names the offending file, model or collection.
 
+An import whose run is cancelled reads `failed` with `error_code` `IMPORT_FAILED` and the
+`error` "CancelledError: the import was cancelled before it finished. Start the import again."
+Its partial collection is removed as on a failure. Once a `replace` has retained its staging
+copy, the error adds "The imported data is available as '<staging>'." and `error_detail` holds
+`recovered_as` and `sidecar_snapshots`. A partial target whose removal fails gives
+`error_detail` `collection` and `cleanup_pending: true`, and the startup sweep removes it. An
+import whose task is cancelled before its worker starts frees its package claim, then reads
+`failed` the same way (#871); one whose task fails with an error before its worker starts frees
+its claim, then reads `failed` `IMPORT_FAILED` with an `error` giving that error's type and
+message (#932).
+
 Validation order, the conflict policies and the atomicity guarantees are
 specified in `RAG_EXPORT_SPECIFICATIONS.md` §6.
 
@@ -2647,8 +2830,11 @@ ingest default.
   collection does not have. Re-embedding a `chunks-only` collection *with*
   chunking fields is refused rather than half-honoured. Re-chunking is also
   refused when a stored source file has no single retained original (a name
-  uploaded more than once, or a second name for the same content) or a
-  retained original is missing from disk.
+  retained under more than one digest, or a name with more than one stored
+  chunk set) or a retained original is missing from disk. The coverage refusal's
+  `error_detail.uncovered_source_files` names the stored source files a rebuild
+  would not reproduce, at most 10 (the first in sorted order), and
+  `uncovered_source_files_omitted` counts the rest (#208).
 - Re-chunking rebuilds only the names that have stored chunks (#311). A name the
   retained index lists without stored chunks (for example a file that produced no
   chunks at ingest) is skipped, not brought back; the index keeps it.
@@ -2661,10 +2847,19 @@ sidecars are then kept across restarts and named in the job error
 (`RAG_EXPORT_SPECIFICATIONS.md` §7.4). Vectors are copied out of
 the staging collection rather than regenerated, so the corpus is embedded once.
 
-A re-chunk parses and chunks every retained original and holds all of the new chunks in the
-API's memory until the rebuild has staged them; re-embedding and re-indexing likewise hold the
-whole collection. Split files can store up to ten times their own size (§5.1.1), so a very
-large collection can run the API container out of memory. Bounding this is tracked in #690.
+A re-chunk, and a re-embed with chunking parameters, which re-chunks first, read the retained
+originals one file part at a time (#312): each part (at most the per-file limits, §5.1.1) is
+parsed, chunked and inserted into the staging collection before the next is read, so the API
+holds one part whatever the collection's size. Every check that needs no parsing (the refusals
+above, a retained original missing from disk included) runs before the staging collection is
+created; a file that fails to parse, or a rebuild that produces no chunks, fails the job before
+the original is replaced. Because the new chunks are counted as they are staged, the job's
+`chunks_total` starts at 0 for these two operations and follows staging, ending equal to
+`chunks_written`. Retention reads an upload in blocks too: ingest passes the file by path, and it
+is hashed and copied 1 MiB at a time (#312).
+Re-embedding from the stored chunk text and re-indexing don't hold the collection: they read and
+copy it a page at a time, and a re-index checks its copies against fingerprints of the original
+kept on disk (#583, `RAG_EXPORT_SPECIFICATIONS.md` §7.4).
 
 Any operation that changes chunk identity marks the collection's gold-standard
 sessions `stale`. `/tune/reindex` does not, because chunk identity is unchanged.
@@ -2705,7 +2900,12 @@ GET /tune/job/{job_id}
 ```
 
 Reports `status`, `chunks_total`, `chunks_written`, `notes` (including how many
-gold-standard sessions were marked stale) and, on failure, `error_code`.
+gold-standard sessions were marked stale) and, on failure, `error_code`. For a re-chunk, or a
+re-embed with chunking parameters, `chunks_total` counts the chunks staged so far (#312).
+A job whose run is cancelled reads `failed` with `error_code` `TUNE_FAILED` and an `error`
+saying it was cancelled before it finished. A cancellation after cutover runs the failure path's
+recovery reporting: the error names the retained copy, and `error_detail` holds `recovered_as`
+and `sidecar_snapshots` (#870).
 
 ---
 
@@ -2906,7 +3106,7 @@ Flat (KNN) index has no tunable parameters.
 | Markdown | `.md` | Unstructured (`partition_md`) | Heading structure preserved |
 | CSV | `.csv` | Unstructured (`partition_csv`) | Each row treated as a text chunk candidate |
 | JSON | `.json` | Own converter; Unstructured (`partition_json`) for element files | Converted to readable `key: value` lines, keys in the file's order, non-ASCII text as is, strings unquoted, numbers as written, `true`/`false`/`null` as is. Nested keys are dotted paths (`meta.author: A`); an array of scalars is one line (`tags: a, b, c`); other arrays use indexed paths (`items[0].name: x`). A top-level array holding any object or array gives one element per item (scalar items included), separated by a blank line, so `language` and `context_aware` chunking split between records. Empty objects and arrays write nothing: `{}`, `[]` or an empty file completes with 0 chunks. Invalid JSON (including `NaN`/`Infinity` and non-UTF-8 text; a UTF-8 byte-order mark is accepted) fails that file with "is not valid JSON: <reason>". Because every line repeats its key path, each record's converted text is bounded: a record that would hold more than 10,000,000 characters (`MAX_TEXT_CHARACTERS`, the chunker's per-file limit for every strategy) fails the file with "record N converts to more than 10,000,000 characters of text …" before that text is built. A file whose records together hold more is split into parts (§5.1.1, #621). A file keeps at most 1,000,000 records (records with no text don't count); more fails with "has more than 1,000,000 records …", before any element is built (#300). An element file's items count the same way, every item included, and are counted before `partition_json` builds them (#321). A file is parsed whole, so a `.json` file over 30,000,000 bytes (`MAX_JSON_INPUT_BYTES`, an element file included) fails before it is read with "is larger than 30,000,000 bytes, the most one JSON file can hold; split the file or convert it to JSON Lines", and a `.json.gz` member stops decompressing there ("decompresses to more than 30,000,000 bytes …"); the rest of the job carries on (#300). A non-empty array of serialized Unstructured elements is rehydrated by `partition_json` (#295) |
-| JSON Lines | `.jsonl`, `.jsonl.gz` | Own reader and the JSON converter above (#291) | One file is one document. Read one line at a time (lines end at `\n` or `\r\n`, so CRLF and LF files read the same; the last line needs no newline); a `.jsonl.gz` is decompressed as it is read, at most 512 MB. Each non-blank line is one record: its JSON value (any value, not only an object) converted by the JSON rules above from the root, so an array line is one record with indexed paths (`[0].a: 1`). Records are separated by a blank line and each is one element, so `language` and `context_aware` chunking split between lines; lines are never treated as Unstructured element files. A line with no text (`{}`, `[]`, `""`) adds nothing; an empty or blank-only file completes with 0 chunks. A UTF-8 byte-order mark on line 1 is accepted. The file fails as a whole, with nothing stored, at its first bad line: a blank line followed by another record (`line N is blank`; blank lines after the last record are accepted), invalid JSON (`line N is not valid JSON: <reason> at column C`), non-UTF-8 text, or a line over 10,000,000 bytes, not counting its line ending or line 1's byte-order mark (`line N is longer than 10,000,000 bytes …`; at most that much of one line is read, so one record's parse stays bounded; #314). A file holds at most 1,000,000 lines, the JSON record cap: every line counts, blank lines and lines with no text included, and reading stops at line 1,000,001, which fails the file (`has more than 1,000,000 records, the most one file can hold; split the file`; #314). Each record's text is bounded by the same 10,000,000 characters as JSON: reading stops at a line that passes it (`line N converts to more than 10,000,000 characters of text …`). A file whose records together hold more is read and stored part by part (§5.1.1, #621). `source_type` is `jsonl` |
+| JSON Lines | `.jsonl`, `.jsonl.gz` | Own reader and the JSON converter above (#291) | One file is one document. Read one line at a time (lines end at `\n` or `\r\n`, so CRLF and LF files read the same; the last line needs no newline); a `.jsonl.gz` is decompressed as it is read, at most 2 GiB (#312). Each non-blank line is one record: its JSON value (any value, not only an object) converted by the JSON rules above from the root, so an array line is one record with indexed paths (`[0].a: 1`). Records are separated by a blank line and each is one element, so `language` and `context_aware` chunking split between lines; lines are never treated as Unstructured element files. A line with no text (`{}`, `[]`, `""`) adds nothing; an empty or blank-only file completes with 0 chunks. A UTF-8 byte-order mark on line 1 is accepted. The file fails as a whole, with nothing stored, at its first bad line: a blank line followed by another record (`line N is blank`; blank lines after the last record are accepted), invalid JSON (`line N is not valid JSON: <reason> at column C`), non-UTF-8 text, or a line over 10,000,000 bytes, not counting its line ending or line 1's byte-order mark (`line N is longer than 10,000,000 bytes …`; at most that much of one line is read, so one record's parse stays bounded; #314). A file holds at most 10,000,000 lines, a cap of its own (#312; a `.json` file keeps the 1,000,000-record cap): every line counts, blank lines and lines with no text included, and reading stops at line 10,000,001, which fails the file (`has more than 10,000,000 records, the most one file can hold; split the file`; #314). Each record's text is bounded by the same 10,000,000 characters as JSON: reading stops at a line that passes it (`line N converts to more than 10,000,000 characters of text …`). A file whose records together hold more is read and stored part by part (§5.1.1, #621). `source_type` is `jsonl` |
 
 For ZIP uploads: extract to temp directory, process all files with supported extensions, skip unsupported files (logged as warnings) and macOS metadata (`__MACOSX/` members and `._*` AppleDouble files, listed in `skipped`, #378). `.json.gz` members are also extracted; each is decompressed (at most 30,000,000 bytes, #300) and parsed as JSON, with per-file errors for a corrupt gzip, an over-limit size or unparseable JSON. `.jsonl` and `.jsonl.gz` members are extracted and read as JSON Lines (#291), like direct uploads. Every member is validated first; a damaged or unreadable archive refuses the whole upload with a 400 (§3.1.3). An upload's ZIPs may expand to at most `max_zip_expanded_bytes` (2 GiB) in all, gzipped members' output included; over it, the upload is refused with `ARCHIVE_TOO_LARGE` (§3.1.3, #298). One ZIP may hold at most `max_zip_members` (5,000) entries, and a member of 1 MiB or more may expand to at most `max_zip_member_ratio` (200) times its compressed size, or the upload is refused with `ARCHIVE_TOO_MANY_MEMBERS` or `ARCHIVE_RATIO_TOO_HIGH`. Members whose path leaves the archive are validated and counted but never extracted, and are listed in `skipped` (§3.1.3, #28). This work runs in a worker thread, off the event loop.
 
@@ -2957,13 +3157,13 @@ as it is: the upload, ZIP, `.json` size, JSON Lines line and record count limits
 - A file split into parts may store at most ten times its own size in chunk text (all its
   parts' chunks, repeated CSV headers and overlap included). Its own size is its bytes as
   uploaded, a gzipped file's decompressed bytes, counted only up to its reader's bound
-  (30,000,000 bytes for a `.json.gz`, 512 MB for a `.jsonl.gz`; #631), or a `.pdf`'s or
+  (30,000,000 bytes for a `.json.gz`, 2 GiB for a `.jsonl.gz`; #631, #312), or a `.pdf`'s or
   `.docx`'s extracted text. The running total is checked before each part is stored; going
   over fails the whole file through the all-or-nothing rollback, with `<file>: it would store
   N characters of chunks, more than 10 times its own size (M characters); use less
   chunk_overlap, shorten repeated headers or keys, or split the file` and no part number.
-  Since the count stops at that bound, a `.jsonl.gz` that decompresses past 512 MB may fail
-  with this error before its reader's 512 MB error; either way the whole file fails and
+  Since the count stops at that bound, a `.jsonl.gz` that decompresses past 2 GiB may fail
+  with this error before its reader's 2 GiB error; either way the whole file fails and
   nothing is stored. A re-chunk that goes over fails
   whole, with the collection unchanged. A file stored whole is never refused by it
   (maintainer's decision, PR #630 security review).
@@ -3082,8 +3282,8 @@ file, asking whether its name already has chunks (#22, §3.1.3), fails.
 
 | Retrieval mode | Weaviate query type | Who embeds the query |
 |---|---|---|
-| `hnsw` | `near_vector` | API calls Ollama `/api/embeddings` directly |
-| `flat` | `near_vector` | API calls Ollama `/api/embeddings` directly |
+| `hnsw` | `near_vector` | API calls Ollama `/api/embed` directly (the call Weaviate makes, #936) |
+| `flat` | `near_vector` | API calls Ollama `/api/embed` directly (the call Weaviate makes, #936) |
 | `hybrid` | `hybrid` (BM25 + vector) | Weaviate embeds the vector component via `text2vec-ollama` |
 | `semantic` | `near_text` | Weaviate embeds via `text2vec-ollama` |
 
@@ -3377,7 +3577,7 @@ The question and the citations toggle are kept.
   - Engineer additionally sees: similarity threshold slider (visible only when `semantic` is selected).
 - "Start Ingest" button → calls `POST /ingest/upload`, displays job ID. The line "Job ID: <job_id>" appears as soon as the upload is accepted and stays while the job runs and after it ends, until a later upload is accepted. Until the first successful poll, a panel in the progress panel's place shows the status the upload was accepted with (`queued`) and "Waiting for the first progress update". With files chosen and no collection selected (none exist, or the list failed to load), the button sends nothing and the page says "Choose a collection to import into first. Use + New to create one." (#394).
 - Running and recent jobs (§7.15, #617): the caller's ingests, the newest running one (else the newest) opened by itself; clicking a row shows that job as a started one is shown.
-- Progress panel: polls `GET /ingest/job/{job_id}` every 3 seconds. Shows files completed/total, chunks stored, errors, "Submitted N · accepted N · stored N" when `chunks_submitted` and `chunks_accepted` are numbers and the three counts are not all equal (#302), "Replaced N chunks from a previous version" when `chunks_replaced` is above 0, the files stored as parts under "N files split into parts:" (each entry names its parts, #621), and the skipped list under "N files skipped:" (each entry gives its reason).
+- Progress panel: polls `GET /ingest/job/{job_id}` one lookup at a time, each 3 seconds after the previous one answered; an answer for a job no longer shown, from an earlier chain of polls, or after the page is left changes nothing (#316). Shows files completed/total, chunks stored, errors, "Submitted N · accepted N · stored N" when `chunks_submitted` and `chunks_accepted` are numbers and the three counts are not all equal (#302), "Replaced N chunks from a previous version" when `chunks_replaced` is above 0, the files stored as parts under "N files split into parts:" (each entry names its parts, #621), and the skipped list under "N files skipped:" (each entry gives its reason).
 
 **Chunking strategy explanations** (shown in an info box when a strategy is selected):
 
@@ -3545,7 +3745,9 @@ A retained session can be loaded/refreshed by its session ID, including when its
 - Progress while the job runs, then the filename, size, fidelity, whether it is
   encrypted with a key or a passphrase, whether models were bundled and whether `retrieve.py` was generated. Warnings from the job are
   shown in full. A failed export shows its `error_code` (for example
-  `EMBEDDING_MISMATCH`) before the error, as the import half does.
+  `EMBEDDING_MISMATCH`) before the error, as the import half does. While the
+  export waits `queued` for its collection's writer guard (#509), the page says
+  it is waiting for another job on the collection instead of showing progress (#520).
 - A finished key export shows, before the package's Download, a warning to store
   the key apart from the package (anyone with both can read it; it can be
   downloaded once and can't be recovered) and **Download key**, a link to
@@ -3777,8 +3979,8 @@ The `chunk_size` and `min_chunk_size` bounds apply whenever chunk settings are s
 | `max_zip_expanded_bytes` | 2147483648 | — | — | API setting (env `MAX_ZIP_EXPANDED_BYTES`), not a request parameter: the most one upload's ZIPs may expand to in all, gzipped members' output included (§3.1.3, #298) |
 | `max_zip_members` | 5000 | — | — | API setting (env `MAX_ZIP_MEMBERS`), not a request parameter: the most entries one ZIP may hold, folders included (§3.1.3, #28) |
 | `max_zip_member_ratio` | 200 | — | — | API setting (env `MAX_ZIP_MEMBER_RATIO`), not a request parameter: the most a ZIP member of 1 MiB or more may expand relative to its compressed size, declared and as read (§3.1.3, #28) |
-| `max_package_expanded_bytes` | 17179869184 | — | — | API setting (env `MAX_PACKAGE_EXPANDED_BYTES`), not a request parameter: the most an imported package's members may add up to when unpacked; over it the import fails `PACKAGE_TOO_LARGE` (RAG_EXPORT_SPECIFICATIONS.md §6.2, #317) |
-| `max_package_members` | 100000 | — | — | API setting (env `MAX_PACKAGE_MEMBERS`), not a request parameter: the most entries an imported package may hold, folders included; over it the import fails `PACKAGE_TOO_MANY_MEMBERS` (RAG_EXPORT_SPECIFICATIONS.md §6.2, #317) |
+| `max_package_expanded_bytes` | 17179869184 | 1 | — | API setting (env `MAX_PACKAGE_EXPANDED_BYTES`), not a request parameter: the most an imported package's members may add up to when unpacked; over it the import fails `PACKAGE_TOO_LARGE` (RAG_EXPORT_SPECIFICATIONS.md §6.2, #317) |
+| `max_package_members` | 100000 | 1 | — | API setting (env `MAX_PACKAGE_MEMBERS`), not a request parameter: the most entries an imported package may hold, folders included; over it the import fails `PACKAGE_TOO_MANY_MEMBERS` (RAG_EXPORT_SPECIFICATIONS.md §6.2, #317) |
 | `max_preparation_bytes` | 21474836480 | 1048576 | — | API setting (env `MAX_PREPARATION_BYTES`), not a request parameter: the most the preparation area may hold, raw and prepared together; a best-effort cap checked before each write (§3.1.11, #638) |
 | `preparation_dir` | `/app/preparation` | — | — | API setting (env `PREPARATION_DIR`): the preparation area, the `rag_preparation` volume (§3.1.11) |
 
@@ -3792,7 +3994,7 @@ Optional telemetry (#282) is configured by API container environment settings, n
 | `RAG_OTEL_HEADERS_FILE` | none | Mounted JSON regular file with `Authorization` and/or `X-Api-Key`; at most 8 KiB, 2 KiB per value; requires an HTTPS endpoint |
 | `RAG_OTEL_CA_FILE` | none (bundled roots) | Mounted PEM CA bundle (a regular file); at most 1 MiB; must load as a CA bundle; replaces the bundled roots; requires an HTTPS endpoint (#356) |
 | `RAG_OTEL_SERVICE_NAME` | `rag-api` | 1–64 ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit |
-| `RAG_OTEL_SERVICE_VERSION` | `1.3.1` | As `RAG_OTEL_SERVICE_NAME` |
+| `RAG_OTEL_SERVICE_VERSION` | `1.4.0` | As `RAG_OTEL_SERVICE_NAME` |
 | `RAG_OTEL_ENVIRONMENT` | `development` | As `RAG_OTEL_SERVICE_NAME` |
 | `RAG_OTEL_TRACES`, `RAG_OTEL_LOGS`, `RAG_OTEL_METRICS` | `true` | Exact `true` or `false` |
 | `RAG_OTEL_SAMPLE_RATIO` | `1.0` | Finite 0–1 |
@@ -3823,6 +4025,14 @@ Query-only mode (#670, §2.6) adds one API container setting:
 | Setting | Default | Accepted values |
 |---|---|---|
 | `RAG_QUERY_ONLY` | `false` | Exactly `true` or `false`; anything else fails API startup. `true` through `docker-compose.query-only.yml`; then the routes of §2.6 answer `403 QUERY_ONLY` and `python -m loader` loads packages |
+
+External Ollama mode (#673, §2.7) adds three API container settings:
+
+| Setting | Default | Accepted values |
+|---|---|---|
+| `RAG_EXTERNAL_OLLAMA` | `false` | Exactly `true` or `false`; anything else fails API startup. `true` only through `docker-compose.external-ollama.yml` |
+| `OLLAMA_NUM_CTX` | `2048` | 256 to 1048576. Sent as `num_ctx` with the LLM chat requests, in both modes; never set on the server |
+| `OLLAMA_KEEP_ALIVE` | `5m` | A duration: whole seconds (`300`, `-1`), sent as a JSON number (Ollama reads a string as a duration that needs a unit), or `<number><unit>` parts with `ms`, `s`, `m` or `h` (`5m`, `1h30m`), sent as a string. Sent as `keep_alive` with every request, in both modes; never set on the server |
 
 An invalid API container setting (any setting of `api/config.py`, such as `AUTH_COOKIE_SECURE`, `RAG_LAN_MODE`,
 `AUDIT_LOG_QUESTIONS` or `MAX_ZIP_MEMBERS`) stops API startup: the API writes one line per invalid setting to standard
@@ -3859,8 +4069,10 @@ rag-docker/
 │   ├── backup.sh               # Encrypted volume backup, a new age key per volume (#848)
 │   ├── restore.sh              # Restores it; checks every archive with its key first (#848)
 │   ├── backup-common.sh        # Shared by the two: volumes, prefix, the age image
+│   ├── check-external-ollama.sh # Checks an external Ollama's setup (#673, §2.7)
 │   └── age/Dockerfile          # The age image: pinned alpine plus a pinned age package
 ├── docker-compose.lan.yml      # LAN mode, opt-in (#26)
+├── docker-compose.external-ollama.yml # External (native) Ollama, opt-in (#673, §2.7)
 ├── proxy/
 │   ├── nginx.conf              # Default server: HTTP, container port 80
 │   ├── nginx.lan.conf          # LAN mode: TLS, container port 443
@@ -3874,6 +4086,7 @@ rag-docker/
 │   ├── requirements.in         # Direct dependencies — edit this one
 │   ├── requirements.txt        # Generated lock (pinned); installed by the build
 │   ├── main.py                  # FastAPI app entry point
+│   ├── ollama_check.py          # python -m ollama_check: the Ollama it uses, from inside the api (#673)
 │   ├── utils.py                 # Shared helpers (api_error response factory)
 │   ├── auth/                    # Accounts, sessions, service keys, the role matrix (#25)
 │   │   ├── __main__.py          # The operator command, python -m auth
@@ -3900,6 +4113,7 @@ rag-docker/
 │   ├── services/
 │   │   ├── weaviate_client.py   # Weaviate connection, schema, and query operations
 │   │   ├── ollama_client.py     # Ollama LLM and embed calls
+│   │   ├── ollama_startup.py    # The start-up model check's log lines (#673)
 │   │   ├── ingest_pipeline.py   # Parse → chunk → embed → store
 │   │   ├── preparation_store.py # The preparation area on disk (#638)
 │   │   ├── preparation.py       # Preparing one document: extract, split, clean, title, check
@@ -3909,6 +4123,7 @@ rag-docker/
 │   │   ├── sources.py           # Retained original documents (content-addressed)
 │   │   ├── retrieval_config.py  # Per-collection retrieval settings (atomic JSON)
 │   │   ├── settings_store.py    # Shared serialized settings publication
+│   │   ├── folder_sync.py       # The folder fsync the atomic saves share (#488)
 │   │   ├── packager.py          # Package format: naming, digests, manifest, reader
 │   │   ├── age_stream.py        # Streaming age encryption of packages: a new X25519 key (#676) or a passphrase (#27)
 │   │   ├── exporter.py          # Export job lifecycle and the per-collection guard
@@ -4004,7 +4219,7 @@ now lives once, in `api/services/ingest_config.py`.
 ### 10.1 Ingest
 
 - [x] A collection created, ingested into, configured, queried, exported, tuned or used for gold-standard generation under a lowercase-first spelling keeps all its state under the stored name: the 201 answers `MyDocs` for `myDocs`, the list shows its `created_at`, its originals are retained under the stored name so export is with-sources and re-chunk finds them, one settings file serves both spellings, and the metrics filter and the one-export guard treat both spellings as one collection (#372).
-      *`test_collection_spelling.py` (run by `02_ingest.sh`) drives each route through the app with a lowercase-first name and checks the name every worker, file and record receives; it fails on the code before #372. `05_transfer.sh`, on the verify stack, creates and ingests under a lowercase-first name, reads the tuning options and exports under the stored name (with-sources), re-chunks under the lowercase name and, with LLM work, checks a query's metrics under both spellings; on the code before #372 the 201, `created_at`, upload answer, tuning-options, with-sources export and metrics checks fail. `ui_criteria.js` checks the Import page selects the created collection as stored.*
+      *`test_collection_spelling.py` (run by `02_ingest.sh`) drives each route through the app with a lowercase-first name and checks the name every worker, file and record receives; it fails on the code before #372. `05_transfer.sh`, on the verify stack, creates and ingests under a lowercase-first name, reads the tuning options and exports under the stored name (with-sources), re-chunks under the lowercase name and, with LLM work, checks a query's metrics under both spellings and generates a gold-standard session under the lowercase name, checking that the export of the stored name carries it under the stored name (#472); on the code before #372 the 201, `created_at`, upload answer, tuning-options, with-sources export and metrics checks fail. `ui_criteria.js` checks the Import page selects the created collection as stored.*
 - [x] Deleting a collection by either its canonical name or first-character alias removes both spellings' retained sources, configurations and registry entries, durably orphans both spellings' sessions, and preserves case-distinct neighbours and retained recovery copies. Import-replace notes count sessions under both spellings.
       *`test_collection_writes.py` covers both deletion spellings and a case-distinct neighbour; `reindex.py` runs both deletion paths through the HTTP handler against owned backend and sidecar fixtures, with `reindex_verifier_cases.py` checking registration. The live backend rejects case-only neighbouring collections; Linux-volume checks still verify case-distinct sidecar/session preservation, while controlled tests cover both backend collections.*
 - [x] Invalid ingest/saved settings are rejected before staging, jobs or configuration writes; valid defaults and fixed size/minimum preferences are retained.
@@ -4143,7 +4358,7 @@ now lives once, in `api/services/ingest_config.py`.
       whose gzip member expands to 2,112 MiB, while job polls are still answered;
       `06_ui.sh` checks the Import page shows the API's message and a failing status poll,
       which a new ingest and the next successful poll clear.*
-- [x] One ZIP holds at most `max_zip_members` (5,000) entries, or the upload is refused with `ARCHIVE_TOO_MANY_MEMBERS`; a ZIP member of 1 MiB or more expands to at most `max_zip_member_ratio` (200) times its compressed size, declared and as read, or the upload is refused with `ARCHIVE_RATIO_TOO_HIGH`; members whose path leaves the archive are validated and counted but never extracted, and are listed in `skipped`; a refusal's `detail.members` holds at most 10 members, with `members_omitted` counting the rest (#28).
+- [x] One ZIP holds at most `max_zip_members` (5,000) entries, or the upload is refused with `ARCHIVE_TOO_MANY_MEMBERS`, on the entry count the ZIP declares, before its central directory is loaded (#928), on the directory's own headers, also before it is loaded and only until they pass the cap (#947), and again on the entries loaded; a ZIP member of 1 MiB or more expands to at most `max_zip_member_ratio` (200) times its compressed size, declared and as read, or the upload is refused with `ARCHIVE_RATIO_TOO_HIGH`; members whose path leaves the archive are validated and counted but never extracted, and are listed in `skipped`; a refusal's `detail.members` holds at most 10 members, with `members_omitted` counting the rest (#28).
       *On develop a ZIP of 20,000 entries and one holding 50 MiB of zeros (about 1,000:1) were
       accepted, a corrupt `../bad.txt` beside a valid file was dropped unvalidated and unlisted,
       and 12 damaged members gave 12 `detail.members`. `test_zip_limits.py` (in the API image,
@@ -4165,7 +4380,21 @@ now lives once, in `api/services/ingest_config.py`.
       takes 5,000 and 200 from `docker-compose.yml`, and through the proxy refuses
       `zip_many_members.zip` (5,001 entries) with `ARCHIVE_TOO_MANY_MEMBERS` and
       `zip_high_ratio.zip` (2 MiB of zeros in 2 KB) with `ARCHIVE_RATIO_TOO_HIGH`, each with the
-      exact message and `detail`.*
+      exact message and `detail`. Since #928, `DeclaredCountTests` read the declared entry count
+      from the ZIP's end before zipfile opens it: a plain ZIP, past an archive comment (also one
+      at its longest, and a signature inside the comment read as zipfile reads it), from the ZIP64
+      record (also zipfile's own ZIP64 output), 0xFFFF without a ZIP64 record taken as written,
+      no readable end record giving none, and ZIP64 records that don't hold together (several
+      disks, a missing record, a directory offset, directory size or record size that doesn't
+      match, #953) refused as bad; `DeclaredCountRefusalTests` refuse a ZIP declaring more than
+      the cap (plain, with a comment, ZIP64) with the exact message and `detail` before zipfile
+      opens it, accept a ZIP64 archive at the cap, let the declared count win over a damaged
+      directory, refuse broken ZIP64 records as `ARCHIVE_UNREADABLE` before zipfile opens them,
+      keep a ZIP with no end record `ARCHIVE_UNREADABLE`, and refuse through `stage_uploads` for
+      document preparation too. Since #947, `DeclaredCountRefusalTests` also refuse a ZIP whose
+      declared count understates its entries before zipfile opens it (plain and ZIP64, each also
+      with data prepended), accept one that understates its count but holds exactly the cap, and
+      read only cap + 1 directory headers before refusing.*
 - [x] Each chunking strategy produces non-empty chunks for a test PDF.
       *fixed 3, overlap 1, language 4, context_aware 4, semantic 8 chunks.*
 - [x] Chunks below `min_chunk_size` are merged and not stored as independent objects.
@@ -4305,6 +4534,16 @@ now lives once, in `api/services/ingest_config.py`.
       `finished_at`; `test_finished_at_boundary_of_the_window` lists one exactly 24 hours before the
       request and drops one a second earlier.*
 
+- [x] The ingest time estimate (#614, #896, §3.1.3, "Time estimate"): while an ingest job runs, its
+      status gives each file's chunk counts once it is chunked, the instance's rate measured from
+      stored parts and saved across restarts (a new job uses it from its start), and the time left
+      per file and for the job, a minimum while files not reached, a file being parsed, or a split
+      file's later parts remain; the rate and times are `null` ("no estimate yet") only before the
+      instance's first measurement, and a job that isn't running has no rate or times.
+      *`scripts/tests/test_ingest_estimate.py` (API image, no network, run by `02_ingest.sh`): the
+      rate store across a restart, the time left a running job's status computes, and the per-file
+      progress the job loop records.*
+
 - [x] A write with any record left to `text2vec-ollama` uses `fixed_size(batch_size=10, concurrent_requests=1)` and one whose records all carry vectors `dynamic()`; only objects whose embedding timed out in Weaviate are sent again, at most twice; no other failure is retried; a chunk sent again counts once in `chunks_submitted` (#613, #721).
       *`scripts/tests/test_embed_batching.py` (13 tests, run by `02_ingest.sh` in the API image) checks
       both batch kinds, the resend, its limit, the write counts and rollback, that no other failure is
@@ -4313,6 +4552,20 @@ now lives once, in `api/services/ingest_config.py`.
       chunks to a scratch collection on the real Weaviate and Ollama and checks they are all stored,
       through `fixed_size(10, 1)` and never `dynamic()`. Both checks passed in PR #645's full verify
       run on `41e2f5a`, with the size 20 then; #721 made it 10.*
+
+- [ ] Large JSON Lines corpora (#312): a JSON Lines file holds up to 10,000,000 lines (a `.json` file
+      still 1,000,000 records) and a `.jsonl.gz` may decompress to 2 GiB; retention hashes and copies
+      an upload in blocks; a re-chunk, or a re-embed with chunking parameters, stages one file part at
+      a time, with the same chunks, refusals and messages as before, and `chunks_total` following
+      staging; a large retained original goes through export and import in bounded memory.
+      *`scripts/tests/test_large_corpus.py` (API image, run by `02_ingest.sh`): retention by path,
+      its digest, replace and a changed file; a 48 MiB original exported and restored; the re-chunk
+      reader's chunks, part-by-part reading, memory flat over 10 and 40 files, its refusals;
+      `chunks_total`. `test_batch_recovery.py`: the rebuild stages a reader part by part and leaves
+      the original whole when it fails or gives nothing. `test_jsonl_ingest.py`: the 10,000,000-line
+      cap at and one past its edge, the 2 GiB message. In full runs `02_ingest.sh` ingests a
+      `.jsonl.gz` of 9,000,005 lines (576 MB decompressed), checks its retained original byte for
+      byte, re-chunks it and replaces it.*
 
 ### 10.2 Query
 
@@ -4330,6 +4583,14 @@ now lives once, in `api/services/ingest_config.py`.
       collection recreated with another metric is converted by the new one. Controlled tests
       cover a missing distance or hybrid score (`null`), an unknown metric, and a failed metric
       read answering 503; the Q&A page shows `n/a` for a `null` score.*
+- [ ] `hnsw` and `flat` query vectors are the ones Weaviate makes (`/api/embed`, unit length, #936): a `dot` and an
+      `l2-squared` collection each return their own fixture first, with the `semantic` mode's scores.
+      *Evidence: `query_embedding.py` in suite 03, every run: Ollama's `/api/embeddings` and `/api/embed` norms for
+      one text (reported; in external-Ollama mode the relay refuses `/api/embeddings`, #972, and only `/api/embed`'s
+      norm is shown), `/api/embed` unit length, the API's vector for a fixture's document string (`content <text>`,
+      the string Weaviate embeds, property name first) equal to the one Weaviate stored for it (a question is
+      embedded bare, as Weaviate's own `near_text` does), and in each collection the expected first citation and the
+      `semantic` scores in the `hnsw` and `flat` modes.*
 - [x] `response_format: "end_user"` produces shorter, plainer answers than `"engineer"` for the same question.
       *Four paired trials: end_user shorter in 4/4, mean 652 vs 907 chars. Brevity
       was originally not instructed, so the margin was only a tendency, and
@@ -4414,6 +4675,16 @@ now lives once, in `api/services/ingest_config.py`.
       *`test_batch_recovery.py`: `test_job_errors_name_sidecar_snapshots_relative_to_upload_dir`, `test_absolute_sidecar_path_goes_to_the_server_log_only` (tuning and both import failure branches) and `test_sidecar_reference_does_not_depend_on_where_the_root_resolves`; `test_collection_writes.py`'s `test_replace_failure_retains_positive_recovery_and_startup_preserves_it`, run by `14_reindex.sh`.*
 - [x] When gold-standard sessions can't be marked stale before a tuning replacement, the job fails `TUNE_FAILED` saying the original collection is unchanged; the original keeps its records, the retained copy is discarded and the error carries no `recovered_as` or `sidecar_snapshots`. A failure to discard the copy is logged and finished at the next startup (#126).
       *`test_batch_recovery.py`: `test_stale_marking_failure_before_cutover_discards_copy_and_keeps_original` and `test_stale_marking_discard_failure_is_logged_and_resumed_at_startup`.*
+- [x] Interrupted tuning final writes carry an operation instance token. Startup checks only the matching target against its retained recovery records, marks mismatches or missing targets stale, and preserves both collections and snapshots for inspection. A different target instance, unreadable backend, or missing recovery never authorizes deletion. Completed matching targets are left untouched.
+      *Controlled restart cases in `test_batch_recovery.py`; startup deliberately does not delete targets using mutable recovery data.*
+- [x] After an interrupted tuning cutover is checked, startup durably records the outcome (`complete`, `stale`, or `other-instance`) and clears `cutover_pending`, preserving the recovery collection and journal. Later startups do not compare or re-flag that operation. An undecidable check or failed outcome write remains pending for retry. A tuning job that handles a failure after cutover and has marked history stale records `stale` itself, so only a hard kill, a failed marking or a failed decision write leaves the check for startup (#263).
+      *`test_batch_recovery.py`: `test_startup_check_flags_an_interrupted_cutover_only_once`, `test_complete_cutover_is_not_rechecked_after_later_mutation`, `test_other_instance_decision_is_retired_without_touching_sessions`, `test_unreadable_cutover_stays_pending_until_check_can_finish`, `test_failed_outcome_write_keeps_cutover_pending_for_retry`, `test_handled_failure_after_cutover_records_the_decision` and `test_failed_post_cutover_marking_leaves_the_check_for_startup`.*
+- [x] A tuning job whose run is cancelled ends `failed` `TUNE_FAILED`, never `running`; one cancelled after cutover marks sessions stale, records the cutover decision and reports `recovered_as` and `sidecar_snapshots` as a failure does (#870).
+      *`test_batch_recovery.py`: `test_cancellation_before_cutover_fails_the_job_and_leaves_the_original`, `test_cancellation_after_cutover_reports_the_retained_copy`, `test_cancellation_after_reindex_cutover_marks_stale_and_reports_the_copy`, `test_cancellation_while_marking_stale_leaves_the_original_and_says_so`, `test_cancellation_at_the_cutover_record_leaves_the_original_and_says_so` and `test_cancellation_before_the_rebuild_fails_the_job`.*
+- [x] An import job whose run is cancelled ends `failed` `IMPORT_FAILED`, never `running`: a partial target is removed, or keeps its marker for the startup sweep when its removal fails, and one cancelled after a `replace` retained its copy reports `recovered_as` and `sidecar_snapshots` as a failure does; an import whose task is cancelled before its worker starts frees its package claim, then ends `failed` the same way, and a worker that starts late does nothing (#871); one whose task fails with an error before its worker starts frees its claim, then ends `failed` `IMPORT_FAILED` with that error's type and message (#932).
+      *`test_batch_recovery.py`: `test_import_cancelled_before_the_target_claim_fails_and_claims_nothing`, `test_import_cancelled_while_building_a_new_target_removes_it`, `test_import_cancelled_with_a_failed_cleanup_keeps_the_marker_for_startup` and `test_import_cancelled_after_the_replace_reports_the_retained_copy`; `test_import_guard.py`: `test_an_import_cancelled_before_its_worker_runs_is_settled`, `test_an_import_whose_task_fails_before_its_worker_runs_is_settled` and `test_an_import_whose_worker_started_is_not_settled_by_its_task`.*
+- [x] A tuning rebuild's recovery copy keeps links inside the sources folder as links and never stores an outside file's bytes; a linked retained-sources folder, config or gold-standard session, dangling or not, is refused before cutover, naming its path relative to its volume, and the original is kept (#881, #886).
+      *`test_batch_recovery.py`: `test_failed_cutover_copies_source_links_as_links_never_their_bytes`, `test_linked_sources_folder_is_refused_before_cutover`, `test_success_discards_copied_source_links_without_touching_targets`, `test_linked_config_sidecar_is_refused_before_cutover`, `test_dangling_source_link_is_copied_as_a_link` and `test_dangling_session_link_is_refused_naming_its_path`.*
 - [x] Export includes only approved/edited pairs; excluded count matches rejected + pending.
       *2 approved + 1 edited saved; 1 rejected + 1 pending excluded.*
 - [x] Exported file is valid JSON and each pair matches the RAGAS schema.
@@ -4503,12 +4774,13 @@ progress bar, always reaches the total), `pairs_completed` (pairs that exist) an
       newer charts; its JSON-200, empty-200 and three late-response checks fail on the code before
       #415. `test_health.py` also checks Weaviate and Ollama down together, and that memory below
       the recommendation or unreadable leaves `/health` at 200 `ok`.*
-- [x] The Transfer page keeps polling through failed polls with the button busy, stops after 30 failures in a row with the button enabled again, sends no poll after it unmounts, labels a fidelity it cannot read instead of hiding it, shows an export's `error_code`, and shows a failed package list (#382).
+- [x] The Transfer page keeps polling through failed polls with the button busy, stops after 30 failures in a row with the button enabled again, sends no poll after it unmounts, labels a fidelity it cannot read instead of hiding it, shows an export's `error_code`, says an export polled `queued` is waiting for another job on the collection ("Queued: waiting for another job on this collection to finish.", #520), and shows a failed package list (#382).
       *Evidence: `scripts/verify/browser/transfer_page.js` (suite 06, through `ui_criteria.js`)
       stubs every API call in the browser: proxy 502s while polling either half, a poll in
       flight and an export start answered after the page is left, 409, 503 and 404 from
       `/tune`, a late fidelity answer for another collection, an `EMBEDDING_MISMATCH` export
-      and a 500 from `/packages`. 13 of its 14 checks fail on the code before #382.*
+      and a 500 from `/packages`. 13 of its 14 checks fail on the code before #382. Its #520
+      case answers a `queued` export job and checks the queued message until the job runs.*
 - [x] Delete collection requires typed confirmation before calling API.
       *Confirm button starts disabled and stays disabled for a wrong name; no
       DELETE is sent until the collection name is typed exactly.*
@@ -4592,6 +4864,15 @@ progress bar, always reaches the total), `pairs_completed` (pairs that exist) an
       *`scripts/verify/browser/ui_criteria.js` (suite 06), section "running and recent jobs (#617)",
       the checks marked (#629), for the export and the import panel.*
 
+- [x] The Import page polls the job it shows on one chain (#316, §7.4): one lookup at a time, each
+      3 s after the previous answer; an answer, success or failure, that arrives after its chain
+      ended (another job opened, an upload accepted, the page left) changes nothing and schedules
+      nothing, so an older answer never replaces a newer one. Opening the running job already shown
+      keeps its chain, since its job ID doesn't change.
+      *`scripts/verify/browser/ui_criteria.js` (suite 06), section "running and recent jobs (#617)",
+      the checks marked (#316): two answers in reverse order, a stale failure after success, a
+      change of job and leaving the page, each with a lookup held in flight.*
+
 - [x] The web UI supports Safari 16.4, Chrome 111 and Firefox 128 or newer, the floor Tailwind CSS 4
       sets, and uses Tailwind 4's default colour palette, font stack and form-field styles (#773,
       RD-157, §7). The built CSS keeps what the Tailwind 4 migration relies on: the `prose` and
@@ -4607,10 +4888,10 @@ progress bar, always reaches the total), `pairs_completed` (pairs that exist) an
   *Evidence: suite 01 creates 140 schema changes, waits for a snapshot, writes a tail, restarts, and checks the restored snapshot index and data.*
 
 - [x] Job records persist under `{UPLOAD_DIR}/jobs/{kind}/`: status changes and terminal records are written at once and atomically, progress at most once a second but never left unwritten, a failed write never fails the job, startup marks jobs left `queued` or `running` as interrupted, unreadable records are kept and logged, and the newest 200 per kind are kept, at startup and while the API runs, never removing an unfinished job (#23, #309). The first record is written off the event loop, and a start cancelled during it leaves no record or guard (#309).
-  *Evidence: `test_jobstore.py` (35 cases in the API image, run by `02_ingest.sh`), including a real lifespan run over a stored running job, the four job starts and their cancellation, retention ordered by real writes, an abandoned first write that fails, a second export start waiting for the first one's record (#326), and that wait's error paths and its bound with `EXPORT_STARTING` (#338); with `RAG_ALLOW_RESTART=1`, live restarts of ingest (`partial` and `failed`), export and import jobs.*
+  *Evidence: `test_jobstore.py` (42 cases in the API image, run by `02_ingest.sh`), including a real lifespan run over a stored running job, the four job starts and their cancellation, an export task cancelled, or failed, before its worker starts and an ingest ended by a cancellation (#529), retention ordered by real writes, an abandoned first write that fails, a second export start waiting for the first one's record (#326), and that wait's error paths and its bound with `EXPORT_STARTING` (#338); with `RAG_ALLOW_RESTART=1`, live restarts of ingest (`partial` and `failed`), export and import jobs.*
 
-- [x] At startup, before the first request, what a killed job left behind is removed (#377): an interrupted ingest's upload staging (`{UPLOAD_DIR}/ingest-*`), document preparation's temporary files (`{UPLOAD_DIR}/prepare-*.zip` and `prepare-*.json`, regular files only; #640), and an interrupted export's staging directory (`{UPLOAD_DIR}/export-*`, #549, or `.build-*` in `EXPORTS_DIR` left by earlier versions), and its `.<stem>.tar.gz.partial` archive (`.<stem>.tar.gz.age.partial` for an encrypted export, #27) in `EXPORTS_DIR`. Only those names at the top of each folder, and only a real directory or regular file as the name says, are removed: completed packages, look-alike names and anything in a sub-folder are kept, and a symlink is never followed. What is removed is logged by name and size; a removal that fails is logged and not reported as removed. An export sweep that fails is logged and startup carries on, with the ingest staging still swept (#423).
-  *Evidence: `test_startup_sweep.py` (16 cases in the API image, run by `02_ingest.sh`), including an export's staging created as `export-*` in `UPLOAD_DIR` and removed there, and an encrypted export's `.tar.gz.age.partial` archive removed while look-alikes are kept (#549), preparation's `prepare-*.zip` and `prepare-*.json` files removed while other suffixes, links and sub-folders are kept (#640), a real lifespan run that removes both kinds and logs them, and one whose export sweep raises: the error is logged, the API still starts and the ingest staging is removed (#423). With `RAG_ALLOW_RESTART=1`, `02_ingest.sh` checks that its two killed ingests' `ingest-*` staging existed before the restart and is gone after it (#423), and `05_transfer.sh` that the killed export's staging directory and temporary archive are gone after its restart, with the completed package kept. `test_export_encryption.py` (suite 05) also checks that the sweep removes an encrypted export's partial archive and keeps packages (`test_the_startup_sweep_removes_encrypted_partials_only`).*
+- [x] At startup, before the first request, what a killed job left behind is removed (#377): an interrupted ingest's upload staging (`{UPLOAD_DIR}/ingest-*`), document preparation's temporary files (`{UPLOAD_DIR}/prepare-*.zip` and `prepare-*.json`, regular files only; #640), and an interrupted export's staging directory (`{UPLOAD_DIR}/export-*`, #549, or `.build-*` in `EXPORTS_DIR` left by earlier versions), and its `.<stem>.tar.gz.partial` archive (`.<stem>.tar.gz.age.partial` for an encrypted export, #27) in `EXPORTS_DIR`. Only those names at the top of each folder, and only a real directory or regular file as the name says, are removed: completed packages, look-alike names and anything in a sub-folder are kept, and a symlink is never followed. What is removed is logged by name and size; a removal that fails is logged and not reported as removed. An export sweep that fails is logged and startup carries on, with the ingest staging still swept (#423). An interrupted bundled-model install's temporary blob copies (`sha256-<64 hex>.<8 characters>.partial` at the top of the model store's `models/blobs/`, regular files only) and its temporary manifest copy (`<tag>.<8 characters>.partial` at the top of a model's folder under `models/manifests/registry.ollama.ai/library/`, regular files only, #969) are removed the same way, only when rag-docker runs that store's Ollama (not with an external Ollama) and the store is mounted; Ollama's other files and the real manifests are kept, a model folder that can't be read is logged and the other folders are still swept (#982), and a model-install sweep that fails is logged and startup carries on (#945). A model tag of the temporary-copy shape is refused, so rag-docker never installs a manifest the sweep would remove (#982).
+  *Evidence: `test_startup_sweep.py` (19 cases in the API image, run by `02_ingest.sh`), including a real lifespan run that removes an interrupted model install's blob copy and one whose model-install sweep raises (#945), an export's staging created as `export-*` in `UPLOAD_DIR` and removed there, and an encrypted export's `.tar.gz.age.partial` archive removed while look-alikes are kept (#549), preparation's `prepare-*.zip` and `prepare-*.json` files removed while other suffixes, links and sub-folders are kept (#640), a real lifespan run that removes both kinds and logs them, and one whose export sweep raises: the error is logged, the API still starts and the ingest staging is removed (#423). With `RAG_ALLOW_RESTART=1`, `02_ingest.sh` checks that its two killed ingests' `ingest-*` staging existed before the restart and is gone after it (#423), and `05_transfer.sh` that the killed export's staging directory and temporary archive are gone after its restart, with the completed package kept. `test_export_encryption.py` (suite 05) also checks that the sweep removes an encrypted export's partial archive and keeps packages (`test_the_startup_sweep_removes_encrypted_partials_only`). `test_model_bundle.py` (suite 05) checks the model-install sweep's own rules (`InterruptedInstallSweepTests`, with the manifest-side cases for #969) and that a retry after two killed installs and a restart leaves no copy (`test_retry_after_killed_install_leaves_no_partial_copies`, #945), and after an install killed as it publishes its manifest (`test_a_kill_at_the_manifest_leaves_a_copy_the_sweep_removes`, #969). `test_model_bundle.py` (suite 05) also checks #982's cases: `split_ref()` refusing a temporary-copy-shaped tag (`test_a_tag_shaped_like_a_temporary_copy_is_refused`, `test_a_temporary_shaped_tag_is_never_installed_or_exported`, `test_every_tag_split_ref_accepts_survives_the_sweep`) and the walk guard's skip-and-log (`test_an_unreadable_model_folder_is_logged_and_the_others_are_swept`, `test_an_unreadable_library_folder_is_logged_and_blob_copies_are_reported`, `test_a_model_folder_that_vanishes_after_listing_is_skipped`); and `test_startup_sweep.py`'s (`02_ingest.sh`) real lifespan run that removes an interrupted model install's blob copy also removes its manifest copy, keeps the real manifest and logs both (`test_lifespan_sweeps_interrupted_model_install_copies`, #982).*
 
 
 - [x] Weaviate cold startup has a 180-second healthcheck start period; restart limits reject invalid or overlong values before arithmetic.
@@ -4632,6 +4913,8 @@ progress bar, always reaches the total), `pairs_completed` (pairs that exist) an
       *Evidence: `scripts/tests/test_collection_registry.py` in the built API image with `--network none` (suite 01); its save and unreadable-registry checks fail on the code before #388.*
 - [x] The collection registry and settings saves fsync their folder after the replacement, and a failed folder fsync fails the save; API startup removes the `.collection_registry.json.*.tmp` files of interrupted registry saves, keeping the registry and every other file (#445).
       *Evidence: `scripts/tests/test_collection_registry.py` (suite 01) and `scripts/tests/test_settings_persistence.py` (suite 07); the folder-fsync checks and the startup check (a leftover still there after the lifespan) fail on the code before #445.*
+- [x] A settings save fsyncs its temporary file before the replacement, and a failed fsync fails the save with the old value kept and no temporary file; API startup removes the `.<name>.json.<8 random>.tmp` files of interrupted settings saves in `ingest_configs/` and `retrieval_configs/`, keeping the saved settings, look-alike names and sub-folders, removing a link without following it, logging one it can't remove and not creating a missing folder; a registry sweep that fails at startup is logged and startup and the later sweeps carry on; the API's five folder fsyncs share one helper (#488).
+      *Evidence: `scripts/tests/test_settings_persistence.py` (suite 07: the temporary-file fsync before the replace, a failed one, the sweep's names, and a real lifespan run removing leftovers in both folders) and `scripts/tests/test_collection_registry.py` (suite 01: a lifespan run whose registry sweep raises); the settings checks fail on the code before #488, and the registry one fails without the try/except around that sweep.*
 - [x] `GET /packages` reads each package only up to its top-level manifest, with the manifest read bounded at 16 MiB; new packages put `manifest.json` first in the archive; a package with an oversized, missing or unreadable manifest is listed `readable: false` while the listing still answers 200 (#383).
       *Evidence: `scripts/tests/test_package_listing.py` in the built API image with `--network none` (suite 05): a package cut off after its manifest still lists, listing reads under 1 MiB of a package carrying 8 MiB after its manifest, an oversized manifest is refused unread, a manifest of exactly 16 MiB lists while one byte more is refused, and seven kinds of unreadable file are each listed `readable: false`; its cut-off, bytes-read, oversized-manifest, JSON-array and archive-order checks fail on the code before #383. `validate_package.py` checks a real export puts the manifest first, and suite 05 checks that `GET /packages` lists that export as readable with its collection, chunk count, fidelity and creation time.*
 - [x] `GET /packages` lists a package whose manifest has a wrongly typed listed value (`collection` not an object, `name`, `fidelity` or `created_at` not a string, `chunk_count` not an integer) as `readable: false` with null metadata, never coercing it, and still answers 200; a `null` or absent value is listed as `null` (#451).
@@ -4680,8 +4963,8 @@ progress bar, always reaches the total), `pairs_completed` (pairs that exist) an
   *Evidence: `scripts/tests/test_package_archives.py`, run on the host by suite 01 as the check `Distribution archives hold only the tracked files of HEAD (#384)`, runs both scripts in a scratch git repository with `docker` stubbed: untracked and ignored files and an uncommitted edit stay out of the zip and the offline bundle, executable bits are kept, both scripts refuse in an extracted copy and in a subdirectory of a checkout before calling docker, and a checkout reached through a symlink is not refused. The scratch repository and both scripts read no system or global git config, checked with a global config whose failing hook and `export-ignore` attributes would otherwise break or change the result (#447).*
 - [x] `package-offline.sh` saves the age image of `scripts/backup.sh` and `scripts/restore.sh` with the five images, tagged by the same `rb_image` from the bundle's own `scripts/age/Dockerfile` (the copy archived from `HEAD`) and built from that Dockerfile when this machine doesn't have it, so backups work on an install that was never online; a failed build stops the script before anything is saved; `install-offline.sh`'s existing `docker load` loads it (§11.3, #852).
   *Evidence: `scripts/tests/test_distribution.py`, with `docker` stubbed: `test_the_bundle_holds_the_source_images_and_weights` (the save list holds the five images and the age image, and each is inspected first), `test_a_missing_age_image_is_built_from_the_bundles_source` (built once from the staged `scripts/age`, then saved) and `test_a_failed_age_image_build_stops_before_anything_is_saved`.*
-- [x] `scripts/backup.sh` backs up every named volume except `ollama_models` (`weaviate_data`, `ingest_uploads`, `rag_sources`, `rag_preparation`, `auth_data`, `lan_certs`), skipping a missing one with a message (#848). Each volume is streamed through `tar` and `age` in a container of the age image (`scripts/age/Dockerfile`: the README's alpine pin, version and digest, and an exact `age` package version; tagged `rag-docker-age:<age version>-<first 12 hex digits of the SHA-256 of the Dockerfile's instruction lines, comments and blank lines left out>`, so a change of any instruction builds a new image, #852, #856) with no network and no log driver, encrypted to a new X25519 key pair of its own, into `<volume>-<timestamp>.tgz.age` beside its secret key `<volume>-<timestamp>.key`; nothing unencrypted is written, the key is never printed, and each archive is decrypted and read back before it is kept. The prefix is `--prefix`, `COMPOSE_PROJECT_NAME` or the checkout folder's name, refused when no volume has it (listing the projects that have rag-docker volumes) or when it isn't a compose project name, and confirmed on the terminal with each volume's entry count; `--yes` needs `--prefix`, and without a terminal the script refuses. The backup goes in a new folder `<prefix>-<UTC timestamp>` (0700, files 0600) under `~/rag-docker-backups` or `--dir`; a folder inside the checkout is refused unless under `backups/`, also when the path names the checkout in another case on a case-insensitive filesystem (the folders are compared as files, #852). A hidden top-level `.rag-docker-restore.*` folder, which an interrupted restore leaves in a volume, is not archived or counted (#856). When a key cannot be made, what age or Docker said is shown after `backup FAILED` (#852). The project's running containers are stopped, never removed. `.gitignore` lists `*.key`.
-  *Evidence: `scripts/tests/test_backup_scripts.py`, run on the host by suite 01 with the docker CLI on throwaway volumes of its own random project (removed afterwards), from a scratch checkout with its own `HOME`: the backup folder holds only the archives (`age-encryption.org/v1`, an X25519 stanza) and keys, with their modes, and no gzip or tar stream; six keys over two runs all differ; a missing `lan_certs` is skipped and a running container of the project is stopped, not removed; the prefix and location refusals, and the checkout named in another case refused (where the filesystem ignores case); a Docker error in the key step shown, with no line holding a secret key; a volume holding such a folder is backed up without it, the folder left in place, and restored without it; the image pins, the tag following the whole Dockerfile (a stub docker: a new digest or an added instruction gives a new tag, a comment or a blank line doesn't, #856), and `*.key` in `.gitignore`.*
+- [x] `scripts/backup.sh` backs up every named volume except `ollama_models` (`weaviate_data`, `ingest_uploads`, `rag_sources`, `rag_preparation`, `auth_data`, `lan_certs`), skipping a missing one with a message (#848). Each volume is streamed through `tar` and `age` in a container of the age image (`scripts/age/Dockerfile`: the README's alpine pin, version and digest, and an exact `age` package version; tagged `rag-docker-age:<age version>-<first 12 hex digits of the SHA-256 of the Dockerfile's parser directives and instruction lines (other comments and blank lines left out) and of every other file in `scripts/age/`>`, so a change of any instruction, directive or other file there builds a new image, #852, #856, #862) with no network and no log driver, encrypted to a new X25519 key pair of its own, into `<volume>-<timestamp>.tgz.age` beside its secret key `<volume>-<timestamp>.key`; nothing unencrypted is written, the key is never printed, and each archive is decrypted and read back before it is kept. A failure to read `scripts/age` (a `find`, `sed` or `sort` that fails) stops before any image is inspected or built (#937). The prefix is `--prefix`, `COMPOSE_PROJECT_NAME` or the checkout folder's name, refused when no volume has it (listing the projects that have rag-docker volumes) or when it isn't a compose project name, and confirmed on the terminal with each volume's entry count; `--yes` needs `--prefix`, and without a terminal the script refuses. The backup goes in a new folder `<prefix>-<UTC timestamp>` (0700, files 0600) under `~/rag-docker-backups` or `--dir`; a folder inside the checkout is refused unless under `backups/`, also when the path names the checkout in another case on a case-insensitive filesystem (the folders are compared as files, #852). A hidden top-level `.rag-docker-restore.*` folder, which an interrupted restore leaves in a volume, is not archived or counted (#856). When a key cannot be made, what age or Docker said is shown after `backup FAILED` (#852). The project's running containers are stopped, never removed. `.gitignore` lists `*.key`.
+  *Evidence: `scripts/tests/test_backup_scripts.py`, run on the host by suite 01 with the docker CLI on throwaway volumes of its own random project (removed afterwards), from a scratch checkout with its own `HOME`: the backup folder holds only the archives (`age-encryption.org/v1`, an X25519 stanza) and keys, with their modes, and no gzip or tar stream; six keys over two runs all differ; a missing `lan_certs` is skipped and a running container of the project is stopped, not removed; the prefix and location refusals, and the checkout named in another case refused (where the filesystem ignores case); a Docker error in the key step shown, with no line holding a secret key; a volume holding such a folder is backed up without it, the folder left in place, and restored without it; the image pins, the tag following the whole Dockerfile and the age folder (a stub docker: a new digest or an added instruction gives a new tag, a comment or a blank line doesn't, #856; an added or changed parser directive gives a new tag, a `# key=value` comment after the first comment doesn't; a file added to or changed in `scripts/age` gives a new tag and removing it gives the tag back; a file in a subfolder counts by its path, an empty subfolder doesn't count, and a link counts by its target, #862; an unreadable entry in `scripts/age` stops `rb_image` before any docker call, #937), and `*.key` in `.gitignore`.*
 - [x] `scripts/restore.sh` takes each archive with its key file, and first decrypts every archive with its key and reads it to its end: a missing key file or argument, a wrong key, or a damaged or cut archive is refused with `Nothing was stopped, emptied or restored.`, as is a volume that doesn't exist; only then, after confirmation, does it stop the project's running containers and replace each volume's contents, decrypting while streaming into a staging folder in the volume that is swapped in only once the extraction has succeeded, so a failed extraction leaves the volume unchanged (#848, #852). A staging folder left by an interrupted restore is removed by the next restore (#856). A failed check shows what age or Docker said (#852).
   *Evidence: `scripts/tests/test_backup_scripts.py` (suite 01): a backup then a restore of five volumes gives back every file, folder, link, mode, owner and digest; a wrong key, a missing key file, a damaged and a cut archive each leave the volume unchanged and the project's container running, and a wrong key or a Docker error in the check shows what age or Docker said; an extraction that fails after the check (a damaged copy fed to it by a docker wrapper) leaves the volume unchanged, the volume root's mode and owner included.*
 - [x] Every pull request to `develop` or `main` runs the verification suite in CI (#24): `.github/workflows/verify.yml` on `ubuntu-latest`, with `RAG_SKIP_SLOW=1`, on the disposable verify project (`stack.sh up`, `all.sh`, `stack.sh down`, never `RAG_VERIFY_LIVE`). It always uploads the compose logs as an artifact and caches the Ollama models under a key built from the model names `ollama/entrypoint.sh` pulls. It runs with `contents: read` only and no secrets, and pins every action, all GitHub's own, to a full commit SHA. The README shows its status badge.
@@ -4805,14 +5088,14 @@ Two-step verification (#607). These are ticked once the tests reviewer's full `s
   and service principals) in browser sessions only; a collection granted to a group is listed and usable by its
   members while the grant and the membership hold, and by no one else; a change applies to the next request;
   deleting a group removes its grants and never opens a collection, and its audit record names the collections whose
-  grant was removed (`details.collections`) and the members it removed (`details.removed`, #857); a rename keeps
+  grant was removed (`details.collections`) and the members it removed (`details.removed`, #854); a rename keeps
   members and grants; a deleted collection drops its group grants; copies, imports and failed creates carry group
   grants under the account rules (narrowest across a chain, never wider), and a failed create or import puts a group
-  grant back only to the same group, matched on its id and `created_at`, never on its name (#857); every change and refusal is audited; the Collections page's Access dialog offers groups and the Groups page manages them.
+  grant back only to the same group, matched on its id and `created_at`, never on its name (#854); every change and refusal is audited; the Collections page's Access dialog offers groups and the Groups page manages them.
   *Evidence: `scripts/tests/test_collection_access.py` `GroupRuleTests`, `GroupAccessRouteTests`,
   `GroupRouteTests` (its `test_the_audit_records` checks the delete record's `details.collections` and
   `details.removed`), `GroupCopyTests` (its `test_put_back_matches_a_group_by_identity`: a reused id or name is not the same group, a
-  renamed group is, #857) (suite 17), which fail on the code before #784; `test_auth.py` and
+  renamed group is, #854) (suite 17), which fail on the code before #784; `test_auth.py` and
   `test_query_only.py` for the routes' policy; `auth_stack.py collection-access` (its group case) and the matrix
   rows (suite 17); `scripts/verify/browser/ui_controls.js` Access (#784) and Groups page cases (suite 06).*
 
@@ -4947,7 +5230,8 @@ are ticked once the tests reviewer's full `stack.sh run` on the change passes.
       with `BUILD_LLM_MODEL=qwen2.5:0.5b` and the answer model as compose sets it, Ollama reports only
       `qwen2.5:0.5b` answering preparation's and gold standard's calls and only the answer model answering
       query's. Every other check runs on one model.
-      *Evidence: `scripts/verify/23_llm_split.sh` (full runs only); `test_prepare.py` (suite 21),
+      *Evidence: `scripts/verify/23_llm_split.sh` (its model checks in full runs only, its host test
+      `test_llm_split.py` in every run but an external-Ollama one); `test_prepare.py` (suite 21),
       `test_goldstandard_api_paths.py` (suite 09, through 04) and `test_retrieval_controls.py` (suite 11).*
 - [ ] `/api/health/details` (a Developer or AI Engineer session) reports `llm` (the answer model), `build_llm` and `same_model`, and the public `/api/health` answers only `{"status": ...}`; a missing build or answer
       model answers 503 `degraded` on both; `same_model` never affects the status. The Health page shows one LLM card
@@ -5004,6 +5288,60 @@ the tests reviewer's full `stack.sh run` and `stack.sh run --query-only` on the 
 - [ ] The UI hides Import, Prepare, Chunking, Retrieval and Gold Standard and the Transfer page's import controls
       and the Collections page's create and delete in query-only mode, and is unchanged otherwise.
       *Evidence: the UI build (`tsc && vite build`) and review; `GET /auth/me`'s `query_only` in suite 24.*
+
+### 10.12 External Ollama (#673)
+
+The stack uses a native Ollama on the host instead of its own container (§2.7). These are ticked once the tests
+reviewer's full `stack.sh run` and `stack.sh run --external-ollama` (on the maintainer's Mac, with native Ollama
+v0.40.18) pass, and the CI job `external-ollama` passes on the PR.
+
+- [ ] `docker-compose.external-ollama.yml` leaves out the `ollama` service, adds the `ollama-relay` (the alias
+      `ollama`, `host.docker.internal:host-gateway`, its template; #966) and its config forwards only `/api/chat`,
+      `/api/embed`, `/api/tags`, `/api/version` and `/api/ps` to `host.docker.internal` on its port and refuses every
+      other path, model management included, with 403 (#972), gives api and weaviate no `extra_hosts`, makes the api
+      wait for weaviate and the relay, drops only its model-store mount and sets `RAG_EXTERNAL_OLLAMA=true`, alone
+      and after the LAN and query-only files; the base file keeps the contained default.
+      *Evidence: `test_external_ollama.py` `ComposeFileTests` (suite 26, every run); `docker compose config` in
+      `stack.sh --external-ollama`'s guard.*
+- [ ] The three settings are validated; `/api/chat` carries `num_ctx` and `keep_alive`, embedding requests go to
+      `/api/embed` only and carry `keep_alive` only, in both modes (#936); the API calls no endpoint that writes to
+      Ollama.
+      *Evidence: `test_external_ollama.py` `SettingsTests` and `RequestBodyTests`; `query_embedding.py` in suite 03
+      against the native Ollama's `/api/embed`, in a `stack.sh run --external-ollama all` with `RAG_VERIFY_OLLAMA_PORT`
+      on a test-only native Ollama's port (#954, #959); and outside `RAG_SKIP_SLOW`, in a `stack.sh run
+      --external-ollama`, the `hnsw` question answered with a citation (suite 26).*
+- [ ] The model check is tag-exact; `/health/details` reports the version, and in external mode the memory status
+      `external` with no advice and `ollama_loaded`; a missing model is 503 and one start-up line with its
+      `ollama pull`.
+      *Evidence: `test_external_ollama.py` `ModelCheckTests`, `HealthTests` and `StartupLogTests`; suite 26.*
+- [ ] In external mode, import and the loader check models through Ollama and install none; export with models is
+      refused `400 MODELS_NOT_EXPORTABLE`; an export without models imports back.
+      *Evidence: `test_external_ollama.py` `ImportTests` and `ExportTests`; suite 26.*
+- [ ] `scripts/check-external-ollama.sh` passes on loopback (and `docker0` on Linux), warns on a wildcard or a LAN
+      address, fails when nothing listens; `python -m ollama_check` fails when `ollama` resolves to more than one address,
+      reaches Ollama and names each missing model's pull; in suite 26 api and weaviate resolve `ollama` to the
+      relay alone.
+      *Evidence: `test_check_external_ollama.py`, `test_external_ollama.py` `OllamaCheckTests`; suite 26.*
+- [ ] `stack.sh --external-ollama` refuses a host that doesn't follow the guide before any Docker command, uses no
+      model copy, and its guard allows `extra_hosts` and a network alias only on the `ollama-relay`, exactly as the
+      overlay sets them, none on api and weaviate, and no ollama service.
+      *Evidence: `test_verify_stack.py` `ExternalOllamaGuardTests` and `ExternalOllamaPreflightTests`.*
+- [ ] In external-Ollama mode no verify suite pulls, deletes, creates, copies or pushes a model: `23_llm_split`
+      skips before it touches the stack, and `llm_split.py` refuses before any request.
+      *Evidence: `test_verify_stack.py` `ExternalOllamaNoModelWritesTests` and `LlmSplitExternalSkipTests`;
+      `test_external_ollama.py` `LlmSplitRefusalTests`.*
+- [ ] In external-Ollama mode suite 01 skips the two checks of the default-mode memory report, "the recommended
+      minimum defaults to 12.0 GB" and "the memory status agrees with the reported allocation", each with a reason
+      starting "external-Ollama mode:", and checks instead that `/health/details` reports memory `external` with no
+      allocation or recommendation (#673); the override checks still run (the override exceeds the allocation, and
+      a recommendation above it reports `below_recommended` with a note), on the API container's own memory report
+      (#981).
+      *Evidence: `01_infrastructure.sh`; `test_verify_stack.py` `ExternalOllamaContainerOnlySkipTests`
+      `test_01_memory_checks`.*
+- [ ] End to end on a native Ollama: no ollama service runs, ingest completes (Weaviate reaches the host's Ollama),
+      a reindex completes, and outside `RAG_SKIP_SLOW` `hnsw` and `semantic` questions answer with citations.
+      *Evidence: suite 26 in a `stack.sh run --external-ollama` (macOS) and the CI job `external-ollama` (Linux,
+      `RAG_SKIP_SLOW=1`).*
 
 ## 11. Host Requirements and Distribution
 
@@ -5106,6 +5444,10 @@ bash install-offline.sh
    image just loaded — so the restore depends on no image the bundle does not
    carry.
 4. `docker compose up -d --no-build` — nothing is pulled or compiled.
+5. Wait up to 5 minutes (60 polls, 5 s apart) for every service to be running
+   (`docker compose up` has already waited for weaviate, ollama and api to
+   report healthy), and fail otherwise, naming how many of how many are
+   running (#490).
 
 ### 11.5 Why the offline path reproduces exactly
 
@@ -5132,15 +5474,10 @@ A rebuild from these documents is correct when:
 - [x] Reindex with embeddings unavailable preserves exact UUIDs, properties and vectors while changing the physical index; retained evaluation validity is unchanged on success.
       *Registered `14_reindex.sh`: 24 runtime cases, fourteen writer/import/recovery cases, four async lifecycle/parent-cleanup cases, two polling cases and 44 real backend/ASGI/restart checks pass on Python3.11 (4 shell groups, 0 failures). The actual API upload remains queued through cutover; its later supplied-vector write and original exact records both survive. A refused vectorizer mismatch leaves records/config/session bytes intact, and a forced final-create failure preserves recovery through an independent API lifespan.*
 
-- [x] A tuning or ingest replacement makes each pre-replacement stale marker durable, in the session file or a pending marker. If both writes fail for a session, the replacement aborts before the target is touched, and the markers that call already wrote, under both first-character spellings, are rolled back: each session's `stale`, `stale_reason` and `stale_at` and its pending marker return to their earlier state. A marker that can't be rolled back stays, so its session stays historical; this is logged and reported as a `SESSION_WRITE_FAILED` diagnostic. Stale marking after cutover stays best-effort: if both writes fail there, the session is historical only until restart (#93, #275).
-      *Registered by `10_validity.sh`, which runs `scripts/tests/test_session_validity.py` in the API container: `test_cutover_requires_a_durable_session_or_pending_marker`, `test_unpersistable_marker_aborts_real_rebuild_before_live_delete`, `test_pending_marker_alone_lets_real_rebuild_replace_and_survives_restart`, `test_post_cutover_marking_stays_best_effort`, `test_aborted_marking_rolls_back_written_sessions_across_spellings`, `test_aborted_marking_restores_pending_markers` and `test_unrollbackable_marker_stays_and_is_reported`.*
+- [x] A tuning or ingest replacement makes each pre-replacement stale marker durable, in the session file or a pending marker. If both writes fail for a session, the replacement aborts before the target is touched, and the markers that call already wrote, under both first-character spellings, are rolled back: each session's `stale`, `stale_reason` and `stale_at` and its pending marker return to their earlier state. A marker that can't be rolled back stays, so its session stays historical; this is logged and reported as a `SESSION_WRITE_FAILED` diagnostic. If a session's earlier pending marker can't be read and both its writes failed, its marker reached no disk and stays in memory only: the session is historical only until restart, and the diagnostic says so (#571). Stale marking after cutover stays best-effort: if both writes fail there, the session is historical only until restart (#93, #275).
+      *Registered by `10_validity.sh`, which runs `scripts/tests/test_session_validity.py` in the API container: `test_cutover_requires_a_durable_session_or_pending_marker`, `test_unpersistable_marker_aborts_real_rebuild_before_live_delete`, `test_pending_marker_alone_lets_real_rebuild_replace_and_survives_restart`, `test_post_cutover_marking_stays_best_effort`, `test_aborted_marking_rolls_back_written_sessions_across_spellings`, `test_aborted_marking_restores_pending_markers`, `test_unrollbackable_marker_stays_and_is_reported`, `test_uncertain_durability_marking_is_rolled_back_by_a_session_write`, `test_unreadable_earlier_marker_keeps_session_historical`, `test_unreadable_earlier_marker_on_an_unsaved_session_is_historical_until_restart` and `test_changed_diagnostic_keeps_an_uncertain_marking_historical`.*
 
 Overlap retains internal whitespace-only windows to preserve exact character coverage and overlap; wholly blank input yields no chunks. Hard character boundaries and fixed per-file limits remain the existing contract, rather than changing retrieval behavior in this follow-up.
-
-- [x] Interrupted tuning final writes carry an operation instance token. Startup checks only the matching target against its retained recovery records, marks mismatches or missing targets stale, and preserves both collections and snapshots for inspection. A different target instance, unreadable backend, or missing recovery never authorizes deletion. Completed matching targets are left untouched.
-      *Controlled restart cases in `test_batch_recovery.py`; startup deliberately does not delete targets using mutable recovery data.*
-
-- [x] After an interrupted tuning cutover is checked, startup durably records the outcome (`complete`, `stale`, or `other-instance`) and clears `cutover_pending`, preserving the recovery collection and journal. Later startups do not compare or re-flag that operation. An undecidable check or failed outcome write remains pending for retry.
 
 ## Optional telemetry foundation (#282)
 

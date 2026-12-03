@@ -169,12 +169,50 @@ class ValidityServiceTests(unittest.TestCase):
                     self.assertIn('cutover',current['stale_reason'])
                 self.assertFalse(gs.get_session('gs_33333333').get('stale',False))
 
+    def test_failed_reindex_cutover_marks_both_backend_aliases(self):
+        # #218: the records (reindex) path's after-cutover failure, when exact
+        # preservation can't be verified, must also mark both spellings.
+        from services import tuning
+        from unittest.mock import MagicMock
+        for caller in ('ValidityFixture','validityFixture'):
+            with self.subTest(caller=caller):
+                for sid,name in (('gs_11111111','ValidityFixture'),('gs_22222222','validityFixture'),('gs_33333333','Validityfixture')):
+                    data=session();data.update(session_id=sid,collection=name);gs.store_session(data)
+                ownership={'staging':'ValidityFixture__test','state':'scratch','operation_id':'test'}
+                calls=[]
+                def verify(name,records):
+                    calls.append(name)
+                    if len(calls)>1:raise RuntimeError('verify fault')
+                def create(name,*args,**kwargs):
+                    if name=='ValidityFixture':raise RuntimeError('create fault')
+                records=[{'id':'00000000-0000-0000-0000-000000000001','vector':[0.1],'properties':{'content':'Inert'}}]
+                with patch.object(tuning.wc,'get_client',return_value=MagicMock()), \
+                     patch.object(tuning.wc,'_validate_reindex_vectorizer_sync'), \
+                     patch.object(tuning.wc,'_collection_config_sync',return_value={'index_type':'hnsw','distance_metric':'cosine','hnsw_config':{}}), \
+                     patch.object(tuning.wc,'_create_collection_sync',side_effect=create), \
+                     patch.object(tuning,'_write_records'), \
+                     patch.object(tuning,'_verify_records',side_effect=verify), \
+                     patch.object(tuning.collection_recovery,'begin',return_value=ownership), \
+                     patch.object(tuning.collection_recovery,'retain',side_effect=lambda owner,**kw:owner.update(state='recovery')), \
+                     patch.object(tuning.collection_recovery,'sidecar_reference',return_value=None), \
+                     patch.object(tuning.collection_recovery,'discard'):
+                    with self.assertRaises(Exception):
+                        tuning._rebuild(caller,[],None,None,None,records=records,source_collection=caller)
+                self.assertEqual(len(calls),2,calls)
+                gs._sessions={};gs.load_sessions_from_disk()
+                for sid,name in (('gs_11111111','ValidityFixture'),('gs_22222222','validityFixture')):
+                    current=gs.get_session(sid)
+                    self.assertEqual(current['collection'],name)
+                    self.assertTrue(current.get('stale'),(caller,name))
+                    self.assertIn('exact record preservation was not verified',current['stale_reason'])
+                self.assertFalse(gs.get_session('gs_33333333').get('stale',False))
+
     def test_successful_identity_preserving_reindex_keeps_validity_semantics(self):
         from services import tuning
         job={'status':'queued'}
         with patch.dict(tuning._jobs,{'synthetic':job}), \
              patch.object(tuning.sources,'has_sources',return_value=False), \
-             patch.object(tuning,'_existing_records',return_value=[{'id':'00000000-0000-0000-0000-000000000001','vector':[0.1],'properties':{'content':'Inert'}}]), \
+             patch.object(tuning,'_record_snapshot',return_value=[{'id':'00000000-0000-0000-0000-000000000001','vector':[0.1],'properties':{'content':'Inert'}}]), \
              patch.object(tuning,'_rebuild',return_value=1) as rebuild, \
              patch.object(gs,'mark_stale') as mark:
             tuning._run('synthetic','ValidityFixture','reindex',{})
@@ -389,6 +427,125 @@ class ValidityServiceTests(unittest.TestCase):
         gs._sessions = {}; gs.load_sessions_from_disk()
         current = gs.get_session('gs_11111111')
         self.assertTrue(current['stale']); self.assertEqual(current['stale_reason'], 'Synthetic replacement')
+
+    def test_uncertain_durability_marking_is_rolled_back_by_a_session_write(self):
+        # Reviewer (#275): a marking write that replaced the file but couldn't
+        # confirm durability is undone by a session write; an uncertain restore
+        # keeps its own diagnostic instead of the rollback-failed wording.
+        real_save = gs._save_session_sync
+        for restore_uncertain in (False, True):
+            with self.subTest(restore_uncertain=restore_uncertain):
+                gs._sessions = {}; self.data = session(); gs.store_session(self.data)
+                self._two_spellings()
+                def save(snapshot):
+                    sid = snapshot['session_id']
+                    if sid == 'gs_22222222':
+                        raise gs.GoldStandardError('SESSION_WRITE_FAILED', 'Synthetic write fault', 503)
+                    real_save(snapshot)
+                    if sid == 'gs_11111111' and (snapshot.get('stale') or restore_uncertain):
+                        gs._record_issue(gs._session_key(sid), 'SESSION_DURABILITY_UNCERTAIN')
+                        raise gs.GoldStandardError('SESSION_DURABILITY_UNCERTAIN', 'Synthetic fsync fault', 503)
+                real_marker = gs._write_pending_marker
+                with patch.object(gs, '_save_session_sync', side_effect=save), \
+                     patch.object(gs, '_write_pending_marker', side_effect=lambda sid, f: False if sid == 'gs_22222222' else real_marker(sid, f)), \
+                     self.assertRaises(gs.GoldStandardError):
+                    gs.mark_stale('ValidityFixture', 'Synthetic replacement', require_durable=True)
+                diagnostic = gs._diagnostics.get(str(gs._session_key('gs_11111111')), {})
+                if restore_uncertain:
+                    self.assertEqual(diagnostic.get('code'), 'SESSION_DURABILITY_UNCERTAIN')
+                    self.assertNotEqual(diagnostic.get('message'), gs._ROLLBACK_FAILED_MESSAGE)
+                self.assertFalse(gs._pending_path('gs_11111111').exists())
+                for reload in (False, True):
+                    if reload:
+                        gs._sessions = {}; gs.load_sessions_from_disk()
+                    for sid in ('gs_47abcdef', 'gs_11111111', 'gs_22222222'):
+                        with self.subTest(session=sid, reload=reload):
+                            self.assertFalse(gs.get_session(sid).get('stale', False))
+
+    def test_unreadable_earlier_marker_keeps_session_historical(self):
+        # Reviewer (#275): when the earlier pending marker can't be read, the
+        # rollback can't know what to restore, so the session stays historical
+        # (memory and the written marker) and the rollback failure is reported.
+        self._two_spellings()
+        real_text = gs._pending_marker_text
+        def text(sid):
+            if sid == 'gs_11111111':
+                raise OSError('Synthetic read fault')
+            return real_text(sid)
+        save, marker = self._failing_writes(lambda s: s['session_id'] in ('gs_11111111', 'gs_22222222'), {'gs_22222222'})
+        with save, marker, patch.object(gs, '_pending_marker_text', side_effect=text), self.assertRaises(gs.GoldStandardError):
+            gs.mark_stale('ValidityFixture', 'Synthetic replacement', require_durable=True)
+        self.assertTrue(gs.get_session('gs_11111111')['stale'])
+        self.assertFalse(gs.get_session('gs_22222222').get('stale', False))
+        self.assertTrue(gs._pending_path('gs_11111111').exists())
+        self.assertEqual(gs._diagnostics[str(gs._session_key('gs_11111111'))]['message'], gs._ROLLBACK_FAILED_MESSAGE)
+        gs._sessions = {}; gs.load_sessions_from_disk()
+        self.assertTrue(gs.get_session('gs_11111111')['stale'])
+        self.assertFalse(gs.get_session('gs_22222222').get('stale', False))
+
+    def test_unreadable_earlier_marker_on_an_unsaved_session_is_historical_until_restart(self):
+        # #571: gs_22222222 failed both writes and its earlier pending marker
+        # can't be read, so its marker lives only in memory: it stays stale
+        # there, and the diagnostic says historical only until restart.
+        self._two_spellings()
+        real_text = gs._pending_marker_text
+        def text(sid):
+            if sid == 'gs_22222222':
+                raise OSError('Synthetic read fault')
+            return real_text(sid)
+        save, marker = self._failing_writes(lambda s: s['session_id'] == 'gs_22222222', {'gs_22222222'})
+        with save, marker, patch.object(gs, '_pending_marker_text', side_effect=text), self.assertRaises(gs.GoldStandardError):
+            gs.mark_stale('ValidityFixture', 'Synthetic replacement', require_durable=True)
+        self.assertTrue(gs.get_session('gs_22222222')['stale'])
+        self.assertEqual(gs.get_session('gs_22222222')['stale_reason'], 'Synthetic replacement')
+        self.assertEqual(gs._diagnostics[str(gs._session_key('gs_22222222'))]['message'], gs._ROLLBACK_UNTIL_RESTART_MESSAGE)
+        self.assertFalse(gs.get_session('gs_11111111').get('stale', False))
+        gs._sessions = {}; gs.load_sessions_from_disk()
+        self.assertFalse(gs.get_session('gs_22222222').get('stale', False))
+
+    def test_changed_diagnostic_keeps_an_uncertain_marking_historical(self):
+        # #962: the session's marking write replaced the file but couldn't
+        # confirm durability, its earlier pending marker can't be read and its
+        # pending marker isn't saved. A concurrent write then changes its
+        # diagnostic before the rollback. The session file holds the marker, so
+        # the session stays historical across restart: the rollback-failed
+        # message, not the until-restart one (the `not file_written` term).
+        sid = 'gs_47abcdef'
+        key = gs._session_key(sid)
+        real_save, real_text, real_marker = gs._save_session_sync, gs._pending_marker_text, gs._write_pending_marker
+        real_roll_back = gs._roll_back_markers
+        def save(snapshot):
+            real_save(snapshot)
+            if snapshot['session_id'] == sid and snapshot.get('stale'):
+                gs._record_issue(key, 'SESSION_DURABILITY_UNCERTAIN')
+                raise gs.GoldStandardError('SESSION_DURABILITY_UNCERTAIN', 'Synthetic fsync fault', 503)
+        def text(session_id):
+            if session_id == sid:
+                raise OSError('Synthetic read fault')
+            return real_text(session_id)
+        def marker(session_id, fields):
+            return False if session_id == sid else real_marker(session_id, fields)
+        for change in ('write_failed', 'removed'):
+            with self.subTest(change=change):
+                gs._sessions = {}; gs._diagnostics.pop(str(key), None)
+                self.data = session(); gs.store_session(self.data)
+                def roll_back(undo):
+                    # The concurrent write lands between the marking and the rollback.
+                    if change == 'write_failed':
+                        gs._record_issue(key, 'SESSION_WRITE_FAILED')
+                    else:
+                        gs._diagnostics.pop(str(key), None)
+                    real_roll_back(undo)
+                with patch.object(gs, '_save_session_sync', side_effect=save), \
+                     patch.object(gs, '_pending_marker_text', side_effect=text), \
+                     patch.object(gs, '_write_pending_marker', side_effect=marker), \
+                     patch.object(gs, '_roll_back_markers', side_effect=roll_back), \
+                     self.assertRaises(gs.GoldStandardError):
+                    gs.mark_stale('ValidityFixture', 'Synthetic replacement', require_durable=True)
+                self.assertEqual(gs._diagnostics[str(key)]['message'], gs._ROLLBACK_FAILED_MESSAGE)
+                self.assertTrue(gs.get_session(sid)['stale'])
+                gs._sessions = {}; gs.load_sessions_from_disk()
+                self.assertTrue(gs.get_session(sid)['stale'])
 
     def test_request_validation_errors_use_project_envelope_without_input(self):
         from fastapi.testclient import TestClient

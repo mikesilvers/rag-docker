@@ -54,6 +54,27 @@ print([c['object_count'] for c in json.load(sys.stdin)['collections'] if c['name
 [ "$stored" -ge 6 ]
 check "every type produced at least one chunk" $? "collection holds $stored chunks"
 
+# ── the ingest time estimate on the stack (#614) ─────────────────────────────
+# The finished job's status keeps one entry per file with its chunk counts, and
+# no rate or time left now that it isn't running; the real store (embedding
+# included) left a measurement in the API's saved rate file.
+python3 -c "
+import json,sys; d=json.load(open('/tmp/vfy_job.json'))
+fp=d.get('file_progress')
+ok=(isinstance(fp,list) and len(fp)==6 and d.get('file_progress_omitted')==0
+    and all(f['chunked'] and not f['failed'] and f['chunks']==f['chunks_stored']>0
+            and f['characters']==f['characters_stored']>0 and f['seconds_left'] is None for f in fp)
+    and sum(f['chunks_stored'] for f in fp)==d['chunks_stored']
+    and d.get('files_not_chunked')==0 and d.get('rate_characters_per_second') is None
+    and d.get('seconds_left') is None and d.get('seconds_left_is_minimum') is False)
+sys.exit(0 if ok else 1)"
+check "a finished job lists each file's chunk counts and no rate or time left (#614)" $? \
+  "$(python3 -c "import json;d=json.load(open('/tmp/vfy_job.json'));print({k:d.get(k) for k in ('file_progress','files_not_chunked','rate_characters_per_second','seconds_left')})" | cut -c1-400)"
+(cd "$REPO_ROOT" && docker compose exec -T api cat /app/uploads/embedding-rate.json) | python3 -c "
+import json,sys; s=json.load(sys.stdin)['samples']
+sys.exit(0 if 1<=len(s)<=20 and all(isinstance(c,int) and c>0 and t>0 for c,t in s) else 1)"
+check "a real ingest saves its measured rate in UPLOAD_DIR/embedding-rate.json (#614, #896)" $?
+
 # ── ZIP batch, with unsupported members reported ─────────────────────────────
 drop_collection "$C"; make_collection "$C"
 ingest "$C" fixed 200 40 "$FIX/batch.zip" "$FIX/notes.xyz"
@@ -321,20 +342,20 @@ print([c['object_count'] for c in json.load(sys.stdin)['collections'] if c['name
 check "a malformed line fails the file with its line number and stores nothing" $? \
   "status=$status error=$first_error stored=$stored"
 
-# A JSON Lines file holds at most 1,000,000 lines, records with no text
-# included (#314): a few KB of gzipped `{}` lines fails and stores nothing.
+# A JSON Lines file holds at most 10,000,000 lines, records with no text
+# included (#314, #312): under 100 KB of gzipped `{}` lines fails and stores nothing.
 drop_collection "$C"; make_collection "$C"
 ingest "$C" fixed 1000 0 "$FIX/jsonl_many_records.jsonl.gz"
 read -r status cap_error <<<"$(python3 -c "
 import json; d=json.load(open('/tmp/vfy_job.json'))
-want = ['jsonl_many_records.jsonl.gz: was decompressed, but it has more than 1,000,000 records, '
+want = ['jsonl_many_records.jsonl.gz: was decompressed, but it has more than 10,000,000 records, '
         'the most one file can hold; split the file']
 print(d['status'], 'yes' if d['errors'] == want else repr(d['errors']))")"
 stored=$(api_get "/collections" | python3 -c "
 import json,sys
 print([c['object_count'] for c in json.load(sys.stdin)['collections'] if c['name']=='$C'][0])")
 [ "$status" = failed ] && [ "$cap_error" = yes ] && [ "$stored" = 0 ]
-check "a JSON Lines file over 1,000,000 lines fails with the record cap and stores nothing" $? \
+check "a JSON Lines file over 10,000,000 lines fails with the line cap and stores nothing" $? \
   "status=$status error=$cap_error stored=$stored"
 
 # ── upload size limit at the proxy ───────────────────────────────────────────
@@ -678,6 +699,98 @@ check "two concurrent uploads of one name leave exactly one job's version, whole
 drop_collection "$RI"
 rm -rf "$RIFIX"
 
+# ── source-index updates (#52) ───────────────────────────────────────────────
+# The retained index's read/update/write cycle is serialized, so two ingests of
+# different files started together both keep their entries; an index that can't
+# be read is refused, never treated as empty, so an ingest can't replace it with
+# a partial one. The index is read from disk each time, as after a restart.
+SI="${PREFIX}SourceIndex"
+# The collection's retained names (from disk), the index file's SHA-256 and the
+# folder's file names.
+si_state() {
+  (cd "$REPO_ROOT" && docker compose exec -T api python - "$SI") <<'ENDPY'
+import hashlib, json, sys
+from services import sources
+d = sources.collection_dir(sys.argv[1])
+raw = (d / "index.json").read_bytes()
+try:
+    names = sorted(n for e in sources.load_index(sys.argv[1])["documents"].values()
+                   for n in e["filenames"])
+except ValueError as exc:
+    names = str(exc)
+print(json.dumps({"names": names, "sha": hashlib.sha256(raw).hexdigest(),
+                  "files": sorted(p.name for p in d.iterdir())}))
+ENDPY
+}
+# si_index <break|restore>: replace index.json with text that isn't JSON, keeping
+# a copy beside it, or put that copy back.
+si_index() {
+  (cd "$REPO_ROOT" && docker compose exec -T api python - "$SI" "$1") <<'ENDPY'
+import os, sys
+from services import sources
+d = sources.collection_dir(sys.argv[1]); idx, bak = d / "index.json", d / "index.json.si52bak"
+if sys.argv[2] == "break":
+    bak.write_bytes(idx.read_bytes())
+    idx.write_text("{not json")
+else:
+    os.replace(bak, idx)
+ENDPY
+}
+drop_collection "$SI"; make_collection "$SI"
+for v in txt md; do
+  curl -s -m 600 -X POST "$API/ingest/upload" -F "collection=$SI" -F "strategy=fixed" \
+    -F "chunk_size=200" -F "chunk_overlap=60" -F "min_chunk_size=40" \
+    -F "files=@$FIX/policies.$v" > "/tmp/vfy_si_$v.json" &
+done
+wait
+for v in txt md; do
+  sj=$(jfield "['job_id']" < "/tmp/vfy_si_$v.json")
+  [ -n "$sj" ] && wait_for_job "/ingest/job/$sj" 900 >/dev/null
+  api_get "/ingest/job/$sj" > "/tmp/vfy_si_$v.done.json"
+done
+si_state > /tmp/vfy_si_state.json
+python3 - <<'ENDPY'
+import json, sys
+jobs = [json.load(open(f"/tmp/vfy_si_{v}.done.json")) for v in ("txt", "md")]
+st = json.load(open("/tmp/vfy_si_state.json"))
+print([j.get("status") for j in jobs], st["names"])
+sys.exit(0 if all(j.get("status") == "completed" for j in jobs)
+         and st["names"] == ["policies.md", "policies.txt"] else 1)
+ENDPY
+# Same-collection ingests are already serialized (collection_writes), so this
+# check would also pass without the source-index lock (#882). The lock's
+# regression proof is the host thread test
+# test_concurrent_stores_into_one_collection_keep_both_entries in
+# scripts/tests/test_reingest.py.
+check "two ingests of different files started together both keep their retained entries (#52)" $?
+si_index break
+check "replaced the retained index with text that isn't JSON" $?
+si_state > /tmp/vfy_si_broken.json
+check_eq "an unreadable retained index makes GET /tune answer HTTP 409 (#52)" \
+  "$(api_code "$API/tune/$SI")" "409"
+check_eq "... with error code SOURCE_INDEX_INVALID, not chunks-only" \
+  "$(api_get "/tune/$SI" | jfield "['error']['code']")" "SOURCE_INDEX_INVALID"
+ingest "$SI" fixed 200 40 "$FIX/policies.csv"
+read -r status completed failed <<<"$(python3 -c "
+import json; d=json.load(open('/tmp/vfy_job.json'))
+print(d['status'], d['files_completed'], d['files_failed'])")"
+[ "$status" = completed ] && [ "$completed" = 1 ] && [ "$failed" = 0 ]
+check "an ingest into a collection with an unreadable index still completes" $? \
+  "status=$status completed=$completed failed=$failed"
+si_state > /tmp/vfy_si_after.json
+python3 - <<'ENDPY'
+import json, sys
+before, after = (json.load(open(f"/tmp/vfy_si_{n}.json")) for n in ("broken", "after"))
+print(before["sha"][:12], after["sha"][:12], after["files"] == before["files"])
+sys.exit(0 if after["sha"] == before["sha"] and after["files"] == before["files"] else 1)
+ENDPY
+check "... and leaves the unreadable index and the retained files exactly as they were (#52)" $?
+si_index restore
+check "restored the retained index" $?
+check_eq "... which lists the two files again" \
+  "$(si_state | jfield "['names']")" "['policies.md', 'policies.txt']"
+drop_collection "$SI"
+
 # ── replacing a name touches only that name (#622) ───────────────────────────
 # source_file is word-tokenized, so Weaviate's equal("report.pdf") also matches
 # a/report.pdf and Report.PDF, and uploading report.pdf deleted their chunks.
@@ -842,6 +955,113 @@ PY
 check "reviewer: re-uploading the name through the API replaces every part (#621)" $?
 drop_collection "$SPL"
 rm -rf "$SPLFIX" /tmp/vfy_split_job.json
+
+# ── a large JSON Lines corpus (#312) ─────────────────────────────────────────
+# Controlled cases: retention by path in blocks, the re-chunk reader staging one
+# part at a time, and a large retained original through export and import, in
+# bounded memory.
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_large_corpus.py)
+check "large corpora: streamed retention, one-part re-chunk staging, export and import in bounded memory (#312)" $?
+
+# ── the ingest time estimate (#614) ──────────────────────────────────────────
+# Controlled cases: the rate measured from stored parts and saved across a
+# restart, the time left a job status computes from it, and the per-file
+# progress the job loop records (whole, split, failed, capped).
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_ingest_estimate.py)
+check "ingest time estimate: measured rate, time left per file and job, per-file progress (#614)" $?
+# End to end on the stack (full runs only: reading the file twice takes minutes):
+# a .jsonl.gz over the old caps, 9,000,000 lines of 64 bytes (576,000,000 bytes
+# decompressed, over 512 MiB and under 2 GiB; about 1 MB gzipped) after five
+# records with text, is ingested, retained as uploaded, re-chunked and replaced.
+LC="${PREFIX}LargeCorpus"
+if [ "$SKIP_SLOW" = "1" ]; then
+  skip "#312: a large JSON Lines corpus ingests, is retained as uploaded, re-chunks and is replaced" \
+    "set RAG_SKIP_SLOW=0 to include it"
+else
+  LCFIX=$(mktemp -d)
+  python3 - "$LCFIX" <<'PY'
+import gzip, hashlib, json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+(root / "big").mkdir()
+(root / "small").mkdir()
+text = "".join(json.dumps({"bill": "HR-%d" % i, "title": " ".join(["word%d" % i] * 60)}) + "\n"
+               for i in range(5)).encode()
+pad = b"{}" + b" " * 61 + b"\n"
+with open(root / "big" / "corpus.jsonl.gz", "wb") as raw:
+    with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as gz:
+        gz.write(text)
+        block = pad * 100_000
+        for _ in range(90):
+            gz.write(block)
+(root / "small" / "corpus.jsonl.gz").write_bytes(
+    gzip.compress(b'{"bill": "HR-9", "title": "a smaller version"}\n{"bill": "HR-10"}\n', mtime=0))
+for name in ("big", "small"):
+    data = (root / name / "corpus.jsonl.gz").read_bytes()
+    (root / name / "digest").write_text("%s %d\n" % (hashlib.sha256(data).hexdigest(), len(data)))
+PY
+  read -r big_digest big_size < "$LCFIX/big/digest"
+  read -r small_digest small_size < "$LCFIX/small/digest"
+  lc_count() {
+    api_get "/collections" | python3 -c "
+import json,sys
+print([c['object_count'] for c in json.load(sys.stdin)['collections'] if c['name']=='$LC'][0])"
+  }
+  # The retained index lists exactly one digest under corpus.jsonl.gz, with its
+  # size, and the blob hashes to it; any earlier digest's blob is gone.
+  lc_retained() {
+    (cd "$REPO_ROOT" && docker compose exec -T api python - "$LC" "$1" "$2" "${3:-}" <<'PY'
+import hashlib, sys
+from services import sources
+collection, digest, size, earlier = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+documents = sources.load_index(collection)["documents"]
+entry = documents.get(digest) or {}
+h = hashlib.sha256()
+with open(sources.blob_path(collection, digest), "rb") as fh:
+    for block in iter(lambda: fh.read(1 << 20), b""):
+        h.update(block)
+gone = not earlier or not sources.blob_path(collection, earlier).exists()
+ok = (list(documents) == [digest] and entry.get("filenames") == ["corpus.jsonl.gz"]
+      and entry.get("size") == size and h.hexdigest() == digest and gone)
+print({"documents": {d[:12]: e.get("size") for d, e in documents.items()}, "earlier_gone": gone})
+sys.exit(0 if ok else 1)
+PY
+    )
+  }
+  drop_collection "$LC"; make_collection "$LC"
+  ingest "$LC" fixed 1000 0 "$LCFIX/big/corpus.jsonl.gz"
+  read -r status completed chunks <<<"$(python3 -c "
+import json; d=json.load(open('/tmp/vfy_job.json'))
+print(d['status'], d['files_completed'], d['chunks_stored'])")"
+  [ "$status" = completed ] && [ "$completed" = 1 ] && [ "$chunks" -gt 0 ]
+  check "#312: a .jsonl.gz of 9,000,005 lines, 576 MB decompressed, ingests" $? \
+    "status=$status completed=$completed chunks=$chunks $(head -c 300 /tmp/vfy_job.json)"
+  lc_retained "$big_digest" "$big_size"
+  check "#312: its retained original is the uploaded file, byte for byte" $?
+  api_post "/tune/rechunk" "{\"collection\":\"$LC\",\"chunking_strategy\":\"fixed\",\"chunk_size\":300,\"min_chunk_size\":30}" > /tmp/vfy_lc_tj.json
+  lcjob=$(jfield "['job_id']" < /tmp/vfy_lc_tj.json)
+  lcstatus=$(wait_for_job "/tune/job/$lcjob" 1800)
+  api_get "/tune/job/$lcjob" > /tmp/vfy_lc_tj.json
+  read -r lc_total lc_written <<<"$(python3 -c "
+import json; d=json.load(open('/tmp/vfy_lc_tj.json')); print(d['chunks_total'], d['chunks_written'])")"
+  lc_stored=$(lc_count)
+  [ "$lcstatus" = completed ] && [ "$lc_total" = "$lc_written" ] && [ "$lc_written" = "$lc_stored" ] \
+    && [ "$lc_written" -gt "$chunks" ]
+  check "#312: re-chunking it completes, chunks_total = chunks_written = the collection's count" $? \
+    "status=$lcstatus total=$lc_total written=$lc_written stored=$lc_stored before=$chunks"
+  ingest "$LC" fixed 1000 0 "$LCFIX/small/corpus.jsonl.gz"
+  read -r status replaced stored_now <<<"$(python3 -c "
+import json; d=json.load(open('/tmp/vfy_job.json'))
+print(d['status'], d.get('chunks_replaced'), d['chunks_stored'])")"
+  lc_stored=$(lc_count)
+  [ "$status" = completed ] && [ "$replaced" = "$lc_written" ] && [ "$lc_stored" = "$stored_now" ]
+  check "#312: re-ingesting the name replaces every re-chunked chunk" $? \
+    "status=$status replaced=$replaced (want $lc_written) stored=$lc_stored (want $stored_now)"
+  lc_retained "$small_digest" "$small_size" "$big_digest"
+  check "#312: ...and its retained original, the large blob removed" $?
+  drop_collection "$LC"
+  rm -rf "$LCFIX" /tmp/vfy_lc_tj.json
+fi
 
 # ── job status transitions ───────────────────────────────────────────────────
 # `queued` is only observable when the executor is saturated, so this asserts
@@ -1067,8 +1287,11 @@ print(d['status'] + ('-stored' if d['files_completed'] >= 1 else ''))" 2>/dev/nu
     api_get "/ingest/job/$none_job" > /tmp/vfy_restart_none_before.json
     # The running jobs' upload staging, which the restart kills in place (#377).
     staged=$(cd "$REPO_ROOT" && docker compose exec -T api sh -c 'ls -d /app/uploads/ingest-* 2>/dev/null' | sort)
+    # Each killed ingest holds its own staging until its worker ends, so both are there (#483).
+    staged_count=$(printf '%s' "$staged" | grep -c .)
     check "the interrupted ingests have ingest-* staging for the restart to sweep" \
-      "$([ -n "$staged" ] && echo 0 || echo 1)" "no /app/uploads/ingest-* while the jobs ran"
+      "$([ "$staged_count" -ge 2 ] && echo 0 || echo 1)" \
+      "$staged_count /app/uploads/ingest-* while the jobs ran, need one per killed ingest (2): ${staged:-none}"
     _rag_require_lock_owner
     (cd "$REPO_ROOT" && docker compose restart --timeout 0 api) >/dev/null 2>&1
     for _ in $(seq 1 90); do [ "$(api_code "$API/health")" = "200" ] && break; sleep 2; done

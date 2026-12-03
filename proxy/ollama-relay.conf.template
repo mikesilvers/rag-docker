@@ -1,0 +1,40 @@
+# The ollama-relay of external-Ollama mode (#673, #966), used only by
+# docker-compose.external-ollama.yml. The image's template step writes it to
+# /etc/nginx/conf.d/default.conf with OLLAMA_RELAY_PORT filled in.
+#
+# Ollama on a loopback address (its default, and the README's setup with Docker
+# Desktop) answers 403 to a request whose Host header isn't a local name
+# (localhost, *.local, *.internal, ...), so `Host: ollama:11434` is refused.
+# The api and Weaviate keep reaching `http://ollama:<port>` (the relay's network
+# alias), the address every collection stores, and the relay forwards the
+# endpoints rag-docker calls (SPECIFICATIONS.md §2.7) to the host as
+# host.docker.internal (host-gateway), which Ollama accepts: nothing stored
+# changes. Every other path, model management included, is refused with 403
+# (#972). It listens only on the compose network; no port is published.
+server {
+    listen ${OLLAMA_RELAY_PORT};
+
+    # The only calls rag-docker makes (SPECIFICATIONS.md §2.7): /api/chat and
+    # /api/embed, and the reads /api/tags, /api/version and /api/ps.
+    location ~ ^/api/(chat|embed|tags|version|ps)$ {
+        # Host becomes host.docker.internal:<port> (nginx's $proxy_host).
+        proxy_pass http://host.docker.internal:${OLLAMA_RELAY_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        # Streamed answers pass through as they come; large embedding batches
+        # aren't held or capped here.
+        proxy_buffering off;
+        proxy_request_buffering off;
+        client_max_body_size 0;
+        # Above the api's longest Ollama timeout (300 s, a chat request).
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    # Every other path, model management included (/api/pull, /api/delete,
+    # /api/create, /api/copy, /api/push), is refused here and never reaches the
+    # host's Ollama, which is shared with other apps (#972).
+    location / {
+        return 403;
+    }
+}

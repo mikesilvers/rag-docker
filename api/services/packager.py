@@ -32,6 +32,8 @@ from models.schemas import SEARCH_EF_MAX, SEARCH_EF_MIN
 from services import age_stream
 from services import goldstandard
 from services import ingest_config
+# One copy of the cap text, shared with the ZIP caps (#599).
+from services.ingest_pipeline import _limit_text
 from services import model_bundle
 from services import parts
 from services import retrieval_config
@@ -219,17 +221,22 @@ def _json_default(value: Any) -> Any:
 
 # ── Reading the collection (spec §4.5) ────────────────────────────────────────
 
-def read_chunks(collection: str, documents: dict | None = None) -> Iterator[dict]:
+def read_chunks(collection: str, documents: dict | None = None,
+                shipped: dict | None = None) -> Iterator[dict]:
     """One record per chunk, streamed. Never materialises the collection.
 
     A 100k-chunk corpus is roughly 880 MB of JSON, so nothing here accumulates.
-    `documents` is the retained sources the package ships, by digest; a chunk
-    links only to one of those (#509). None loads the whole index.
+    `documents` is the collection's whole source index, by digest (None loads
+    it), and `shipped` the retained sources the package ships, by digest (None:
+    all of `documents`). A chunk links only to a shipped digest, and only when
+    its name is listed under that one digest in the whole index (#509, #520).
     """
     client = wc.get_client()
     col = client.collections.get(collection)
     if documents is None:
         documents = sources.load_index(collection)["documents"]
+    if shipped is None:
+        shipped = documents
 
     # digests_for_filename() reloads the index on every call, which would be
     # O(chunks x documents). Build the reverse map once.
@@ -257,8 +264,9 @@ def read_chunks(collection: str, documents: dict | None = None) -> Iterator[dict
             "vector": vector,
             "properties": props,
             # More than one digest means the same filename was ingested with
-            # different content. Recording null is honest; picking one is not.
-            "source_sha256": digests[0] if len(digests) == 1 else None,
+            # different content. Recording null is honest; picking one is not,
+            # even when only one of those blobs is shipped (#520).
+            "source_sha256": digests[0] if len(digests) == 1 and digests[0] in shipped else None,
         }
 
 
@@ -382,8 +390,28 @@ def _export_retrieval_settings(collection: str, warnings: list[str]) -> tuple[di
 
 
 def _ingest_config(collection: str) -> dict | None:
-    """The collection's saved chunking settings, or None."""
-    return ingest_config.load(collection)
+    """The collection's saved chunking settings, checked as import check 4c does, or None.
+
+    Runs before any chunk is read, like the retrieval settings, so a package never
+    holds settings its import would refuse (#510, #515). They are packaged as
+    validated; chunk sizes from before the #53 bounds are kept as they are. A file
+    that can't be read or isn't JSON counts as none, as it does on the API.
+    """
+    saved = ingest_config.load(collection)
+    if saved is None:
+        return None
+    try:
+        return ingest_config.validate(saved, collection)
+    except ValidationError as exc:
+        problems = "; ".join(
+            f"{'.'.join(map(str, error['loc']))}: {error['msg']}" if error["loc"] else error["msg"]
+            for error in exc.errors())
+        cause = exc
+    except ValueError as exc:          # validate(): the saved JSON is not an object
+        problems, cause = "the settings file is not a JSON object", exc
+    raise ValueError(f"Saved ingest settings for '{collection}' are invalid: {problems}. "
+                     "Open the Chunking Configuration page, save this collection's settings, "
+                     "then export again.") from cause
 
 
 def _goldstandard_sessions(collection: str) -> list[dict]:
@@ -512,6 +540,7 @@ def build(
 
         # Settings first: a bad config fails before any chunk is streamed.
         retrieval_cfg, is_default = _export_retrieval_settings(collection, warnings)
+        ingest_cfg = _ingest_config(collection)
 
         collection_cfg = wc._collection_config_sync(collection)
         stored_model = collection_cfg.get("embedding_model")
@@ -530,6 +559,8 @@ def build(
         # chunk links and sources/ come from it (#509). The exporter holds the
         # writer guard, so no guarded writer changes it meanwhile. A blob missing
         # on disk is not shipped, and chunks naming it get a null source_sha256.
+        # The links are resolved against the whole index, so a name listed under
+        # more than one digest links nowhere, even when only one blob is on disk (#520).
         index = sources.load_index(collection)
         shipped = {}
         for digest, entry in index["documents"].items():
@@ -548,14 +579,14 @@ def build(
         def write_chunks(path: Path) -> None:
             nonlocal chunk_count, dimensions, first_props, unresolved
             with path.open("w", encoding="utf-8") as fh:
-                for record in read_chunks(collection, shipped):
+                for record in read_chunks(collection, index["documents"], shipped):
                     if dimensions is None and record["vector"]:
                         dimensions = len(record["vector"])
                     if first_props is None:
                         first_props = record["properties"]
                     if record["source_sha256"] is None:
                         unresolved += 1
-                    fh.write(json.dumps(record, default=_json_default))
+                    fh.write(json.dumps(record, sort_keys=True, default=_json_default))
                     fh.write("\n")
                     chunk_count += 1
                     if progress and chunk_count % 500 == 0:
@@ -568,8 +599,7 @@ def build(
         # 2. collection.json
         b.add_json("collection.json", collection_cfg)
 
-        # 3. configs
-        ingest_cfg = _ingest_config(collection)
+        # 3. configs, checked before the chunks were read
         if ingest_cfg is not None:
             b.add_json("ingest_config.json", ingest_cfg)
 
@@ -849,12 +879,14 @@ def listing_fields(manifest: dict) -> dict:
 
 
 def _check_member(member: tarfile.TarInfo, dest: Path, root: Path) -> None:
-    """Refuse a link, anything but a file or directory, a path outside dest, a path with a
-    `..` component, a negative size, or a sparse file.
+    """Refuse a link, anything but a file or directory, a path outside dest, an absolute
+    path, a path with a `..` component, a negative size, or a sparse file.
 
     tarfile makes a member's missing parent folders from its path as written, so a
     `..` lets a path that resolves inside dest name folders outside it, which would
-    be made and never removed (#597). No package this project writes has a `..`.
+    be made and never removed (#597). An absolute path that leads into dest names its
+    folders from `/`, not from dest (#911). No package this project writes has a `..`
+    or an absolute path.
 
     tarfile writes every chunk of a sparse file's map before it truncates the
     file to its size, so a sparse file's size doesn't bound what extracting it
@@ -876,6 +908,11 @@ def _check_member(member: tarfile.TarInfo, dest: Path, root: Path) -> None:
             "PACKAGE_UNREADABLE",
             f"Package contains a path outside the archive ('{member.name}').",
             {"member": member.name})
+    if member.name.startswith("/"):
+        raise PackageError(
+            "PACKAGE_UNREADABLE",
+            f"Package contains an absolute path ('{member.name}'), which is not allowed.",
+            {"member": member.name})
     if ".." in member.name.split("/"):
         raise PackageError(
             "PACKAGE_UNREADABLE",
@@ -894,12 +931,24 @@ def _check_member(member: tarfile.TarInfo, dest: Path, root: Path) -> None:
             {"member": member.name})
 
 
-def _limit_text(limit: int) -> str:
-    """A cap for a message: whole MiB as MB, anything else in bytes."""
-    mib = 1024 * 1024
-    if limit >= mib and limit % mib == 0:
-        return f"{limit // mib:,} MB"
-    return f"{limit:,} bytes"
+class _Folder:
+    """A folder in a package's folder tree, and whether a directory member has named it."""
+
+    __slots__ = ("children", "named")
+
+    def __init__(self) -> None:
+        self.children: dict[str, _Folder] = {}
+        self.named = False
+
+
+def _folder_parts(member: tarfile.TarInfo) -> list[str]:
+    """The folders a member's name leads through, as written, with empty and `.` parts skipped.
+
+    For a directory member the last is its own folder; for any other member they
+    are the folders before the name's last part.
+    """
+    parts = member.name.split("/")
+    return [part for part in (parts if member.isdir() else parts[:-1]) if part not in ("", ".")]
 
 
 class _Budget:
@@ -909,29 +958,43 @@ class _Budget:
     on. Every member is counted as its header is read, and so is every folder
     extraction would make for it that no earlier member made: tarfile makes
     the missing parent folders of each path, which no header counts. Folders
-    are read from the name as written, as os.makedirs makes them; a name with a
-    `..` component is refused before its folders are counted (#597). A member's
-    header size is added to a running total; for a member that isn't sparse
-    (sparse files are refused) it is exactly what extraction writes, so the
-    total bounds what is written. Equal to a cap is within it.
+    are read from the name as written, as os.makedirs makes them, with empty
+    and `.` parts skipped. The folder tree starts at the work directory: a name
+    with a `..` component or an absolute name is refused before its folders are
+    counted (#597), so no counted name leads out of it.
+
+    Each folder counts once (#599). A directory member's own folder is its
+    entry, so a directory member whose folder an earlier member's path already
+    counted, and that no directory member has named yet, adds nothing. Every
+    other member counts one entry, a repeated directory member included, so the
+    headers read stay within twice the member cap.
+
+    A member's header size is added to a running total; for a member that isn't
+    sparse (sparse files are refused) it is exactly what extraction writes, so
+    the total bounds what is written. Equal to a cap is within it.
     """
 
-    def __init__(self, archive_name: str, dest: Path):
+    def __init__(self, archive_name: str):
         self.archive_name = archive_name
         self.max_members = settings.max_package_members
         self.max_bytes = settings.max_package_expanded_bytes
         self.members = 0
         self.size = 0
-        # Folders as nested dicts, from the filesystem root. The work directory
-        # and its ancestors exist; every node added later has been counted, so
-        # the tree holds no more than the cap's entries.
-        self._root: dict = {}
-        self._work = [self._root]
-        for part in os.path.abspath(dest).split("/"):
-            if part:
-                self._work.append(self._work[-1].setdefault(part, {}))
+        # The work directory. Every folder added later has been counted, so the
+        # tree holds no more than the cap's entries.
+        self._root = _Folder()
 
     def count(self, member: tarfile.TarInfo) -> None:
+        """Count the member as one entry, unless it names a folder already counted as implied."""
+        if member.isdir():
+            folder = self._root
+            for part in _folder_parts(member):
+                folder = folder.children.get(part)
+                if folder is None:
+                    break
+            if folder is not None and folder is not self._root and not folder.named:
+                folder.named = True
+                return
         self._entry()
 
     def folders(self, member: tarfile.TarInfo) -> None:
@@ -939,18 +1002,18 @@ class _Budget:
 
         A directory member's own folder is its entry, already counted.
         """
-        parts = member.name.split("/")
-        stack = [self._root] if member.name.startswith("/") else list(self._work)
+        parts = _folder_parts(member)
         last = len(parts) - 1
-        for i, part in enumerate(parts if member.isdir() else parts[:-1]):
-            if part in ("", "."):
-                continue
-            child = stack[-1].get(part)
+        folder = self._root
+        for i, part in enumerate(parts):
+            child = folder.children.get(part)
             if child is None:
-                child = stack[-1][part] = {}
-                if not (i == last and member.isdir()):
+                child = folder.children[part] = _Folder()
+                if i == last and member.isdir():
+                    child.named = True
+                else:
                     self._entry()
-            stack.append(child)
+            folder = child
 
     def _entry(self) -> None:
         self.members += 1
@@ -991,10 +1054,11 @@ def _safe_extract(tar: tarfile.TarFile, dest: Path, name: str) -> None:
     3.12 has `filter="data"` for this; doing it explicitly keeps the guarantee
     on 3.11 and makes the refusal auditable. Headers are read one at a time and
     each is checked as it is read, so a refusal stops reading there, holds at
-    most the caps' worth of headers, and leaves dest empty (#317).
+    most twice the member cap's worth of headers, and leaves dest empty (#317,
+    #599).
     """
     root = dest.resolve()
-    budget = _Budget(name, dest)
+    budget = _Budget(name)
     for member in tar:
         _admit(member, dest, root, budget)
     tar.extractall(dest)
@@ -1009,7 +1073,7 @@ def _safe_extract_stream(tar: tarfile.TarFile, dest: Path, name: str) -> None:
     within the caps, and the job removes that directory.
     """
     root = dest.resolve()
-    budget = _Budget(name, dest)
+    budget = _Budget(name)
     for member in tar:
         _admit(member, dest, root, budget)
         tar.extract(member, dest)
@@ -1075,7 +1139,9 @@ def open_package(archive: Path, dest: Path, passphrase: str | None = None,
                 _safe_extract(tar, dest, archive.name)
     except PackageError:
         raise
-    except (tarfile.TarError, OSError, EOFError) as exc:
+    # os.makedirs recurses once per missing folder, so a path that needs about
+    # 1,000 of them at once raises RecursionError (#599).
+    except (tarfile.TarError, OSError, EOFError, RecursionError) as exc:
         raise PackageError("PACKAGE_UNREADABLE",
                            f"'{archive.name}' is not a readable "
                            f"{'encrypted ' if encrypted else ''}.tar.gz archive.",

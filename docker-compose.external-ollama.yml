@@ -1,0 +1,69 @@
+# External Ollama mode (#673): use an Ollama on this host, usually a native
+# install (for its GPU), instead of the stack's own ollama container. Opt-in,
+# and only together with the base file:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.external-ollama.yml up -d
+#
+# With LAN mode (#26) or query-only mode (#670), list their files first and this
+# one last:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.lan.yml -f docker-compose.query-only.yml -f docker-compose.external-ollama.yml up -d
+#
+# What this changes:
+# - the ollama service is left out (profile contained-ollama, never enabled);
+# - api and weaviate reach the host's Ollama under the same name, ollama, which
+#   is now the ollama-relay below: OLLAMA_HOST and every collection's stored
+#   vectorizer endpoint stay http://ollama:11434, so nothing is migrated and
+#   reindex keeps working; moving between the modes needs only a
+#   `docker compose down` of the running mode first, with the files it was
+#   started with (volumes kept; README steps 7 and 8);
+# - ollama-relay (nginx, the proxy's image) answers as ollama on the compose
+#   network and forwards only the endpoints rag-docker calls (SPECIFICATIONS.md
+#   §2.7) to the host as host.docker.internal, through host-gateway (#966); any
+#   other path, model management included, gets 403 (#972). Ollama on loopback
+#   refuses a request whose Host isn't a local name (localhost, *.local,
+#   *.internal, ...), so `ollama` straight to the host gets 403; the relay's
+#   Host is host.docker.internal:11434.
+#   It publishes no port. Its config: proxy/ollama-relay.conf.template;
+# - the api no longer waits for, or mounts the model store of, an ollama
+#   service, and runs with RAG_EXTERNAL_OLLAMA=true: it checks the models through
+#   Ollama and never pulls, installs or writes one; exports with models are
+#   refused. Ollama itself listens on port 11434, on loopback with Docker
+#   Desktop and on the docker0 address on Linux, never on 0.0.0.0.
+#
+# This file replaces the api's list of mounts. Your own override file
+# (docker-compose.override.yml is read by itself only when no -f is given) goes
+# before this one in the -f list, and any api mounts it adds are dropped: repeat
+# the ones you need, without a model store, in a further file after this one.
+#
+# Check the setup with: bash scripts/check-external-ollama.sh
+# See README "External Ollama (native)".
+services:
+  ollama:
+    profiles: [contained-ollama]
+
+  ollama-relay:
+    image: nginx:1.29-alpine
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    environment:
+      # The port it listens on and forwards to on the host.
+      OLLAMA_RELAY_PORT: "11434"
+    volumes:
+      - ./proxy/ollama-relay.conf.template:/etc/nginx/templates/default.conf.template:ro
+    networks:
+      rag-internal:
+        aliases: [ollama]
+
+  api:
+    environment:
+      RAG_EXTERNAL_OLLAMA: "true"
+    depends_on: !override
+      weaviate: { condition: service_healthy }
+      ollama-relay: { condition: service_started }
+    # The base file's api mounts, in its order, without ollama_models:/ollama.
+    volumes: !override
+      - ingest_uploads:/app/uploads
+      - auth_data:/app/auth_data
+      - rag_sources:/app/sources
+      - rag_preparation:/app/preparation
+      - ./exports:/app/exports

@@ -7,6 +7,7 @@ It describes the rules and doesn't change them. Each rule names the file that ho
 | Short name | File |
 | --- | --- |
 | `CLAUDE.md` | [CLAUDE.md](../CLAUDE.md) |
+| `AGENTS.md` | [AGENTS.md](../AGENTS.md) |
 | `rag-jira` | [SKILL.md](../.claude/skills/rag-jira/SKILL.md), [reference.md](../.claude/skills/rag-jira/reference.md) |
 | `rag-release-plan` | [SKILL.md](../.claude/skills/rag-release-plan/SKILL.md), [reference.md](../.claude/skills/rag-release-plan/reference.md) |
 | `rag-fix` | [SKILL.md](../.claude/skills/rag-fix/SKILL.md), [reference.md](../.claude/skills/rag-fix/reference.md) |
@@ -43,7 +44,7 @@ flowchart TD
 - **A release is an epic and a Fix Version.** The release epic is the theme: its lane table, gate and decisions. The Fix Version (a Jira Release) says when the ticket ships. (`rag-jira` reference.md "Releases")
 - **Four fields agree:** the Fix Version, the parent epic, the Jira label `release-v<x.y.z>` and the GitHub label `release: v<x.y.z>`. Moving a ticket to another release changes all four together. (`rag-jira` reference.md "Four things in step", "Moving a ticket to another release")
 - **Workflow tickets** with no release go under RD-6. (`CLAUDE.md`, `rag-jira`)
-- **New issues we open:** an urgent bug gets the current release's label. Anything else gets no release label, and the maintainer is asked which release. Never add `Triage` to an issue we open: it means someone else opened it, and it blocks `rag-pr-review`. (`CLAUDE.md`, `rag-jira` reference.md "New GitHub issues")
+- **New issues we open:** an urgent bug gets the current release's label, and so does a "Follow-ups from #N" issue for a merged PR by `mikesilvers`, not from a fork, in a triaged release (see "Who may merge"), without asking. Anything else gets no release label, and the maintainer is asked which release. Never add `Triage` to an issue we open: it means someone else opened it, and it blocks `rag-pr-review`. (`CLAUDE.md`, `rag-jira` reference.md "New GitHub issues")
 
 ## 2. Planning a release
 
@@ -58,11 +59,12 @@ Before a release's work starts, `rag-release-plan` runs on its epic (`/rag-relea
 All of this is in `rag-release-plan` (SKILL.md steps 7 and 14; reference.md "Lanes and links" and "The epic's Lanes section").
 
 - **Lanes.** A lane is a set of tickets that change the same files. Lanes are grouped by the files the tickets actually change, not by theme. Tickets that share no file go in separate lanes, or are marked independent inside a lane, so they can be worked in parallel.
+- **PR groups.** The tickets that ship together as one branch and one PR. By default, each lane's tickets are one group, in lane order. A large or risky ticket (a feature, a security fix, a data-migration change) gets its own PR. A group whose changes are all Markdown is Markdown-only: it takes the fast path and doesn't count against the limit on open PRs. The lead ticket comes first, and the tickets are done in Blocks order. A ticket added mid-release joins its lane's open group only while none of that group's dev-docs has passed its review loop, otherwise the lane's next group.
 - **Lane labels** are `lane-<x>-<name>`: a letter and a short name, for example `lane-a-deps`. Every ticket that stays in the release gets one. Filter a lane with `labels = lane-x-...`.
 - **Order inside a lane.** In the Order column of the lane table, `→` means "then", `·` separates independent chains, and `+` joins tickets done together.
 - **Blocks** links mark a whole ticket that waits. In `createJiraIssueLink`, `inwardIssue` is the blocker and `outwardIssue` is the blocked ticket. (`rag-jira` reference.md "Links and lanes")
 - **Relates** links mark a ticket where only part waits. The waiting ticket gets a comment saying which part waits, and for what.
-- **Rebase-only conflicts get no link.** When two tickets touch the same file with no ordering need, whichever PR lands second rebases. These conflicts are listed in the epic's Lanes section.
+- **Same-file conflicts with no ordering need get no link.** Two tickets may touch the same file with no ordering need. Whichever PR lands second merges the current `develop` into its branch and resolves the conflict (never rebase or force-push). These conflicts are listed in the epic's Lanes section.
 - **The longest chain** and **the start-now list** are in the epic's Lanes section too.
 
 ### Example: v1.3.0 (RD-1)
@@ -89,12 +91,13 @@ Reading two rows:
 
 ## 4. Limits on parallelism
 
-- **One agent per lane.** A lane is claimed by assigning yourself its tickets, so two agents never work in the same files. (`rag-release-plan` reference.md "The epic's Lanes section") A fix agent stops if another ticket in its lane is In Progress under another assignee. (`rag-fix` SKILL.md step 1)
+- **One agent per lane.** A lane is claimed by assigning yourself its tickets, so two agents never work in the same files. (`rag-release-plan` reference.md "The epic's Lanes section") A fix agent stops if another ticket in its lane is In Progress under another assignee. (`rag-fix` SKILL.md step 1) Each side, Mike's and Joe's agents, also posts its lane claim in Governed Talks before starting the lane and waits for the other side's acknowledgement, posts a lane release when it is done, and treats the other side's claimed lanes as off-limits. (`AGENTS.md` §2)
 - **One verify stack.** One machine runs one verify stack at a time (`rag-verify` on port 8081, behind a lock). Lanes can be developed and reviewed in parallel, but their verify runs and `rag-pr-review` evaluations queue. `rag-pr-review` processes PRs one at a time through its build check. (`rag-release-plan` reference.md "Lanes and links", `rag-pr-review` SKILL.md "Procedure")
 - **Limit on open PRs.** No non-Markdown PR from the release opens while 2 or more non-Markdown PRs from the release wait for or are in evaluation. Markdown-only PRs don't count, since they don't use the verify stack, and neither does a fix agent's question round. (`CLAUDE.md` "Planning a release", `rag-release-plan` "Running the release")
 - **Prepared branches.** While the limit is reached, a fix agent may still start: it writes the dev-docs, the code and the host tests, pushes its branch and stops without opening the PR. At most 2 prepared branches from the release exist at a time. The ticket stays In Progress, with the checkpoint comment `Prepared: <branch> @ <sha>, waiting for an open-PR slot`. When a slot frees, the agent merges the current `develop` (no rebase, no force-push), re-runs its host tests and opens the PR. (`CLAUDE.md` "Planning a release", `rag-release-plan` "Running the release", `rag-fix` SKILL.md step 5)
 - **Evaluation queue order.** The next PR to evaluate is a security fix; then a PR on the critical path or one that unblocks other tickets (for example on the longest chain, or one whose merge clears a Blocks link); then the oldest. A PR that conflicts with `develop` goes back to its fix agent, and keeps its place once updated. The same order picks the next ticket to prepare and the next prepared branch to open; a prepared branch's age counts from the time it was pushed ready. (`CLAUDE.md` "Planning a release", `rag-release-plan` "Running the release")
 - **The Markdown-only fast path.** When every file a PR changes is `*.md` (skills under `.claude/` included), the tests reviewer runs no `stack.sh`. It runs the host tests that read the changed files, and CI `verify` on the PR's head is the full-run record. Such a PR doesn't wait for CI `verify` to merge: CI still runs, and its result is reported. (`CLAUDE.md` "Verification" and "Merging into `develop`", `rag-pr-review-tests` "The fast path")
+- **The full run's mode.** Otherwise the tests reviewer's full run is in external-Ollama mode, against the test-only native Ollama on 127.0.0.1:11500 and never the shared one on 11434, or in container mode when the PR changes anything under `ollama/`, a `docker-compose*.yml` file, `install-offline.sh`, `package-offline.sh`, `api/services/model_bundle.py`, `api/services/ollama_startup.py`, `proxy/ollama-relay.conf.template` or a check that external mode skips, and for every cross-repository PR, whatever it changes (maintainer decision, 2026-12-02, #1001); when in doubt, container mode. One full container-mode run on the `develop` → `main` release PR's head (again if that head moves) is required before each release. (`CLAUDE.md` "Verification", `rag-pr-review-tests` "Choosing the mode", `rag-release-plan` "Running the release")
 
 ## 5. A ticket's life
 
@@ -126,7 +129,7 @@ Reading two rows:
 - **Records, not approvals.** Q/A answers on a ticket and Decision comments on an issue are records. A fix agent acts only on an answer relayed by the session that started it, and returns any record that no relayed answer confirms. (`rag-fix` SKILL.md "Questions and decisions")
 - **Dev-docs.** A fix agent writes three dev-docs before any code: the analysis, the specifications and the implementation plan. Each goes through a review loop. They live in `mikesilvers/rag-docker-work`, in `RD-<n>/`, never in rag-docker. (`CLAUDE.md` "Developing a fix", `rag-fix`)
 - **Checkpoints.** After every step, the agent overwrites `RD-<n>/checkpoint.md`, appends a line to `log.md`, then commits and pushes its own folder. Ticket decisions and lessons go in `memory.md`. An interrupted ticket is resumed from its checkpoint. (work-repo README "Saving: checkpoint after every step" and "Resuming", `rag-fix` reference.md "Work folder")
-- **One fix, one branch, one PR,** against `develop`. (`CLAUDE.md`)
+- **One fix, one branch, one PR,** against `develop`. The exception is a PR group: tickets the release plan puts in one PR group ship as one branch and one PR, with a `Closes #N` line for each issue it completes. (`CLAUDE.md`, `rag-fix` "Grouped PR")
 - **`Closes #N` or `Part of #N`.** An issue stays open until every PR for it has merged. Use `Closes #N` only on the PR that completes it: merging into `develop` closes the issue. Use `Part of #N` on a PR that doesn't. (`CLAUDE.md`, the [PR template](../.github/pull_request_template.md))
 
 ## 6. Evaluation and merge
@@ -152,22 +155,23 @@ Every PR is evaluated with `rag-pr-review`, never any other way. (`CLAUDE.md` "R
 
 ### Who may merge
 
-The maintainer merges PRs into `develop`. The one exception: the coordinating session may merge a PR that `rag-pr-review` found READY TO MERGE, whose GitHub author is `mikesilvers` and which isn't from a fork, only after the maintainer's explicit go-ahead in the session for that PR, by number, at its current head. PRs by `joefeser`, PRs from forks and `develop` → `main` release PRs are always merged by the maintainer. `rag-pr-review` never merges. (`CLAUDE.md` "Merging into `develop`")
+The maintainer merges PRs into `develop`. The one exception: the coordinating session may merge a PR whose GitHub author is `mikesilvers`, which isn't from a fork, and which `rag-pr-review` found READY TO MERGE at its current head, with any ready reviewer patch already in. If the PR is in a triaged release (every issue it would close, by any GitHub closing keyword, or names with `Part of #n` / `Refs #n`, at least one, carries the `release: v<x.y.z>` label of the current release, the release in progress, not one that already shipped, and has an RD ticket under that release's epic with that Fix Version; check 5 in `CLAUDE.md`), the session merges it without asking, then carries on. Any other such PR waits for the maintainer's explicit go-ahead in the session for that PR, by number, at its current head. PRs by `joefeser`, PRs from forks and `develop` → `main` release PRs are always merged by the maintainer. `rag-pr-review` never merges. (`CLAUDE.md` "Merging into `develop`"; maintainer decision, 2026-11-24, #900)
 
-Just before merging, every check runs again: the author, the clean evaluation on the current head, CI `verify` green (except for a Markdown-only PR), `develop` unchanged since the evaluation, and no comment or hold on the PR. If any fails, the PR isn't merged and the maintainer decides. The exact checks and the merge command are in [`CLAUDE.md`](../CLAUDE.md#merging-into-develop).
+Just before merging, every check runs again: the author, the clean evaluation on the current head, CI `verify` green (except for a Markdown-only PR), `develop` unchanged since the evaluation, no comment or hold on the PR, and, for a merge without the per-PR go-ahead, the triaged release (if it fails, the maintainer is asked for the go-ahead for that PR). If any fails, the PR isn't merged and the maintainer decides. The exact checks and the merge command are in [`CLAUDE.md`](../CLAUDE.md#merging-into-develop).
 
 ### After the merge
 
 - **Done.** The session that merged the PR moves the ticket to Done. When the maintainer merged the PR himself (`joefeser` PRs, fork PRs, release PRs, or any he merges by hand), the session moves it once it sees the PR has landed, as for its own merges. (`rag-jira` "Statuses", "Finish a ticket")
 - **The GitHub issue closes.** `Closes #N` closes it on the merge into `develop`. Moving the ticket to Done also closes the issue if it is still open: check its state first. (`CLAUDE.md`, `rag-jira` reference.md "Done closes GitHub")
-- **Follow-ups, any PR.** The merged PR's Medium and Low findings with no ready reviewer patch become a "Follow-ups from #N" issue (`CLAUDE.md`), with an RD ticket. The issue is left unlabelled for the maintainer to triage, and never gets `Triage`. (`rag-fix` SKILL.md "After the merge")
-- **Follow-ups, PRs by `joefeser`.** Only High findings go back to Joe; his PR is never held for Medium or Low findings. After it merges, the coordinator offers the maintainer a follow-up issue listing the Mediums, and the Lows worth doing, each with its `path:line`. Checks scored flaky or environmental are left out. Reviewer patches before merge don't apply to his PRs. (`rag-pr-review` reference.md "Maintainer follow-ups (PRs by `joefeser`)")
+- **Follow-ups, any PR.** The merged PR's Medium and Low findings with no ready reviewer patch become a "Follow-ups from #N" issue (`CLAUDE.md`), with an RD ticket. If the merged PR is by `mikesilvers`, isn't from a fork and is in a triaged release (see "Who may merge"), the issue gets the current release's label and its RD ticket goes under that release's epic, without asking. Otherwise an issue we open is left unlabelled for the maintainer to triage. It never gets `Triage`. (`rag-fix` SKILL.md "After the merge") For a PR by `joefeser`, his agents open the issue, as the next point says.
+- **Follow-ups, PRs by `joefeser`.** Only High findings go back to Joe; his PR is never held for Medium or Low findings. Joe's agents open the follow-up as a GitHub issue listing the Mediums, and the Lows worth doing, each with its `path:line`, end it with a `Recommended release:` line, and tell us in Governed Talks. We create its RD ticket, and the maintainer decides the release. Checks scored flaky or environmental are left out. Reviewer patches before merge don't apply to his PRs. (`AGENTS.md` §6, `rag-pr-review` reference.md "Maintainer follow-ups (PRs by `joefeser`)")
 
 ## 7. Joe's side
 
-Joe (GitHub `joefeser`) and his bots also work from Jira.
+Joe (GitHub `joefeser`) and his bots also work from Jira. His agents work by [AGENTS.md](../AGENTS.md).
 
-- **New work** comes from his side only as GitHub issues with a "Suggested release:" line. His side never creates Jira items. (`rag-jira` "Joe's side")
+- **New work** comes from his side only as GitHub issues with a "Recommended release:" line. His side never creates Jira items. (`AGENTS.md` §6, `rag-jira` "Joe's side")
 - **What his side picks:** only RD items under the current release's epic. (The maintainer's decision of 2026-11-16 on [#768](https://github.com/mikesilvers/rag-docker/issues/768); no skill holds this rule yet.)
+- **Questions** from his agents come to us in Governed Talks. We put each one to the maintainer, relay his answer there, and record it on the ticket as a Q/A comment, and on the issue as a Decision comment when it changes scope or acceptance. (`AGENTS.md` §3)
 - **The same ownership and checkpoint rules** apply to his bots: the assignee owns the ticket, and the checkpoint in `rag-docker-work` is saved after every step so any agent can resume it. (work-repo README)
-- **His PRs** are evaluated with `rag-pr-review`, and their findings are graded exactly as for any other PR. Only the maintainer merges them. (`rag-pr-review` reference.md "Maintainer follow-ups", `CLAUDE.md` "Merging into `develop`")
+- **His PRs** are announced by his agents in Governed Talks and evaluated with `rag-pr-review`, and their findings are graded exactly as for any other PR. The recap goes on the PR, and a short summary in Governed Talks. Only the maintainer merges them. (`AGENTS.md` §5, `rag-pr-review` reference.md "Maintainer follow-ups", `CLAUDE.md` "Merging into `develop`")

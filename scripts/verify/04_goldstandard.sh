@@ -322,11 +322,11 @@ sys.exit(0 if ok else 1)
 ENDPY
       check "hard stop settles generation with a plain reason and retained pairs" $?
       pid2=$(python3 -c "import json;print(json.load(open('/tmp/vfy_gen2_post.json'))['pairs'][0]['pair_id'])")
-      _rag_require_lock_owner
-      code=$(curl -s -m 1920 -o /tmp/vfy_gen2_regen.json -w '%{http_code}' -X POST \
-        "$API/goldstandard/regenerate" -H 'Content-Type: application/json' \
-        -d "{\"session_id\":\"$SID2\",\"pair_id\":\"$pid2\"}")
-      check_eq "regeneration succeeds after startup settlement" "$code" "200"
+      # The settlement unblocked regeneration unless it answers 409. A 502
+      # PAIR_GENERATION_FAILED is the model's reply being unusable, which the API
+      # says to try again, so only that answer is tried again, 3 attempts at most (#483).
+      regeneration_retry_check "regeneration succeeds after startup settlement" \
+        "$SID2" "$pid2" /tmp/vfy_gen2_regen.json
       api_get "/goldstandard/session/$SID2" > /tmp/vfy_gen2_final.json
       python3 - "$pid2" <<'ENDPY'
 import json,sys

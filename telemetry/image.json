@@ -1,7 +1,7 @@
 {
-  "image": "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector:0.165.0@sha256:34b24b740c3c88d3467740e8642a397c13898ef76d7295c5425164c482ed1b73",
+  "image": "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector:0.166.0@sha256:5dfb40297a8da893e4e9b6b98d3ddbdd9082f73611170d6381e355e08b235334",
   "config_ids": {
-    "arm64": "sha256:2952b5e4d10f2183d52f5889820c0cc9c3c0499233d50e44ea0d5bcbce72c9f5",
-    "amd64": "sha256:918118f933ab86300aee53c3f7309e8e29067de4f10d9d409051df46055ffd2a"
+    "arm64": "sha256:599a3aeb75b1b5728965f0a5c856b0d9cfc9b0ea50007afe672245a6c20804af",
+    "amd64": "sha256:0621ab2c7a178e7f4a44e1e5aeca562cf89e5f5e0b722ad24bebe91fe77cec78"
   }
 }

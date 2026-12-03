@@ -9,7 +9,9 @@ UPLOAD_DIR, and a killed export its `.build-*` staging directory and
 `.<stem>.tar.gz.partial` archive in EXPORTS_DIR, for good. An export now stages
 in UPLOAD_DIR as `export-*` (#549); its `.<stem>.tar.gz.partial` or, encrypted,
 `.<stem>.tar.gz.age.partial` archive is still written in EXPORTS_DIR, and
-`.build-*` left there by earlier versions is still removed. Disposable
+`.build-*` left there by earlier versions is still removed. A bundled-model
+install killed before publishing leaves a `<blob>.<random>.partial` copy in the
+Ollama store's `models/blobs/`, which startup also removes (#945). Disposable
 directories only; nothing reaches a backend. The lifespan case runs in a child
 process, so this process's module state stays untouched.
 """
@@ -264,6 +266,11 @@ class LifespanTests(SweepTestCase):
         write(self.exports / ".build-k2" / "f.txt", size=2 * MB)
         write(self.exports / ".ragpkg-docs-1.tar.gz.partial", size=MB)
         package = write(self.exports / "ragpkg-docs-1.tar.gz", size=MB)
+        # A source-index save a crash interrupted (#882), beside the index it
+        # never replaced.
+        index = write(self.base / "sources" / "Docs" / "index.json", text="{}")
+        interrupted = write(self.base / "sources" / "Docs" / "index.json.0123456789abcdef.tmp",
+                            text="{")
         script = """
 import asyncio, sys
 from unittest.mock import AsyncMock, patch
@@ -288,6 +295,8 @@ asyncio.run(run())
         self.assertIn("Removed 2 leftover(s) of an interrupted export from the exports folder: "
                       ".build-k2 (2 MB), .ragpkg-docs-1.tar.gz.partial (1 MB)", result.stderr)
         self.assertIn("ingest-k1 (1 MB)", result.stderr)
+        self.assertFalse(interrupted.exists())
+        self.assertEqual(index.read_text(), "{}")
 
     def test_a_failing_export_sweep_is_logged_and_startup_carries_on(self):
         write(self.uploads / "ingest-k3" / "upload.txt", size=MB)
@@ -319,6 +328,109 @@ asyncio.run(run())
         self.assertFalse((self.uploads / "ingest-k3").exists())
         self.assertTrue(build.exists())
 
+
+    def test_a_failing_source_sweep_is_logged_and_startup_carries_on(self):
+        # Reviewer-added (#882): the source-index sweep failing as a whole is
+        # logged, and startup and the other sweeps carry on.
+        write(self.uploads / "ingest-k5" / "upload.txt", size=MB)
+        script = """
+import asyncio, sys
+from unittest.mock import AsyncMock, patch
+sys.path.insert(0, sys.argv[1])
+from main import app, lifespan
+from services import importer, sources, weaviate_client as wc
+async def run():
+    with patch.object(wc, 'sweep_staging', new=AsyncMock(return_value=[])), \\
+         patch.object(importer, 'sweep_interrupted_imports', return_value=[]), \\
+         patch.object(sources, 'remove_interrupted_saves', side_effect=OSError('sources unreadable')), \\
+         patch.object(wc, 'close_client'):
+        async with lifespan(app):
+            print('SERVING')
+asyncio.run(run())
+"""
+        env = {**os.environ, "UPLOAD_DIR": str(self.uploads), "EXPORTS_DIR": str(self.exports),
+               "SOURCES_DIR": str(self.base / "sources")}
+        result = subprocess.run([sys.executable, "-c", script, API_DIR], capture_output=True,
+                                text=True, timeout=120, cwd=API_DIR, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("SERVING", result.stdout)
+        self.assertIn("Startup sweep of interrupted source-index writes failed", result.stderr)
+        self.assertIn("sources unreadable", result.stderr)
+        self.assertFalse((self.uploads / "ingest-k5").exists())
+
+    def model_store(self):
+        store = self.base / "ollama"
+        blobs = store / "models" / "blobs"
+        blobs.mkdir(parents=True)
+        return store, blobs
+
+    def test_lifespan_sweeps_interrupted_model_install_copies(self):
+        # #945: an install killed before publishing leaves its blob copy behind.
+        store, blobs = self.model_store()
+        blob = "sha256-" + "ab" * 32
+        copy = write(blobs / (blob + ".k2x_9q0a.partial"), size=MB)
+        real = write(blobs / blob, text="real blob")
+        # #969: a kill as the manifest is published leaves its copy beside it.
+        model = store / "models" / "manifests" / "registry.ollama.ai" / "library" / "m"
+        manifest = write(model / "latest", text="real manifest")
+        manifest_copy = write(model / "latest.k2x_9q0a.partial")
+        script = """
+import asyncio, sys
+from unittest.mock import AsyncMock, patch
+sys.path.insert(0, sys.argv[1])
+from main import app, lifespan
+from services import importer, weaviate_client as wc
+async def run():
+    with patch.object(wc, 'sweep_staging', new=AsyncMock(return_value=[])), \\
+         patch.object(importer, 'sweep_interrupted_imports', return_value=[]), \\
+         patch.object(wc, 'close_client'):
+        async with lifespan(app):
+            pass
+asyncio.run(run())
+"""
+        env = {**os.environ, "UPLOAD_DIR": str(self.uploads), "EXPORTS_DIR": str(self.exports),
+               "SOURCES_DIR": str(self.base / "sources"), "OLLAMA_MODELS_DIR": str(store),
+               "RAG_EXTERNAL_OLLAMA": "false"}
+        result = subprocess.run([sys.executable, "-c", script, API_DIR], capture_output=True,
+                                text=True, timeout=120, cwd=API_DIR, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(copy.exists())
+        self.assertEqual(real.read_text(), "real blob")
+        self.assertFalse(manifest_copy.exists())
+        self.assertEqual(manifest.read_text(), "real manifest")
+        self.assertIn("Removed 2 copy(ies) left in the Ollama model store by an interrupted "
+                      f"model install: {copy.name} (1 MB), m/{manifest_copy.name} (0 MB)",
+                      result.stderr)
+
+    def test_a_failing_model_install_sweep_is_logged_and_startup_carries_on(self):
+        store, _ = self.model_store()
+        write(self.uploads / "ingest-k6" / "upload.txt", size=MB)
+        script = """
+import asyncio, sys
+from unittest.mock import AsyncMock, patch
+sys.path.insert(0, sys.argv[1])
+from main import app, lifespan
+from services import importer, model_bundle, weaviate_client as wc
+async def run():
+    with patch.object(wc, 'sweep_staging', new=AsyncMock(return_value=[])), \\
+         patch.object(importer, 'sweep_interrupted_imports', return_value=[]), \\
+         patch.object(model_bundle, 'sweep_interrupted_installs', side_effect=OSError('store unreadable')), \\
+         patch.object(wc, 'close_client'):
+        async with lifespan(app):
+            print('SERVING')
+asyncio.run(run())
+"""
+        env = {**os.environ, "UPLOAD_DIR": str(self.uploads), "EXPORTS_DIR": str(self.exports),
+               "SOURCES_DIR": str(self.base / "sources"), "OLLAMA_MODELS_DIR": str(store),
+               "RAG_EXTERNAL_OLLAMA": "false"}
+        result = subprocess.run([sys.executable, "-c", script, API_DIR], capture_output=True,
+                                text=True, timeout=120, cwd=API_DIR, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("SERVING", result.stdout)
+        self.assertIn("Startup sweep of interrupted model installs failed", result.stderr)
+        self.assertIn("store unreadable", result.stderr)
+        # The other startup sweeps don't depend on it.
+        self.assertFalse((self.uploads / "ingest-k6").exists())
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

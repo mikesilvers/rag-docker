@@ -48,10 +48,11 @@ Change all four together: the Fix Version, the parent epic, the Jira release lab
 
 1. Move it to Done. A ticket finished by a PR moves when the PR merges. If the session merged the PR, it moves the ticket then. If the maintainer merged the PR himself (`joefeser` PRs, fork PRs, release PRs, or any he merges by hand), the session moves it once it sees the PR has landed, as for its own merges. A ticket closed without a PR (a duplicate, a won't-fix or a fold) moves when its approved close is applied (`rag-release-plan`, "Closing, folding and splitting").
 2. Check its GitHub issue's state. If it is still open, close it with `--reason completed`, or `--reason "not planned"` for a duplicate or won't-fix ("Done closes GitHub").
+3. For a PR by `joefeser`, after it merges, the session that moves the ticket to Done checks that his agents' "Follow-ups from #N" issue exists and lists every Medium from the recap of the merged head. If it doesn't, the session tells the maintainer. The check applies only when that recap has a Medium: with no Medium there may be no issue (`rag-pr-review` reference.md, "Maintainer follow-ups (PRs by `joefeser`)"; `AGENTS.md` §6).
 
 ### Open a new GitHub issue
 
-1. An urgent bug that can't wait gets the current release's label. Anything else gets no release label, and you ask the maintainer which release it belongs to.
+1. An urgent bug that can't wait gets the current release's label. So does a "Follow-ups from #N" issue for a merged PR by `mikesilvers`, not from a fork, in a triaged release, without asking (`CLAUDE.md`). Anything else gets no release label, and you ask the maintainer which release it belongs to.
 2. Create its RD ticket under that release, as above. Never add `Triage` ("New GitHub issues").
 
 ### Attach a file
@@ -68,7 +69,7 @@ Only on the maintainer's go-ahead: set the ship date he gives as the release dat
 
 ## Joe's side
 
-Joe (GitHub `joefeser`) and his bots also work from Jira. His side adds work only as GitHub issues with a "Suggested release:" line, and never creates Jira items.
+Joe (GitHub `joefeser`) and his bots also work from Jira. His side adds work only as GitHub issues with a "Recommended release:" line (`AGENTS.md` §6), and never creates Jira items.
 
 ## Related skills
 
@@ -87,7 +88,7 @@ Joe (GitHub `joefeser`) and his bots also work from Jira. His side adds work onl
 | Moving a ticket to Needs Mike without a comment | Say exactly what he has to decide. |
 | Keeping a decision only in chat | Q/A comment on the ticket; scope decisions also on the GitHub issue. |
 | Closing a GitHub issue without checking it | `gh issue view N --json state` first. |
-| Giving a non-urgent new issue a release label | Leave it unlabelled and ask the maintainer. |
+| Giving a non-urgent new issue a release label | Leave it unlabelled and ask the maintainer, unless it is a follow-up for a merged PR in a triaged release ("New GitHub issues"). |
 | Adding `Triage` to your own issue | Never. It means someone else opened it, and it blocks `rag-pr-review`. |
 | Attaching the same file twice | The MCP can't delete attachments. Attach once. |
 | Moving a ticket to Approved | Approved is the maintainer's only. |

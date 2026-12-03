@@ -6,11 +6,21 @@ are copied here instead.
 
 Files are content-addressed: the SHA-256 of the raw bytes is the storage key, so
 re-ingesting the same document stores one copy and records the extra logical
-name. Storage is proportional to the corpus rather than to upload count.
+name. Storage is proportional to the corpus rather than to upload count. Ingest
+passes the file by path, and it is hashed and copied in blocks, never held whole
+in memory (#312).
 
 A logical name belongs to one digest at a time (#22): ingest stores with
 replace=True, so a name ingested with new content leaves the digest it had, and a
 digest left with no names is removed with its blob.
+
+The index is only ever replaced whole (#52): a uniquely named temporary file in
+the collection's folder, fsynced, then an atomic replace, so a failed or
+interrupted save leaves the previous index. One collection's updates (read,
+update, write, orphan deletion) are serialized within the API process, so
+concurrent stores can't lose each other's entries. An index that can't be read
+or parsed is refused like an invalid one, never treated as empty: an update
+would otherwise replace every earlier entry with a partial index.
 """
 from __future__ import annotations
 from services import telemetry
@@ -18,10 +28,14 @@ from services import telemetry
 import hashlib
 import json
 import logging
+import os
 import re
+import secrets
 import shutil
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Union
 
 from config import settings
 
@@ -30,6 +44,8 @@ log = logging.getLogger(__name__)
 INDEX_NAME = "index.json"
 INDEX_VERSION = 1
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+# How much of a retained file is read at a time when it is passed by path (#312).
+_BLOCK = 1024 * 1024
 
 
 def validate_index(index: dict) -> dict:
@@ -80,9 +96,12 @@ def load_index(collection: str) -> dict:
         return {"version": INDEX_VERSION, "documents": {}}
     try:
         data = json.loads(p.read_text())
-    except (OSError, ValueError):
-        log.warning("Unreadable source index for %r; treating as empty", collection)
-        return {"version": INDEX_VERSION, "documents": {}}
+    except (OSError, ValueError) as exc:
+        # Never treated as empty (#52): the next store would replace every
+        # earlier entry with an index holding only its own. Refused like an
+        # invalid index, so the callers report SOURCE_INDEX_INVALID or fail.
+        log.warning("Unreadable source index for %r; leaving it unchanged", collection)
+        raise ValueError("Unreadable retained source index") from exc
     if not isinstance(data, dict):
         raise ValueError("Invalid retained source index")
     data.setdefault("version", INDEX_VERSION)
@@ -90,14 +109,52 @@ def load_index(collection: str) -> dict:
     return validate_index(data)
 
 
+# One lock per collection folder serializes store's read/update/write cycle
+# within this process (#52), like collection_writes; the API is one process.
+_locks_guard = threading.Lock()
+_locks: dict[str, threading.Lock] = {}
+
+
+def _collection_lock(collection: str) -> threading.Lock:
+    with _locks_guard:
+        return _locks.setdefault(str(collection_dir(collection)), threading.Lock())
+
+
+def _temporary(path: Path) -> Path:
+    """A new name beside path, so concurrent writers never share one (#52)."""
+    return path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
+
+
+# The names _temporary makes. Only a crash or kill between creating one and
+# replacing its target leaves one behind (#882).
+_LEFTOVER = re.compile(r".+\.[0-9a-f]{16}\.tmp\Z")
+
+
+def _publish(path: Path, payload: bytes) -> None:
+    """Replace path whole: a uniquely named temporary file in the same folder,
+    fsynced, then os.replace. A failure before the replace removes the
+    temporary file and leaves path as it was (#52)."""
+    tmp = _temporary(path)
+    try:
+        # "x" creates it exclusively, with the default permissions an index
+        # always had.
+        with open(tmp, "xb") as output:
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _save_index(collection: str, index: dict) -> None:
     p = _index_path(collection)
     p.parent.mkdir(parents=True, exist_ok=True)
-    # Write via a temp file in the same directory so a crash cannot truncate an
-    # existing index.
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(index, indent=2, sort_keys=True))
-    tmp.replace(p)
+    _publish(p, json.dumps(index, indent=2, sort_keys=True).encode())
 
 
 def restore_package(package: Path, collection: str) -> None:
@@ -114,7 +171,8 @@ def restore_package(package: Path, collection: str) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     for digest in index["documents"]:
         shutil.copyfile(src / digest, dest / digest)
-    shutil.copyfile(src / INDEX_NAME, dest / INDEX_NAME)
+    # The package's exact bytes, published whole like every index save (#52).
+    _publish(dest / INDEX_NAME, (src / INDEX_NAME).read_bytes())
 
 
 def _drop_blobs(collection: str, digests: list[str]) -> None:
@@ -128,57 +186,168 @@ def _drop_blobs(collection: str, digests: list[str]) -> None:
                       digest[:12], collection, exc)
 
 
-@telemetry.traced("rag.retain")
-def store(collection: str, filename: str, data: bytes, media_type: str | None = None,
-          *, replace: bool = False) -> str:
-    """Retain one accepted upload. Returns its sha256.
-
-    With replace=True (ingest, #22) the filename is first released from every
-    other digest, and digests left with no names are dropped. That happens even
-    when writing the new blob fails, so the name never keeps claiming the
-    version it replaced, which a rechunk would otherwise rebuild.
-    """
-    digest = hashlib.sha256(data).hexdigest()
-    target = collection_dir(collection) / digest
-    target.parent.mkdir(parents=True, exist_ok=True)
-
-    index = load_index(collection)
+def _release(index: dict, filename: str, keep: str | None = None) -> tuple[bool, list[str]]:
+    """Remove filename from every digest but keep, and drop each digest left
+    with no names from the index. Returns whether the index changed and the
+    dropped digests, whose blobs are deleted only after the index is saved."""
+    changed = False
     orphans: list[str] = []
-    if replace:
-        for other, entry in list(index["documents"].items()):
-            if other != digest and filename in entry["filenames"]:
-                entry["filenames"] = [n for n in entry["filenames"] if n != filename]
-                if not entry["filenames"]:
-                    del index["documents"][other]
-                    orphans.append(other)
+    for other, entry in list(index["documents"].items()):
+        if other != keep and filename in entry["filenames"]:
+            changed = True
+            entry["filenames"] = [n for n in entry["filenames"] if n != filename]
+            if not entry["filenames"]:
+                del index["documents"][other]
+                orphans.append(other)
+    return changed, orphans
 
+
+def _save_release(collection: str, index: dict, filename: str) -> None:
+    """Save an index that releases filename. When even that fails, the name
+    still points at its earlier version, which a re-chunk would rebuild (#880):
+    best effort, so that is logged loudly and the error raised."""
     try:
-        if not target.exists():
-            tmp = target.with_name(digest + ".tmp")
-            tmp.write_bytes(data)
-            tmp.replace(target)
-    except BaseException:
-        if replace:
-            _save_index(collection, index)
-            _drop_blobs(collection, orphans)
+        _save_index(collection, index)
+    except OSError as exc:
+        log.error("Could not release %r from its earlier version in %r; a re-chunk could "
+                  "rebuild that earlier version: %s", filename, collection, exc)
         raise
 
-    now = datetime.now(timezone.utc).isoformat()
-    entry = index["documents"].get(digest)
-    if entry is None:
-        index["documents"][digest] = {
-            "filenames": [filename],
-            "size": len(data),
-            "media_type": media_type,
-            "first_seen": now,
-            "last_seen": now,
-        }
+
+def release(collection: str, filename: str) -> None:
+    """Release filename from every digest (#880): store calls this when a
+    re-uploaded file passed by path can't be read for retention, so the name
+    never keeps claiming the version whose chunks it replaced.
+
+    Holds the collection's lock (#52). An unreadable or invalid index raises
+    ValueError, and nothing is written then or when no digest lists the name.
+    """
+    with _collection_lock(collection):
+        index = load_index(collection)
+        changed, orphans = _release(index, filename)
+        if changed:
+            _save_release(collection, index, filename)
+            _drop_blobs(collection, orphans)
+
+
+def _file_digest(path: Path) -> tuple[str, int]:
+    """The SHA-256 and byte count of a file, read in blocks (#312)."""
+    digest = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as source:
+        for block in iter(lambda: source.read(_BLOCK), b""):
+            digest.update(block)
+            size += len(block)
+    return digest.hexdigest(), size
+
+
+def _publish_file(path: Path, source: Path, digest: str) -> None:
+    """_publish for a file passed by path (#312): copied in blocks into a
+    uniquely named temporary file, hashing what is written, fsynced (#882),
+    then os.replace. If the file changed since its digest was taken, nothing is
+    published rather than a blob that doesn't match its name. A failure before
+    the replace removes the temporary file and leaves path as it was."""
+    tmp = _temporary(path)
+    try:
+        copied = hashlib.sha256()
+        with open(source, "rb") as reader, open(tmp, "xb") as output:
+            for block in iter(lambda: reader.read(_BLOCK), b""):
+                copied.update(block)
+                output.write(block)
+            output.flush()
+            os.fsync(output.fileno())
+        if copied.hexdigest() != digest:
+            raise ValueError("Retained source changed while it was being retained; "
+                             "nothing was retained")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+@telemetry.traced("rag.retain")
+def store(collection: str, filename: str, data: Union[bytes, os.PathLike],
+          media_type: str | None = None, *, replace: bool = False) -> str:
+    """Retain one accepted upload. Returns its sha256.
+
+    `data` is the file's bytes, or its path as an os.PathLike (a Path): a path
+    is hashed and copied in blocks, so retaining a large file never holds it in
+    memory (#312). A str is refused with TypeError (#893), so text or a name is
+    never taken for a path.
+
+    With replace=True (ingest, #22) the filename is first released from every
+    other digest, and digests left with no names are dropped. That release is
+    saved before the new blob is written (#880), so a failed blob write or a
+    failed final save still leaves the name released: it never keeps claiming
+    the version it replaced, which a rechunk would otherwise rebuild. When the
+    release itself can't be saved, that is logged and the error raised.
+
+    The whole cycle holds the collection's lock (#52), and the index is loaded
+    before anything is written: an unreadable or invalid index raises
+    ValueError and leaves the folder exactly as it was.
+    """
+    if isinstance(data, str):
+        # A str is never taken for a path (#893): before #891 data was the
+        # content, and a name or text read as a path would retain any file.
+        raise TypeError("sources.store takes the file's bytes or an os.PathLike "
+                        "path, not a str")
+    if isinstance(data, (bytes, bytearray)):
+        path = None
+        digest, size = hashlib.sha256(data).hexdigest(), len(data)
     else:
-        if filename not in entry["filenames"]:
-            entry["filenames"].append(filename)
-        entry["last_seen"] = now
-    _save_index(collection, index)
-    _drop_blobs(collection, orphans)
+        path = Path(data)
+        try:
+            digest, size = _file_digest(path)
+        except OSError:
+            # The file can't be read for retention, but its new chunks are
+            # stored: the name is released all the same, so it never keeps
+            # claiming the version they replaced (#880). Best effort: a failed
+            # save is logged by _save_release, and an invalid index already
+            # refuses re-chunking.
+            if replace:
+                try:
+                    release(collection, filename)
+                except (OSError, ValueError):
+                    pass
+            raise
+    with _collection_lock(collection):
+        target = collection_dir(collection) / digest
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+        index = load_index(collection)
+        if replace:
+            changed, orphans = _release(index, filename, keep=digest)
+            if changed:
+                _save_release(collection, index, filename)
+                _drop_blobs(collection, orphans)
+
+        if not target.exists():
+            # Published like an index (#882): fsynced before the index that
+            # names it, so a power loss can't leave it empty or truncated. A
+            # path is copied in blocks and checked against its digest (#312).
+            if path is None:
+                _publish(target, data)
+            else:
+                _publish_file(target, path, digest)
+
+        now = datetime.now(timezone.utc).isoformat()
+        entry = index["documents"].get(digest)
+        if entry is None:
+            index["documents"][digest] = {
+                "filenames": [filename],
+                "size": size,
+                "media_type": media_type,
+                "first_seen": now,
+                "last_seen": now,
+            }
+        else:
+            if filename not in entry["filenames"]:
+                entry["filenames"].append(filename)
+            entry["last_seen"] = now
+        _save_index(collection, index)
     return digest
 
 
@@ -211,4 +380,41 @@ def delete(collection: str) -> None:
     Called when the collection is deleted. Without this the volume leaks
     silently: it is surfaced nowhere in the UI.
     """
-    shutil.rmtree(collection_dir(collection), ignore_errors=True)
+    directory = collection_dir(collection)
+    shutil.rmtree(directory, ignore_errors=True)
+    # Its lock goes too (#882), so the map doesn't keep one per collection
+    # ever stored into; a later store into the same name makes a new one.
+    with _locks_guard:
+        _locks.pop(str(directory), None)
+
+
+def remove_interrupted_saves() -> None:
+    """Remove the temporary files of saves a crash or kill interrupted (#882).
+
+    Every index and blob is written whole through a uniquely named temporary
+    file, so a leftover is never used, only disk space. Called once at startup,
+    before any request, so no save is in progress. Only names _temporary makes
+    are removed, in each collection folder that isn't a link; a leftover that
+    can't be removed is logged and kept. An error listing the sources folder
+    itself is the whole sweep failing, which the caller logs; a collection
+    folder that can't be listed is logged and skipped (#892).
+    """
+    root = _root()
+    if not root.is_dir():
+        return
+    for folder in root.iterdir():
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        try:
+            names = list(folder.iterdir())
+        except OSError:
+            # One collection folder that can't be listed doesn't stop the
+            # sweep of the others (#892).
+            log.exception("Could not list source folder %s for interrupted writes", folder)
+            continue
+        for leftover in names:
+            if _LEFTOVER.fullmatch(leftover.name):
+                try:
+                    leftover.unlink()
+                except OSError:
+                    log.exception("Could not remove interrupted source write %s", leftover)

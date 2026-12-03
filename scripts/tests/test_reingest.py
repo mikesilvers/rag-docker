@@ -337,6 +337,88 @@ class WorkerTests(unittest.TestCase):
         steps = [c[0] for c in backend.calls if c[0] != "has"]
         self.assertEqual(steps, ["mark", "insert", "delete", "insert", "insert", "delete"])
 
+    def test_a_replacement_marks_retained_sessions_through_the_real_marking(self):
+        # #571: the caller end to end, through the real durable marking.
+        upload = tempfile.TemporaryDirectory()
+        self.addCleanup(upload.cleanup)
+        retained = {
+            "session_id": "gs_57abcdef", "collection": "Coll", "status": "completed",
+            "pairs_total": 1, "pairs_completed": 1,
+            "pairs": [{"pair_id": "pair0", "question": "Inert question", "answer": "Inert answer",
+                       "contexts": ["Inert context"], "ground_truth": "Inert truth",
+                       "source_file": "p.txt", "chunk_index": 0, "status": "approved"}]}
+        backend = FakeCollection(**{"p.txt": ["v1"]})
+        real_mark = goldstandard.mark_stale
+
+        def mark(collection, reason, require_durable=False):
+            backend.calls.append(("mark", reason))
+            return real_mark(collection, reason, require_durable=require_durable)
+
+        reason = "documents were re-ingested, replacing their earlier chunks: p.txt"
+        with patch.object(settings, "upload_dir", upload.name), \
+                patch.object(goldstandard, "_sessions", {}):
+            goldstandard.store_session(retained)
+            job = self.run_job(backend, [("p.txt", "v2")], mark=mark)
+            self.assertEqual((job["status"], job["chunks_replaced"]), ("completed", 1))
+            self.assertEqual([c["content"] for c in backend.chunks["p.txt"]], ["v2"])
+            for reload in (False, True):
+                if reload:
+                    goldstandard._sessions.clear()
+                    goldstandard.load_sessions_from_disk()
+                with self.subTest(reload=reload):
+                    current = goldstandard.get_session("gs_57abcdef")
+                    self.assertTrue(current["stale"])
+                    self.assertEqual(current["stale_reason"], reason)
+        steps = [c[0] for c in backend.calls if c[0] != "has"]
+        self.assertEqual(steps, ["mark", "insert", "delete"])
+
+    def real_sources(self):
+        """Retention into a temporary sources folder, through the real store."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        change = patch.object(settings, "sources_dir", temp.name)
+        change.start(); self.addCleanup(change.stop)
+        return sources.store
+
+    def unreadable(self):
+        """Retention's read of the uploaded file failing. Since #312 the file is
+        passed by path and read in blocks by sources._file_digest."""
+        def file_digest(path):
+            raise OSError(f"cannot read {Path(path).name}")
+        return patch.object(sources, "_file_digest", file_digest)
+
+    def test_a_reupload_that_cant_be_read_releases_its_name_880(self):
+        # #880: the read failed before sources.store ran, so the index kept the
+        # name on the old version while the collection held the new chunks.
+        store = self.real_sources()
+        old = store("Coll", "p.txt", b"v1 text", replace=True)
+        backend = FakeCollection(**{"p.txt": ["v1"]})
+        with self.unreadable(), self.assertLogs(ingest_pipeline._log, "ERROR") as logged:
+            job = self.run_job(backend, [("p.txt", "v2a v2b")], store=store)
+        self.assertEqual((job["status"], job["files_completed"], job["files_failed"]),
+                         ("completed", 1, 0))
+        self.assertIn("Could not retain source 'p.txt' for 'Coll': cannot read p.txt",
+                      "\n".join(logged.output))
+        self.assertEqual(sources.digests_for_filename("Coll", "p.txt"), [])
+        self.assertFalse(sources.blob_path("Coll", old).exists())
+        self.assertEqual([c["content"] for c in backend.chunks["p.txt"]], ["v2a", "v2b"])
+
+    def test_a_failed_release_is_logged_and_the_file_still_counts_880(self):
+        store = self.real_sources()
+        old = store("Coll", "p.txt", b"v1 text", replace=True)
+        backend = FakeCollection(**{"p.txt": ["v1"]})
+        with self.unreadable(), \
+                patch.object(sources, "_save_index", side_effect=OSError("read-only")), \
+                self.assertLogs(sources.log, "ERROR") as released, \
+                self.assertLogs(ingest_pipeline._log, "ERROR") as retained:
+            job = self.run_job(backend, [("p.txt", "v2a")], store=store)
+        self.assertEqual((job["status"], job["files_completed"], job["files_failed"]),
+                         ("completed", 1, 0))
+        self.assertIn("a re-chunk could rebuild that earlier version", "\n".join(released.output))
+        self.assertIn("cannot read p.txt", "\n".join(retained.output))
+        # Best effort: the index couldn't be saved, so it still names the old version.
+        self.assertEqual(sources.digests_for_filename("Coll", "p.txt"), [old])
+
     def test_unchanged_content_is_still_replaced(self):
         backend = FakeCollection(**{"p.txt": ["same", "words"]})
         job = self.run_job(backend, [("p.txt", "same words")])
@@ -645,13 +727,371 @@ class SourcesTests(unittest.TestCase):
         v2 = sources.store("Coll", "p.txt", b"v2")
         self.assertEqual(sorted(sources.digests_for_filename("Coll", "p.txt")), sorted([v1, v2]))
 
+    def index_bytes(self):
+        return (sources.collection_dir("Coll") / sources.INDEX_NAME).read_bytes()
+
+    def test_release_drops_the_name_and_an_orphan_after_the_save_880(self):
+        old = sources.store("Coll", "p.txt", b"v1", replace=True)
+        shared = sources.store("Coll", "a.txt", b"same", replace=True)
+        sources.store("Coll", "b.txt", b"same", replace=True)
+        sources.release("Coll", "p.txt")
+        self.assertNotIn(old, self.docs())
+        self.assertFalse(sources.blob_path("Coll", old).exists())
+        # A digest another name still lists keeps its entry and its blob.
+        sources.release("Coll", "a.txt")
+        self.assertEqual(self.docs()[shared]["filenames"], ["b.txt"])
+        self.assertTrue(sources.blob_path("Coll", shared).is_file())
+        self.assertEqual(sources.digests_for_filename("Coll", "p.txt"), [])
+        self.assertEqual(sources.digests_for_filename("Coll", "a.txt"), [])
+
+    def test_release_writes_nothing_for_an_unlisted_name_880(self):
+        sources.store("Coll", "p.txt", b"v1", replace=True)
+        before = self.folder()
+        with patch.object(sources, "_save_index", wraps=sources._save_index) as save:
+            sources.release("Coll", "other.txt")
+            sources.release("Empty", "p.txt")
+        save.assert_not_called()
+        self.assertEqual(self.folder(), before)
+        self.assertFalse(sources.collection_dir("Empty").exists())
+
+    def test_release_refuses_an_unreadable_index_without_writing_880(self):
+        sources.store("Coll", "p.txt", b"v1", replace=True)
+        (sources.collection_dir("Coll") / sources.INDEX_NAME).write_text("{not json")
+        before = self.folder()
+        with self.assertRaisesRegex(ValueError, "Unreadable retained source index"):
+            sources.release("Coll", "p.txt")
+        self.assertEqual(self.folder(), before)
+
+    def test_a_failed_final_save_leaves_the_name_released_880(self):
+        # #880: the release used to be saved only with the new entry, so a
+        # failed final save left the name on the version it replaced.
+        old = sources.store("Coll", "p.txt", b"v1", replace=True)
+        real, calls = sources._save_index, []
+
+        def second_fails(collection, index):
+            calls.append(collection)
+            if len(calls) == 2:
+                raise OSError("disk full")
+            return real(collection, index)
+
+        with patch.object(sources, "_save_index", side_effect=second_fails), \
+                self.assertRaisesRegex(OSError, "disk full"):
+            sources.store("Coll", "p.txt", b"v2", replace=True)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.docs(), {})
+        self.assertEqual(sources.digests_for_filename("Coll", "p.txt"), [])
+        self.assertFalse(sources.blob_path("Coll", old).exists())
+
+    def test_a_failed_release_save_keeps_the_index_and_is_logged_880(self):
+        sources.store("Coll", "p.txt", b"v1", replace=True)
+        before = self.index_bytes()
+        with patch.object(sources, "_save_index", side_effect=OSError("read-only")), \
+                self.assertLogs(sources.log, "ERROR") as logged, \
+                self.assertRaisesRegex(OSError, "read-only"):
+            sources.store("Coll", "p.txt", b"v2", replace=True)
+        self.assertEqual(self.index_bytes(), before)
+        self.assertIn("Could not release 'p.txt' from its earlier version in 'Coll'; a "
+                      "re-chunk could rebuild that earlier version: read-only",
+                      "\n".join(logged.output))
+        with patch.object(sources, "_save_index", side_effect=OSError("read-only")), \
+                self.assertLogs(sources.log, "ERROR") as logged, \
+                self.assertRaisesRegex(OSError, "read-only"):
+            sources.release("Coll", "p.txt")
+        self.assertEqual(self.index_bytes(), before)
+        self.assertIn("a re-chunk could rebuild that earlier version", "\n".join(logged.output))
+
+    def test_nothing_to_release_saves_once_880(self):
+        cases = (("first upload", "p.txt", b"v1", True),
+                 ("the same content again", "p.txt", b"v1", True),
+                 ("without replace", "q.txt", b"v2", False))
+        for case, name, data, replace in cases:
+            with self.subTest(case=case), \
+                    patch.object(sources, "_save_index", wraps=sources._save_index) as save:
+                sources.store("Coll", name, data, replace=replace)
+                self.assertEqual(save.call_count, 1)
+        with patch.object(sources, "_save_index", wraps=sources._save_index) as save:
+            sources.store("Coll", "p.txt", b"v3", replace=True)
+        self.assertEqual(save.call_count, 2)        # the release, then the new entry
+
+    def failing_blob_write(self):
+        """The blob's replace fails; index saves go through. Records the
+        temporary files the failed writes had created."""
+        real, attempted = os.replace, []
+
+        def replace(src, dst):
+            if Path(dst).name != sources.INDEX_NAME:
+                attempted.append(Path(src))
+                raise OSError("disk full")
+            return real(src, dst)
+
+        return patch.object(sources.os, "replace", side_effect=replace), attempted
+
     def test_name_is_released_even_when_the_blob_write_fails(self):
         v1 = sources.store("Coll", "p.txt", b"v1", replace=True)
-        with patch.object(Path, "write_bytes", side_effect=OSError("disk full")), \
-                self.assertRaises(OSError):
+        failing, attempted = self.failing_blob_write()
+        with failing, self.assertRaises(OSError):
             sources.store("Coll", "p.txt", b"v2", replace=True)
+        self.assertEqual(len(attempted), 1)
         self.assertEqual(self.docs(), {})
         self.assertFalse(sources.blob_path("Coll", v1).exists())
+
+    def test_a_failed_blob_write_leaves_no_temporary_file(self):
+        # #52: the blob's temporary file is created exclusively before it is
+        # written, so a failed write must remove it, not leave it in the folder.
+        sources.store("Coll", "p.txt", b"v1", replace=True)
+        failing, attempted = self.failing_blob_write()
+        with failing, self.assertRaises(OSError):
+            sources.store("Coll", "q.txt", b"v2", replace=False)
+        self.assertEqual(len(attempted), 1)
+        self.assertEqual(attempted[0].parent, sources.collection_dir("Coll"))
+        self.assertFalse(attempted[0].exists())
+        self.assertEqual([p.name for p in sources.collection_dir("Coll").iterdir()
+                          if p.name.endswith(".tmp")], [])
+        self.assertFalse(sources.blob_path("Coll", hashlib.sha256(b"v2").hexdigest()).exists())
+        self.assertEqual(sorted(n for e in self.docs().values() for n in e["filenames"]), ["p.txt"])
+
+    def test_the_blob_is_published_and_fsynced_882(self):
+        # #882: the blob was written without an fsync while the index naming
+        # it was fsynced, so a power loss could leave the index naming an
+        # empty or truncated blob.
+        real_fsync, synced = os.fsync, []
+
+        def fsync(fd):
+            synced.append(fd)
+            return real_fsync(fd)
+
+        with patch.object(sources, "_publish", wraps=sources._publish) as publish, \
+                patch.object(sources.os, "fsync", side_effect=fsync):
+            digest = sources.store("Coll", "p.txt", b"v1", replace=True)
+        blob = sources.blob_path("Coll", digest)
+        self.assertEqual(publish.call_args_list[0].args, (blob, b"v1"))
+        self.assertEqual(len(synced), 2)            # the blob, then the index
+        self.assertEqual(blob.read_bytes(), b"v1")
+        # An existing blob isn't written again: only the index is.
+        with patch.object(sources, "_publish", wraps=sources._publish) as publish:
+            sources.store("Coll", "q.txt", b"v1", replace=True)
+        self.assertEqual([c.args[0].name for c in publish.call_args_list], [sources.INDEX_NAME])
+
+    def test_delete_drops_the_collections_lock_882(self):
+        sources.store("Coll", "p.txt", b"v1", replace=True)
+        key = str(sources.collection_dir("Coll"))
+        self.assertIn(key, sources._locks)
+        sources.delete("Coll")
+        self.assertNotIn(key, sources._locks)
+        self.assertFalse(sources.collection_dir("Coll").exists())
+        digest = sources.store("Coll", "p.txt", b"v2", replace=True)
+        self.assertIn(key, sources._locks)
+        self.assertEqual(self.docs(), {digest: self.docs()[digest]})
+
+    def test_the_startup_sweep_removes_only_interrupted_saves_882(self):
+        digest = sources.store("Coll", "p.txt", b"v1", replace=True)
+        folder = sources.collection_dir("Coll")
+        leftovers = [folder / f"{sources.INDEX_NAME}.0123456789abcdef.tmp",
+                     folder / f"{digest}.fedcba9876543210.tmp"]
+        kept = [folder / "notes.tmp", folder / "x.abc.tmp",
+                folder / f"{sources.INDEX_NAME}.0123.tmp"]
+        for path in leftovers + kept:
+            path.write_bytes(b"partial")
+        # A linked folder could lead outside the sources root: never followed.
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        foreign = Path(outside.name) / f"{sources.INDEX_NAME}.0123456789abcdef.tmp"
+        foreign.write_bytes(b"not ours")
+        (Path(settings.sources_dir) / "Linked").symlink_to(outside.name)
+        (Path(settings.sources_dir) / "stray.0123456789abcdef.tmp").write_bytes(b"x")
+        sources.remove_interrupted_saves()
+        self.assertEqual([p for p in leftovers if p.exists()], [])
+        self.assertEqual([p for p in kept if not p.exists()], [])
+        self.assertTrue(foreign.exists())
+        self.assertTrue((Path(settings.sources_dir) / "stray.0123456789abcdef.tmp").exists())
+        self.assertEqual(sources.digests_for_filename("Coll", "p.txt"), [digest])
+        self.assertTrue(sources.blob_path("Coll", digest).is_file())
+
+    def test_a_leftover_that_cant_be_removed_is_logged_and_kept_882(self):
+        sources.store("Coll", "p.txt", b"v1", replace=True)
+        folder = sources.collection_dir("Coll")
+        stuck = folder / f"{sources.INDEX_NAME}.0000000000000000.tmp"
+        other = folder / f"{sources.INDEX_NAME}.1111111111111111.tmp"
+        stuck.write_bytes(b"partial"); other.write_bytes(b"partial")
+        real = Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            if path == stuck:
+                raise PermissionError("in use")
+            return real(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", unlink), \
+                self.assertLogs(sources.log, "ERROR") as logged:
+            sources.remove_interrupted_saves()
+        self.assertTrue(stuck.exists())
+        self.assertFalse(other.exists())
+        self.assertIn(f"Could not remove interrupted source write {stuck}", "\n".join(logged.output))
+
+    def test_a_folder_that_cant_be_listed_is_logged_and_the_sweep_goes_on_892(self):
+        # #892: one collection folder that can't be listed used to stop the
+        # sweep for every later one. Each of the two is the blocked one in turn,
+        # so the listing order doesn't matter.
+        names = ("Coll", "Other")
+        for name in names:
+            sources.store(name, "p.txt", name.encode(), replace=True)
+        real = Path.iterdir
+        for blocked in names:
+            with self.subTest(blocked=blocked):
+                stuck = sources.collection_dir(blocked)
+                leftovers = {n: sources.collection_dir(n) / f"{sources.INDEX_NAME}.0123456789abcdef.tmp"
+                             for n in names}
+                for path in leftovers.values():
+                    path.write_bytes(b"partial")
+
+                def iterdir(path):
+                    if path == stuck:
+                        raise PermissionError("not listable")
+                    return real(path)
+
+                with patch.object(Path, "iterdir", iterdir), \
+                        self.assertLogs(sources.log, "ERROR") as logged:
+                    sources.remove_interrupted_saves()
+                swept = next(n for n in names if n != blocked)
+                self.assertFalse(leftovers[swept].exists())
+                self.assertTrue(leftovers[blocked].exists())
+                self.assertIn(f"Could not list source folder {stuck}", "\n".join(logged.output))
+                leftovers[blocked].unlink()
+
+    def test_the_startup_sweep_needs_no_sources_folder_882(self):
+        with patch.object(settings, "sources_dir", str(Path(settings.sources_dir) / "missing")):
+            sources.remove_interrupted_saves()
+            self.assertFalse(Path(settings.sources_dir).exists())
+
+    def folder(self):
+        """Every file in Coll's retained folder, by name, with its bytes."""
+        directory = sources.collection_dir("Coll")
+        return {p.name: p.read_bytes() if p.is_file() else None for p in directory.iterdir()}
+
+    def test_an_unreadable_index_is_refused_and_left_unchanged(self):
+        # #52: an unreadable index was treated as empty, so the next store
+        # replaced every earlier entry. It is refused like an invalid one.
+        directory = sources.collection_dir("Coll")
+        directory.mkdir(parents=True)
+        index = directory / sources.INDEX_NAME
+        for form, content in (("invalid JSON", b"{not json"), ("invalid UTF-8", b"\xff\xfe{}")):
+            with self.subTest(form=form):
+                index.write_bytes(content)
+                with self.assertRaisesRegex(ValueError, "Unreadable retained source index"):
+                    sources.load_index("Coll")
+                self.assertEqual(index.read_bytes(), content)
+        index.unlink()
+        index.mkdir()                      # reading it raises IsADirectoryError, an OSError
+        with self.subTest(form="read error"):
+            with self.assertRaisesRegex(ValueError, "Unreadable retained source index"):
+                sources.load_index("Coll")
+            self.assertTrue(index.is_dir())
+
+    def test_store_refuses_an_unreadable_index_and_writes_nothing(self):
+        # #52: a corrupt index followed by an ingest must not become a partial
+        # index; nothing in the folder changes, no blob or temporary file appears.
+        sources.store("Coll", "a.txt", b"one", replace=True)
+        (sources.collection_dir("Coll") / sources.INDEX_NAME).write_text("{not json")
+        before = self.folder()
+        for replace in (True, False):
+            with self.subTest(replace=replace), \
+                    self.assertRaisesRegex(ValueError, "Unreadable retained source index"):
+                sources.store("Coll", "b.txt", b"two", replace=replace)
+            self.assertEqual(self.folder(), before)
+
+    def test_concurrent_stores_into_one_collection_keep_both_entries(self):
+        # #52: two stores read the same index and the later save dropped the
+        # other's entry. The first store waits inside its cycle for the second
+        # to start reading; with the lock, the second can't start until the
+        # first has saved, and both entries are on disk.
+        real = sources.load_index
+        inside, second = threading.Event(), threading.Event()
+        calls = []
+
+        def load_index(collection):
+            calls.append(collection)
+            if len(calls) == 1:
+                inside.set()
+                second.wait(0.5)
+            else:
+                second.set()
+            return real(collection)
+
+        errors = []
+
+        def store(name, data):
+            try:
+                sources.store("Coll", name, data, replace=True)
+            except BaseException as exc:         # noqa: BLE001 - reported below
+                errors.append(exc)
+
+        with patch.object(sources, "load_index", load_index):
+            first = threading.Thread(target=store, args=("a.txt", b"one"))
+            first.start()
+            self.assertTrue(inside.wait(5))
+            other = threading.Thread(target=store, args=("b.txt", b"two"))
+            other.start()
+            first.join(10)
+            other.join(10)
+        self.assertEqual(errors, [])
+        self.assertEqual({d: e["filenames"] for d, e in real("Coll")["documents"].items()},
+                         {hashlib.sha256(b"one").hexdigest(): ["a.txt"],
+                          hashlib.sha256(b"two").hexdigest(): ["b.txt"]})
+
+    def test_index_saves_use_unique_temporary_files_and_a_failed_save_keeps_the_index(self):
+        real = os.replace
+        published = []
+
+        def record(src, dst):
+            if Path(dst).name == sources.INDEX_NAME:
+                published.append(Path(src))
+            return real(src, dst)
+
+        with patch.object(sources.os, "replace", side_effect=record):
+            sources.store("Coll", "a.txt", b"one", replace=True)
+            sources.store("Coll", "b.txt", b"two", replace=True)
+        self.assertEqual(len(published), 2)
+        self.assertNotEqual(published[0], published[1])
+        for tmp in published:
+            self.assertEqual(tmp.parent, sources.collection_dir("Coll"))
+            self.assertTrue(tmp.name.startswith("index.json.") and tmp.name.endswith(".tmp"))
+            self.assertFalse(tmp.exists())
+
+        index = sources.collection_dir("Coll") / sources.INDEX_NAME
+        saved = index.read_bytes()
+
+        def fail_index(src, dst):
+            if Path(dst).name == sources.INDEX_NAME:
+                raise OSError("disk full")
+            return real(src, dst)
+
+        with patch.object(sources.os, "replace", side_effect=fail_index), \
+                self.assertRaises(OSError):
+            sources.store("Coll", "c.txt", b"three", replace=True)
+        self.assertEqual(index.read_bytes(), saved)
+        self.assertEqual([p.name for p in index.parent.iterdir() if p.name.endswith(".tmp")], [])
+
+    def test_restore_package_publishes_the_index_atomically(self):
+        package = Path(tempfile.mkdtemp(dir=settings.sources_dir))
+        (package / "sources").mkdir()
+        digest = hashlib.sha256(b"packaged").hexdigest()
+        (package / "sources" / digest).write_bytes(b"packaged")
+        payload = json.dumps({"version": 1, "documents": {digest: {"filenames": ["p.txt"]}}}).encode()
+        (package / "sources" / sources.INDEX_NAME).write_bytes(payload)
+        real = os.replace
+        published = []
+
+        def record(src, dst):
+            published.append((Path(src), Path(dst)))
+            return real(src, dst)
+
+        with patch.object(sources.os, "replace", side_effect=record):
+            sources.restore_package(package, "Restored")
+        index = sources.collection_dir("Restored") / sources.INDEX_NAME
+        self.assertEqual([dst for _, dst in published], [index])
+        self.assertEqual(published[0][0].parent, index.parent)
+        self.assertTrue(published[0][0].name.endswith(".tmp"))
+        self.assertEqual(index.read_bytes(), payload)
+        self.assertEqual(sources.load_index("Restored")["documents"].keys(), {digest})
 
 
 class RechunkTests(unittest.TestCase):
@@ -673,7 +1113,7 @@ class RechunkTests(unittest.TestCase):
         sources.store("Coll", "b/report.txt", b"beta text", replace=True)
         sources.store("Coll", "copy.txt", b"alpha text", replace=True)
         with self.stored(("a/report.txt", 0), ("b/report.txt", 0), ("copy.txt", 0)):
-            chunks = tuning._chunks_from_sources("Coll", "fixed", 1000, 0, 0.85, 0)
+            chunks = list(tuning._chunks_from_sources("Coll", "fixed", 1000, 0, 0.85, 0))
         got = sorted((c["source_file"], c["content"], c["source_type"]) for c in chunks)
         self.assertEqual(got, [("a/report.txt", "alpha text", "txt"),
                                ("b/report.txt", "beta text", "txt"),
@@ -686,11 +1126,92 @@ class RechunkTests(unittest.TestCase):
             self.assertEqual(tuning._uncovered_source_files("Coll", sources.load_index("Coll")["documents"]),
                              ["p.txt"])
 
+    def test_a_failed_reupload_save_makes_rechunk_refuse_the_name_880(self):
+        # Reviewer-added (#880): the final index save of a re-upload fails
+        # after the new chunks are stored. Re-chunk must refuse the name, not
+        # rebuild the earlier version's text in place of the new chunks.
+        sources.store("Coll", "kept.txt", b"kept text", replace=True)
+        sources.store("Coll", "p.txt", b"old text", replace=True)
+        real, new = sources._save_index, hashlib.sha256(b"new text").hexdigest()
+
+        def final_save_fails(collection, index):
+            # The save that adds the new version's entry fails.
+            if new in index["documents"]:
+                raise OSError("disk full")
+            return real(collection, index)
+
+        with patch.object(sources, "_save_index", side_effect=final_save_fails), \
+                self.assertRaises(OSError):
+            sources.store("Coll", "p.txt", b"new text", replace=True)
+        with self.stored(("kept.txt", 0), ("p.txt", 0)):
+            with self.assertRaises(tuning.PackageError) as refused:
+                tuning._chunks_from_sources("Coll", "fixed", 1000, 0, 0.85, 0)
+        self.assertEqual(refused.exception.code, "SOURCES_REQUIRED")
+        self.assertEqual(refused.exception.detail["uncovered_source_files"], ["p.txt"])
+
     def test_a_second_name_is_covered(self):
         sources.store("Coll", "a.txt", b"same", replace=True)
         sources.store("Coll", "b.txt", b"same", replace=True)
         with self.stored(("a.txt", 0), ("b.txt", 0)):
             self.assertEqual(tuning._uncovered_source_files("Coll", sources.load_index("Coll")["documents"]), [])
+
+    def test_the_coverage_refusal_names_at_most_ten_files(self):
+        # The detail goes to the job API, so it is capped (#208), as #28 caps
+        # an upload refusal's members.
+        sources.store("Coll", "kept.txt", b"kept text", replace=True)
+        names = [f"n{i:02d}.txt" for i in range(12)]
+        with self.stored(("kept.txt", 0), *[(name, 0) for name in reversed(names)]):
+            with self.assertRaises(tuning.PackageError) as refused:
+                list(tuning._chunks_from_sources("Coll", "fixed", 1000, 0, 0.85, 0))
+        self.assertEqual(refused.exception.code, "SOURCES_REQUIRED")
+        self.assertEqual(refused.exception.detail, {
+            "collection": "Coll", "uncovered_source_files": names[:10],
+            "uncovered_source_files_omitted": 2})
+
+    def test_the_coverage_refusal_cap_boundary(self):
+        # Reviewer-added: exactly ten names are all listed with none omitted;
+        # the eleventh is the first one counted instead of named (#208).
+        sources.store("Coll", "kept.txt", b"kept text", replace=True)
+        for count, omitted in ((10, 0), (11, 1)):
+            with self.subTest(uncovered=count):
+                names = [f"n{i:02d}.txt" for i in range(count)]
+                with self.stored(("kept.txt", 0), *[(name, 0) for name in names]):
+                    with self.assertRaises(tuning.PackageError) as refused:
+                        list(tuning._chunks_from_sources("Coll", "fixed", 1000, 0, 0.85, 0))
+                self.assertEqual(refused.exception.detail["uncovered_source_files"], names[:10])
+                self.assertEqual(refused.exception.detail["uncovered_source_files_omitted"], omitted)
+
+    def test_the_coverage_walk_reads_only_source_file_and_chunk_index(self):
+        # Not each chunk's text and vector, on every GET /tune (#258).
+        sources.store("Coll", "a.txt", b"alpha", replace=True)
+        calls = []
+
+        def iterator(**kwargs):
+            calls.append(kwargs)
+            return iter([SimpleNamespace(properties={"source_file": "a.txt", "chunk_index": 0})])
+
+        coll = SimpleNamespace(iterator=iterator)
+        with patch.object(wc, "get_client", return_value=SimpleNamespace(
+                collections=SimpleNamespace(get=lambda name: coll))):
+            self.assertEqual(tuning._uncovered_source_files("Coll", sources.load_index("Coll")["documents"]), [])
+        self.assertEqual(calls, [{"include_vector": False,
+                                  "return_properties": ["source_file", "chunk_index"]}])
+
+    def test_the_rechunk_check_reads_only_source_file(self):
+        # The up-front re-chunk check stops at the first stored listed name; it
+        # asks for that one property, not each chunk's text (#888).
+        sources.store("Coll", "a.txt", b"alpha", replace=True)
+        calls = []
+
+        def iterator(**kwargs):
+            calls.append(kwargs)
+            return iter([SimpleNamespace(properties={"source_file": "a.txt"})])
+
+        coll = SimpleNamespace(iterator=iterator)
+        with patch.object(wc, "get_client", return_value=SimpleNamespace(
+                collections=SimpleNamespace(get=lambda name: coll))):
+            self.assertTrue(tuning._has_stored_listed_name("Coll", sources.load_index("Coll")["documents"]))
+        self.assertEqual(calls, [{"include_vector": False, "return_properties": ["source_file"]}])
 
 
     def test_a_name_without_stored_chunks_is_not_rebuilt(self):
@@ -706,7 +1227,7 @@ class RechunkTests(unittest.TestCase):
 
         real_copyfile = shutil.copyfile
         with self.stored(("kept.txt", 0)), patch.object(tuning.shutil, "copyfile", copyfile):
-            chunks = tuning._chunks_from_sources("Coll", "fixed", 1000, 0, 0.85, 0)
+            chunks = list(tuning._chunks_from_sources("Coll", "fixed", 1000, 0, 0.85, 0))
         self.assertEqual([(c["source_file"], c["content"]) for c in chunks],
                          [("kept.txt", "shared text")])
         self.assertEqual(copies, ["kept.txt"])
@@ -718,7 +1239,7 @@ class RechunkTests(unittest.TestCase):
         digest = sources.store("Coll", "ghost.txt", b"ghost", replace=True)
         sources.blob_path("Coll", digest).unlink()
         with self.stored(("kept.txt", 0)), self.assertRaises(tuning.PackageError) as caught:
-            tuning._chunks_from_sources("Coll", "fixed", 1000, 0, 0.85, 0)
+            list(tuning._chunks_from_sources("Coll", "fixed", 1000, 0, 0.85, 0))
         self.assertEqual((caught.exception.code, caught.exception.detail.get("digest")),
                          ("SOURCES_REQUIRED", digest))
 
@@ -737,7 +1258,7 @@ class RechunkTests(unittest.TestCase):
             return real_parse(path)
 
         with self.stored(("n07.txt", 0)), patch.object(tuning, "_parse_file", parse):
-            chunks = tuning._chunks_from_sources("Coll", "fixed", 1000, 0, 0.85, 0)
+            chunks = list(tuning._chunks_from_sources("Coll", "fixed", 1000, 0, 0.85, 0))
         self.assertEqual(parsed, ["n07.txt"])
         self.assertEqual([(c["source_file"], c["content"]) for c in chunks],
                          [("n07.txt", "one blob")])
@@ -755,7 +1276,7 @@ class RechunkTests(unittest.TestCase):
         copies = []
         with self.stored(), patch.object(tuning.shutil, "copyfile", lambda s, d, *a, **k: copies.append(d)), \
                 self.assertRaises(tuning.PackageError) as caught:
-            tuning._chunks_from_sources("Coll", "fixed", 1000, 0, 0.85, 0)
+            list(tuning._chunks_from_sources("Coll", "fixed", 1000, 0, 0.85, 0))
         self.assertEqual((caught.exception.code, caught.exception.message, caught.exception.detail),
                          ("SOURCES_REQUIRED", self.NOTHING_TO_REBUILD, {"collection": "Coll"}))
         self.assertEqual(copies, [])
@@ -873,7 +1394,10 @@ class RechunkTests(unittest.TestCase):
                 ("non-digest key", lambda: index.write_text(json.dumps(
                     {"version": 1, "documents": {"../outside.txt": {"filenames": ["a.txt"]}}}))),
                 ("non-object document", lambda: index.write_text("[]")),
-                ("linked index", lambda: index.symlink_to(valid))):
+                ("linked index", lambda: index.symlink_to(valid)),
+                # #52: unreadable indexes were treated as empty, not refused.
+                ("unreadable JSON", lambda: index.write_text("{not json")),
+                ("invalid UTF-8", lambda: index.write_bytes(b"\xff\xfe{}"))):
             index.unlink(missing_ok=True)
             write()
             with self.assertRaises(ValueError):
@@ -958,7 +1482,7 @@ class RechunkTests(unittest.TestCase):
                         self.assertIn(response.json()["job_id"], set(tuning._jobs))
                         started.append(response.json()["job_id"])
         self.assertEqual(set(tuning._jobs) - before, set(started))
-        self.assertEqual(len(started), 6)
+        self.assertEqual(len(started), 10)    # five index forms, two routes
         self.assertEqual((tuning._active, collection_writes.active_jobs("Coll")), (set(), []))
 
     def test_the_guards_answer_before_an_invalid_source_index(self):

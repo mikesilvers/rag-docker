@@ -17,13 +17,13 @@ Each ticket's working state lives in the private repository `mikesilvers/rag-doc
 
 ## A real review
 
-Each review is a separate pass. Re-read from disk:
+Each review is a separate pass. In that pass, re-read with tool calls the document itself and every source it relies on. Content already in context from an earlier pass doesn't count.
 
 | Document | Its sources |
 |---|---|
-| `analysis.md` | the source of truth (the issue and every comment) and the brief |
-| `specifications.md` | `analysis.md` |
-| `implementation-plan.md` | `specifications.md` |
+| `analysis.md` | the issue and every comment (with `gh`), the Jira ticket and its Q/A comments, the brief, and the repository files the analysis cites; for a PR group, every ticket's issue, comments and Jira Q/A |
+| `specifications.md` | `analysis.md` and the repository files it cites |
+| `implementation-plan.md` | `specifications.md` and the repository files it cites |
 
 Then read the document itself, in full, and check:
 
@@ -31,16 +31,51 @@ Then read the document itself, in full, and check:
 - nothing the source asks for is missing;
 - the document is accurate about the repository: check facts in the code rather than from memory.
 
-Revise, then add the review's line to the log at the end of the document, with its UTC time:
+Revise, then add the review's line to the log at the end of the document. The line has:
+
+- its UTC time, from `date -u +%Y-%m-%dT%H:%MZ` run in that same pass: never an estimate, and never copied from another line;
+- the sources it re-read;
+- exactly what changed, or "no changes".
 
 ```
-- Review 3 (2026-11-14T21:40Z): S7 now names the README's file table; removed S10's path:line listing, which the analysis doesn't ask for.
-- Review 4 (2026-11-14T21:41Z): no changes (re-read the analysis against S1-S12).
+- Review 3 (2026-11-14T21:40Z): re-read the analysis and README.md's "Layout". S7 now names the README's file table; removed S10's path:line listing, which the analysis doesn't ask for.
+- Review 4 (2026-11-14T21:41Z): no changes (re-read the analysis, S1-S12 and README.md's "Layout").
 ```
 
-Write "no changes" only when nothing changed. A restart after a maintainer-directed change gets its own line, for example `- Restart (2026-11-15T10:02Z): maintainer decision of 2026-11-15 on RD-<n> changed the analysis's scope; the count starts again at review 1.`
+Save each review (checkpoint, `log.md` line, commit and push, as "Work folder" says) before the next one starts, so each review has its own commit. The commit's subject names the review: `RD-<n>: <document> review <k>`, where `<document>` is `analysis`, `specifications` or `implementation-plan` and `<k>` is the review's number in the log. After a restart, add `after restart <m>`, counting that document's restarts. Anything else goes after a colon, for example `RD-162: specifications review 2 after restart 1: no changes`. The commit adds that review's line to the document's log and no other review's line. For a PR group, `RD-<n>` is the lead ticket's key. The coordinating session checks this ("Checking a loop").
+
+Write "no changes" only when nothing changed. A restart after a maintainer-directed change gets its own line, for example `- Restart (2026-11-15T10:02Z): maintainer decision of 2026-11-15 on RD-<n> changed the analysis's scope; the count starts again at review 1.` Commit it on its own, with the subject `RD-<n>: <document> restart <m>`, where `<m>` counts that document's restarts, as in `after restart <m>`.
 
 A loop that fails at review 10 is reported to the session that started you: the changes made in the last reviews, copied from the log, and the point that keeps changing.
+
+## Checking a loop (the coordinating session)
+
+Before it evaluates a fix agent's PR, and before it tells a prepared branch's agent to open its PR, the coordinating session checks the ticket's review loops in its work folder `RD-<n>/`. For a PR group, that is the lead ticket's folder `RD-<lead>/`, which holds the group's dev-docs; the other tickets' folders have none. It fetches the work repository and reads the remote branch, which leaves the clone's working tree alone (fix agents commit and push from it), and lists the ticket's commits with their times in UTC, like the log lines:
+
+```bash
+git -C ~/repo/rag-docker-work fetch -q origin
+TZ=UTC git -C ~/repo/rag-docker-work log origin/main --reverse --date=format-local:%Y-%m-%dT%H:%M:%SZ --format='%cd %s' -- RD-<n>/
+```
+
+For each dev-doc, it reads the document with `git -C ~/repo/rag-docker-work show origin/main:RD-<n>/<doc>.md`, and lists each commit with the log lines it adds and removes:
+
+```bash
+TZ=UTC git -C ~/repo/rag-docker-work log origin/main --reverse --date=format-local:%Y-%m-%dT%H:%M:%SZ --format='COMMIT %cd %s' -p -- RD-<n>/<doc>.md | grep -E '^(COMMIT |[+-]- (Review|Restart) )'
+```
+
+A `-` line and a `+` line for the same review under one commit are an edit of that review's line, not a second review: the review's own commit is the one that first added its line. The coordinating session reads the edit to see what it changed.
+
+Then it checks each `Review` line of the document's log against those commits:
+
+- every review has its own commit: one whose subject names that document and that review, with its restart ("A real review"), and which adds that review's line and no other review's line, apart from an edit pair (above);
+- no log line's time is later than its commit's time (the line's minute may equal the commit's);
+- every log line names the sources it re-read.
+
+The checks cover `Review` lines: a `Restart` line isn't a review and names no sources. They apply to loops run after this rule merged into `develop` (#930); a loop that passed under the earlier rules stands.
+
+Only these hard failures send a loop back (maintainer decision, 2026-11-26, #930). Note the gaps between review commits, but short gaps don't fail a loop on their own: they can't tell a fast real pass from a batch.
+
+A document whose loop fails goes back to its fix agent (resumed, or a fresh `rag-fix` run that resumes from the checkpoint), which runs that document's loop again as separate passes, starting at review 1. If the redone loop changes the document, the documents built from it go through their loops again, each from review 1, and the code is checked against the new plan. The PR isn't evaluated, and the prepared branch doesn't open its PR, until the check passes.
 
 ## Finding host tests
 

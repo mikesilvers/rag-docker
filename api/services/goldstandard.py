@@ -20,6 +20,7 @@ from models.schemas import SessionResponse, SessionValidity
 from services import ollama_client as ollama
 from services import weaviate_client as wc
 from services.collection_writes import aliases, end_job, register_job
+from services.folder_sync import sync_folder as _sync_directory  # shared helper (#488)
 
 GS_SYSTEM = (
     "You are creating evaluation data for a RAG system. Given a text chunk, generate one question "
@@ -78,6 +79,7 @@ def _now_iso() -> str:
 
 
 _ROLLBACK_FAILED_MESSAGE = "A stale marker from an aborted collection replacement could not be removed, so the session stays historical. Check local storage."
+_ROLLBACK_UNTIL_RESTART_MESSAGE = "A stale marker from an aborted collection replacement could not be rolled back, so the session is treated as historical only until restart. Check local storage."
 # Rollback bookkeeping for an aborted durable marking (#275): a field the
 # session didn't have, a pending marker the call didn't touch, and a pending
 # marker whose earlier content couldn't be read.
@@ -202,14 +204,6 @@ def _record_issue(path: Path, code: str, message: str | None = None) -> None:
     _diagnostics[str(path)] = {"filename": filename, "code": code, "message": message or messages[code]}
     if changed:
         log.error("Session persistence issue %s for %s", code, path.name)
-
-
-def _sync_directory(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def _replace_durably(path: Path, payload: str) -> None:
@@ -664,7 +658,19 @@ def _roll_back_markers(undo: list[dict]) -> None:
                     continue
                 log.exception("Could not roll back the stale marker of session %s", session_id)
                 if _diagnostics.get(str(key), {}).get("code", "SESSION_WRITE_FAILED") == "SESSION_WRITE_FAILED":
-                    _record_issue(key, "SESSION_WRITE_FAILED", _ROLLBACK_FAILED_MESSAGE)
+                    # Neither of this call's writes reached disk, so the marker
+                    # lives only in memory until restart (#571).
+                    # `not file_written` is defensive: an uncertain-durability
+                    # marking write records its own diagnostic, so the guard
+                    # above skips this message. It matters only if a concurrent
+                    # write for this session changed that diagnostic before the
+                    # rollback; the session file then holds the marker, so the
+                    # session stays historical across restart and the
+                    # rollback-failed message is the right one.
+                    until_restart = (entry["marker"] is _UNKNOWN and not entry["file_written"]
+                                     and not entry.get("marker_saved", True))
+                    _record_issue(key, "SESSION_WRITE_FAILED",
+                                  _ROLLBACK_UNTIL_RESTART_MESSAGE if until_restart else _ROLLBACK_FAILED_MESSAGE)
 
 
 def _flag_sessions(collection: str, flag: str, reason: str, *, require_durable: bool = False,
@@ -713,6 +719,7 @@ def _flag_sessions(collection: str, flag: str, reason: str, *, require_durable: 
             # completed delete/rebuild cannot export this session as a current
             # baseline. A pending marker carries it across restart; a later
             # successful session write persists it and removes the pending marker.
+            entry = None
             if undo is not None:
                 try:
                     earlier_marker = _pending_marker_text(session["session_id"])
@@ -720,8 +727,9 @@ def _flag_sessions(collection: str, flag: str, reason: str, *, require_durable: 
                     earlier_marker = _UNKNOWN
                 # An uncertain-durability write did replace the session file.
                 replaced = isinstance(exc, GoldStandardError) and exc.code == "SESSION_DURABILITY_UNCERTAIN"
-                undo.append({"session_id": session["session_id"], "previous": previous,
-                             "file_written": replaced, "marker": earlier_marker})
+                entry = {"session_id": session["session_id"], "previous": previous,
+                         "file_written": replaced, "marker": earlier_marker}
+                undo.append(entry)
             with _state_lock:
                 current = _sessions.get(session["session_id"])
                 if current is not None:
@@ -732,6 +740,8 @@ def _flag_sessions(collection: str, flag: str, reason: str, *, require_durable: 
             log.exception("Could not durably mark session %s %s", session["session_id"], flag)
             saved = _write_pending_marker(session["session_id"],
                                           {flag: True, f"{flag}_reason": reason, f"{flag}_at": now})
+            if entry is not None:
+                entry["marker_saved"] = saved
             with _state_lock:
                 key = _session_key(session["session_id"])
                 # An uncertain-durability report keeps its own wording.

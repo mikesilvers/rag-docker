@@ -19,6 +19,7 @@ from auth import access
 from auth import store as auth_store
 from config import settings
 from services import sources
+from services.folder_sync import sync_folder as _sync_dir  # shared helper (#488)
 
 log = logging.getLogger(__name__)
 _NAME = re.compile(r"[A-Z][A-Za-z0-9_]*")
@@ -31,14 +32,6 @@ def _root() -> Path:
     if created:
         _sync_dir(root.parent)
     return root
-
-
-def _sync_dir(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def atomic_json(path: Path, record: dict) -> None:
@@ -76,9 +69,17 @@ def begin(target: str, operation: str, client) -> dict:
     return record
 
 
-def _copy(source: Path, destination: Path) -> None:
+def _copy(source: Path, destination: Path, root: Path) -> None:
+    # Never read through a link (#881). A linked source path is refused, as a
+    # linked retained-source folder is (sources.blob_path); links inside a
+    # copied folder stay links, so the copy refuses them on read as the
+    # original does and an outside file's bytes never become retained data.
+    # The refusal names the path relative to the root it lives under, so the
+    # operator can find it, and never an absolute path (#886).
+    if source.is_symlink():
+        raise ValueError(f"Recovery source {source.relative_to(root).as_posix()!r} is a link")
     if source.is_dir():
-        shutil.copytree(source, destination)
+        shutil.copytree(source, destination, symlinks=True)
     elif source.is_file():
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, destination)
@@ -93,10 +94,10 @@ def retain(record: dict, *, package: Path | None = None, source_collection: str 
     if package is not None:
         sources.restore_package(package, staging)
     else:
-        _copy(sources.collection_dir(target), sources.collection_dir(staging))
+        _copy(sources.collection_dir(target), sources.collection_dir(staging), Path(settings.sources_dir))
     for kind in ("ingest", "retrieval"):
         origin = package / f"{kind}_config.json" if package else upload / f"{kind}_configs" / f"{target}.json"
-        _copy(origin, metadata / f"{kind}_config.json")
+        _copy(origin, metadata / f"{kind}_config.json", package or upload)
         if origin.is_file():
             config = json.loads(origin.read_text())
             config["collection"] = staging
@@ -104,9 +105,9 @@ def retain(record: dict, *, package: Path | None = None, source_collection: str 
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(json.dumps(config, indent=2, sort_keys=True))
     if package:
-        _copy(package / "goldstandard", metadata / "goldstandard")
-        _copy(package / "collection.json", metadata / "collection.json")
-        _copy(package / "manifest.json", metadata / "manifest.json")
+        _copy(package / "goldstandard", metadata / "goldstandard", package)
+        _copy(package / "collection.json", metadata / "collection.json", package)
+        _copy(package / "manifest.json", metadata / "manifest.json", package)
     else:
         sessions = upload / "goldstandard_sessions"
         for path in sessions.glob("*.json"):
@@ -116,7 +117,7 @@ def retain(record: dict, *, package: Path | None = None, source_collection: str 
             except (ValueError, OSError, AttributeError):
                 belongs = True
             if belongs:
-                _copy(path, metadata / "goldstandard" / path.name)
+                _copy(path, metadata / "goldstandard" / path.name, upload)
     # Sources live on a separate named volume. Flush both snapshots before the
     # state transition; a crash before the transition leaves the original safe.
     paths = [metadata, sources.collection_dir(staging)]
@@ -124,11 +125,11 @@ def retain(record: dict, *, package: Path | None = None, source_collection: str 
     for path in paths:
         files = list(path.rglob("*")) if path.is_dir() else [path]
         for item in files:
-            if item.is_file():
+            if item.is_file() and not item.is_symlink():
                 with item.open("rb") as data:
                     os.fsync(data.fileno())
         if path.is_dir():
-            for directory in sorted((p for p in path.rglob("*") if p.is_dir()), reverse=True):
+            for directory in sorted((p for p in path.rglob("*") if p.is_dir() and not p.is_symlink()), reverse=True):
                 _sync_dir(directory)
             _sync_dir(path)
         if path.exists():
@@ -150,7 +151,7 @@ def begin_cutover(record: dict) -> None:
     record.update(updated)
 
 
-def _finish_cutover_check(record: dict, outcome: str) -> None:
+def finish_cutover_check(record: dict, outcome: str) -> None:
     """Retire only the check; recovery data remains available for inspection."""
     updated = {**record, "cutover_pending": False, "cutover_checked": outcome}
     _write(updated)
@@ -168,7 +169,7 @@ def _check_tuning_cutover(record: dict, client) -> None:
         collection = client.collections.get(target)
         if telemetry.call("weaviate.config", collection.config.get).description != cutover_description(record):
             log.warning("Tuning target %r has another instance; preserved", target)
-            _finish_cutover_check(record, "other-instance")
+            finish_cutover_check(record, "other-instance")
             return
         def expected():
             for obj in telemetry.iterate(client.collections.get(staging).iterator, include_vector=True):
@@ -180,14 +181,14 @@ def _check_tuning_cutover(record: dict, client) -> None:
                 yield {"id": str(obj.uuid), "properties": dict(obj.properties or {}), "vector": vector}
         try:
             batch_write.verify(collection, expected, exact=True)
-            _finish_cutover_check(record, "complete")
+            finish_cutover_check(record, "complete")
             return  # Fully written target: no historical flag or deletion.
         except batch_write.BatchVerificationError:
             goldstandard.mark_stale(target, "interrupted tuning final write; verified recovery retained")
             log.warning("Incomplete owned tuning target %r; target and recovery %r preserved for inspection", target, staging)
     else:
         goldstandard.mark_stale(target, "interrupted tuning cutover; verified recovery retained")
-    _finish_cutover_check(record, "stale")
+    finish_cutover_check(record, "stale")
 
 
 def sidecar_reference(record: dict) -> str:

@@ -49,6 +49,18 @@ Export cannot ship what the system throws away. This MUST land before export.
   no extension.
 - A per-collection index `/app/sources/<collection>/index.json` maps each digest
   to its logical filenames, media type, size and first-seen timestamp.
+- `index.json` is only ever replaced whole: each save writes a uniquely named
+  temporary file in the collection's folder, fsyncs it and atomically replaces
+  the index, so a failed or interrupted save leaves the previous index. Blobs
+  are written through uniquely named temporary files too. Each blob is
+  published like the index: fsynced, then atomically replaced, before the index
+  that names it is saved (#882). At startup the API removes the temporary files
+  of interrupted saves (`*.<16 hex>.tmp`, the names these saves make) in each
+  collection's folder; a leftover it can't remove is logged and kept, and a
+  collection folder it can't list is logged and the sweep goes on to the next
+  (#882). One collection's updates (read, update, write, orphan deletion) are
+  serialized within the API process, so concurrent ingests can't lose each
+  other's entries (#52).
 
 ### 2.2 Ingest changes
 
@@ -67,8 +79,13 @@ no longer the storage key, which `index.json` exists to solve.
 **Same name, new content replaces (#22).** A logical filename belongs to one digest at a
 time. When ingest retains a file, its name is first removed from every other digest's
 `filenames`; a digest left with no names is removed from `index.json`, and its blob is
-deleted after the index is saved. This happens even if writing the new blob fails, so the
-name never keeps pointing at the version it replaced (re-chunking would rebuild that).
+deleted after the index is saved. That release is saved before the new blob is written, so a
+failed blob write or a failed final index save still leaves the name released, and a
+re-upload whose file can't be read for retention releases the name too (#880): the name never
+keeps pointing at the version it replaced (re-chunking would rebuild that; a stored name that
+no digest lists is refused instead). This is best effort: when even the release can't be
+saved, the failure is logged, saying a re-chunk could rebuild the earlier version, and the
+file still counts as ingested.
 Ingest replaces the name's chunks the same way (`SPECIFICATIONS.md` §3.1.3), so the
 retained originals keep matching the chunks. The same content under two names is still one
 blob listing both names. Logical names of ZIP members include their folders inside the
@@ -88,7 +105,11 @@ An invalid on-disk index makes tuning options return a typed 409
 `SOURCE_INDEX_INVALID`, and re-chunking (or re-embedding with chunking
 parameters) is refused with the same 409 before any job is created (#389);
 re-embedding from stored chunks and re-indexing do not need to read retained
-sources. A failed retention write after chunk storage does
+sources. An index that can't be read or isn't valid JSON is invalid too, and is
+never treated as empty (#52): ingest leaves it and its blobs exactly as they
+are and retains nothing (the failure is logged), the same 409 answers apply,
+and export fails rather than shipping the collection as `chunks-only`.
+A failed retention write after chunk storage does
 not misreport the ingested file as failed.
 
 Retained-source import restores only blobs named by the validated index. Unindexed
@@ -129,7 +150,6 @@ minimum, 32 GB recommended) assumes the current behaviour and MUST be restated a
 "plus the size of your document corpus".
 
 ---
-
 
 ## 3. Prerequisite B — Retrieval Settings Persistence
 
@@ -243,6 +263,17 @@ files (`ingest_config.json`, `retrieval_config.json`) and the evaluation session
 are written by routes that don't take it, so each of those files in a package is
 coherent on its own but may be newer than the chunks.
 
+`ingest_config.json` holds the collection's saved chunking settings as import
+check 4c (§6.2) would restore them (#515): checked with the `POST /ingest/config`
+save schema except the chunk bounds, before any chunk is read, with missing
+fields filled from the defaults, unknown fields left out and the collection set
+to the exported one. A `chunk_size` or `min_chunk_size` from before the bounds
+(`SPECIFICATIONS.md` §8) is exported as it is. Invalid saved settings fail the
+export without publishing a package; the job error names each failing field and
+says to open the Chunking Configuration page, save the collection's settings and
+export again, so a package never holds settings its import refuses. A saved file
+that can't be read or isn't JSON counts as no saved settings and is left out.
+
 Exported evaluation sessions are validated, detached snapshots read from the persisted session files. They leave out `owner`, `created_at` and `finished_at`, which name who generated a session on this install and when (#617); an import drops those fields from every session it restores, so a restored session never appears in `GET /goldstandard/sessions` (`SPECIFICATIONS.md` §3.1.10). The exporter MUST NOT serialize the live generation/edit cache; later cached pair or counter updates must not change a selected export snapshot. Atomic and serialized session persistence remains separate work.
 
 ### 4.3 Fidelity
@@ -319,11 +350,11 @@ defect, because import verifies only what is listed.
 One JSON object per line:
 
 ```json
-{"id":"<uuid>","vector":[0.92,1.23,"…768 floats"],
- "properties":{"content":"…","source_file":"policy.pdf","source_type":"pdf",
- "chunk_index":14,"chunk_strategy":"overlap","chunk_size":1000,
- "chunk_overlap":200,"created_at":"2026-09-10T14:23:01Z"},
- "source_sha256":"…"}
+{"id":"<uuid>",
+ "properties":{"chunk_index":14,"chunk_overlap":200,"chunk_size":1000,
+ "chunk_strategy":"overlap","content":"…","created_at":"2026-09-10T14:23:01Z",
+ "source_file":"policy.pdf","source_type":"pdf"},
+ "source_sha256":"…","vector":[0.92,1.23,"…768 floats"]}
 ```
 
 - `properties` carries the eight stored properties, unchanged.
@@ -336,6 +367,10 @@ One JSON object per line:
   file is listed under the part's own name.
 - Vectors are JSON numbers. A packed float32 sidecar was measured at only ~12%
   smaller after gzip and is rejected (`RAG_EXPORT_ANALYSIS.md` §6).
+- Each line is written with its keys sorted, at every level (`properties` too),
+  so the same chunks always give the same bytes and the same `chunks.jsonl`
+  digest in `files` (§4.4), whatever order the vector store returns the
+  properties in (#863).
 
 ### 4.6 Encryption (#27, #676)
 
@@ -533,7 +568,12 @@ completion, the written filename.
 - Failed export jobs expose typed package refusal fields `error_code` and
   `error_detail`, alongside the human-readable `error`. An export whose build is
   cancelled ends `failed`, with an `error` saying it was cancelled before it
-  finished and to start it again, never staying `running` (#521).
+  finished and to start it again, never staying `running` (#521). Its `error_code`
+  and `error_detail` stay `null`: there is no dedicated code. An export whose task
+  is cancelled before its worker starts ends `failed` the same way, with its
+  collection's export slot and delete registration released first (#529); one
+  whose task fails with an error before its worker starts is settled the same
+  way, with an `error` giving that error's type and message (#926).
 - Export holds the collection's writer guard, the lock its ingest, tuning and
   import writers share, for its whole run, from before the settings and chunks are read until the archive
   is renamed into place, so the chunks and retained sources come from one point
@@ -580,8 +620,8 @@ Checks run in this order and stop at the first failure:
 
 Check 1 for an encrypted package decrypts it as a stream into the tar reader:
 each member is checked (no links, only files and directories, nothing outside
-the work directory and no `..` component in its path) just before it is
-extracted, and once the archive ends the rest of the file is read and
+the work directory, no absolute path and no `..` component in its path) just
+before it is extracted, and once the archive ends the rest of the file is read and
 authenticated to its final chunk. No decrypted copy
 of the archive is written. A file that is not an age passphrase file is
 `PACKAGE_UNREADABLE`; a failure to decrypt is `DECRYPT_FAILED` with
@@ -607,7 +647,9 @@ never collected first, and for each one: it is counted (over the member cap:
 `PACKAGE_TOO_MANY_MEMBERS`), checked for links, type and path as above (a path
 with a `..` component is refused even when it resolves inside the work directory:
 tarfile makes the folders a path names as written, so a `..` could name folders
-outside the work directory that are made and never removed, #597), for a
+outside the work directory that are made and never removed, #597; an absolute
+path is refused too, even one that leads into the work directory, since its folders
+are named from `/`, #911), for a
 negative header size, which would otherwise lower the total, and for a sparse file
 (`PACKAGE_UNREADABLE`), then its new folders are counted (over the member cap:
 `PACKAGE_TOO_MANY_MEMBERS`), then its size is added (over the size cap:
@@ -770,6 +812,22 @@ else `LLM_MODEL`); the build LLM is neither checked nor installed (#671):
 | Model absent, package bundles it | install into the `ollama_models` volume, then verify it appears in `ollama list` before proceeding. If Ollama doesn't report it: the embedding model fails `EMBEDDING_MODEL_MISSING`, the LLM `IMPORT_FAILED`. If Ollama can't be reached, either fails `IMPORT_FAILED`, saying so rather than calling the model missing |
 | Model absent, package does not bundle it | fail with `EMBEDDING_MODEL_MISSING`, naming the model and stating that it must be pulled or a `with-models` package used |
 | Namespaced model name (`user/model`) | it has no path in the model store, so it can't be checked or installed from a package. If Ollama reports it, note that its files weren't checked and continue. If not: the embedding model fails `EMBEDDING_MODEL_MISSING`, saying to pull it; the LLM gets a note. If Ollama can't be reached, the embedding model fails `IMPORT_FAILED`, saying so rather than calling the model missing; the LLM gets a note |
+| Model tag shaped like an interrupted install's temporary copy (`<tag>.<8 characters>.partial`, #982) | it has no path in the model store either, and is handled as a namespaced name, except that every note and error says the tag has that shape and to use another tag, never to pull it (#992) |
+
+**With an external Ollama** (`RAG_EXTERNAL_OLLAMA=true`, SPECIFICATIONS §2.7,
+#673) rag-docker runs no Ollama of its own and never writes to the one it uses,
+which may be shared with other apps. No model store is read or written, whatever
+is mounted (`store_available()` is false):
+
+- export with `include_models: true` is refused before any job, **400
+  `MODELS_NOT_EXPORTABLE`**; export without models is unchanged;
+- import and the loader check the embedding model and the answer LLM through
+  Ollama (`/api/tags`, by exact `name:tag`) and install nothing, bundled or not:
+  the embedding model present is a note; absent, `EMBEDDING_MODEL_MISSING`, saying
+  to run `ollama pull <name:tag>` on the Ollama host; Ollama unreachable,
+  `IMPORT_FAILED`; the answer LLM absent or unchecked is a note. A package that
+  bundles models gets the note that they aren't installed. The embedding model
+  and dimensions check (§6.2) is unchanged.
 
 `EMBEDDING_MODEL_MISSING` is distinct from `EMBEDDING_MISMATCH` (§6.2): one means
 the target has nothing to embed with, the other means it has the wrong thing. The
@@ -866,6 +924,15 @@ error, so the imported data is recoverable rather than lost. It MUST NOT be
 named when the staging build itself failed — there is nothing there to recover,
 and pointing the user at a collection that does not exist is worse than silence.
 
+A cancellation of the import job (`asyncio.CancelledError`) is handled as a
+failure: the partial collection is removed (one whose removal fails keeps its
+marker for the startup sweep, §6.5.1), a retained copy is named in the error with
+`recovered_as` and `sidecar_snapshots`, and the job reads `failed`
+`IMPORT_FAILED` with "CancelledError: the import was cancelled before it
+finished. Start the import again." (#871). An import whose task fails with an
+error before its worker starts frees its package claim, then reads `failed`
+`IMPORT_FAILED` with an `error` giving that error's type and message (#932).
+
 ### 6.5.1 Surviving a hard kill
 
 The guarantees above rely on cleanup code running. A `SIGKILL`, an OOM kill or
@@ -877,11 +944,15 @@ first request, which is what makes this safe.
 |---|---|---|
 | Owned import/tuning scratch | a valid durable `collection_operations/<operation-id>.json` record with state `scratch` | delete the recorded scratch collection and its copied sidecars |
 | Verified recovery | a durable record with state `recovery`, written before deleting the target | preserve the collection and all sidecars; log its identity and metadata snapshot directory |
+| Interrupted tuning cutover | a `recovery` record with `cutover_pending: true`, written before tuning deletes its target | check once and delete nothing. A missing recovery collection or a failed backend read leaves the check pending. A missing target, or a target with the operation's `rag-tune:<operation-id>` description whose records don't match the recovery exactly, flags the collection's sessions `stale`; a matching complete target flags nothing; a target without that description is another instance and is left alone. The decision (`complete`, `stale` or `other-instance`) is recorded (`cutover_pending: false`, `cutover_checked`) and never checked again |
 | Successful/intentional cleanup interrupted by I/O failure | durable `cleanup` phase, written before deletion | retry only that authorized backend/sidecar/metadata cleanup until complete |
 | Unowned marker-like name or unreadable ownership | insufficient ownership evidence | preserve; a substring or age is never deletion authority |
 | New-target partial import | a small version-4 marker bound by SHA-256 to a compact SQLite expectation snapshot, and by a random instance token to the schema description (`rag-import:<token>`) the import gives the collection it creates | only for the collection carrying the marker's token: verify the full stored records and delete a proven mismatch. A collection without the token was created later under that name: keep it and retire the marker. Preserve on unreadable/legacy metadata or backend read failure. A version-3 marker carries no token and never deletes: in state `building` it is kept and logged; in state `cleanup` its cleanup is finished |
 | Orphaned expectation snapshot | a `<32 hex>.sqlite3` file in the markers folder that no marker names | delete it; if any marker cannot be parsed, delete none |
 | Extraction workspace (`import-*`, `rechunk-*` under `UPLOAD_DIR`) | the directory name prefix | delete the abandoned workspace; recovery sidecars are stored outside it |
+| Interrupted export (#377, #423) | the name at the top of the folder: an `export-*` staging directory in `UPLOAD_DIR` (#549); in `EXPORTS_DIR`, a `.build-*` staging directory left by earlier versions and the `.<stem>.tar.gz.partial`, `.<stem>.tar.gz.age.partial` (#27) and `.<stem>.tar.gz.age.key.partial` (#676) temporary files | delete it only when it is the kind its name promises (a real directory, a regular file); a link with such a name is kept and no link is followed; completed packages and look-alike names are kept; a removal that fails is logged, and a sweep that fails as a whole is logged and startup carries on |
+| Interrupted bundled-model install (#945, #969) | a `sha256-<64 hex>.<8 characters>.partial` file at the top of the model store's `models/blobs/`, the name an install's temporary blob copy has, and a `<tag>.<8 characters>.partial` file at the top of a model's folder under `models/manifests/registry.ollama.ai/library/`, the name its temporary manifest copy has (#969), only when rag-docker runs that store's Ollama (not with an external Ollama, #673) and the store is mounted | delete it when it is a regular file (a link is kept, never followed); real blobs, Ollama's other files, look-alike names, anything in a sub-folder and the real manifests are kept; a missing folder is not created; one that can't be removed is logged and kept, a model folder that can't be read is logged and the other folders are still swept (#982), and a sweep that fails is logged and startup carries on; a model tag of the `<tag>.<8 characters>.partial` shape is refused, so rag-docker never installs a manifest this would remove (#982) |
+| Interrupted ingest or retrieval settings save (#488) | a `.<name>.json.<8 random>.tmp` file at the top of `UPLOAD_DIR/ingest_configs/` or `UPLOAD_DIR/retrieval_configs/`, the name a save's temporary file has | delete it (a link is removed, never followed); the saved settings, other names and anything in a sub-folder are kept; one that can't be removed is logged and kept, a missing folder is not created, and a folder's sweep that fails is logged and startup carries on |
 | Job record left `queued` or `running` | its file under `UPLOAD_DIR/jobs/<kind>/` | mark it interrupted: export, import and tune `failed` with `INTERRUPTED`, ingest `partial` (a file was stored) or `failed`; keep the newest 200 records per kind, at startup and while the API runs (only finished records are removed, #309). A job record never authorizes or blocks any cleanup above |
 
 Recovery ownership is atomic and flushed before the destructive step. Cleanup
@@ -898,6 +969,14 @@ manifest and collection config. The error detail includes `recovered_as` and
 (`collection_operations/<operation-id>`); the absolute path appears only in the
 server log. A recovery record remains preserved even if its backend
 collection is later missing, since its sidecars may still be useful.
+
+Tuning writes `cutover_pending: true` on its recovery record, flushed, before it
+deletes its target, and creates the new target with the schema description
+`rag-tune:<operation-id>`, so startup compares only the instance that operation
+created. A failure the tuning job handles after cutover that leaves the original
+unverified marks the sessions `stale` and records `stale` at once, so only a hard
+kill, a failed marking or a failed decision write leaves the check for startup; a
+reindex whose original verifies intact marks nothing (#263).
 
 The owner can export the named recovery collection, inspect its metadata snapshots,
 and intentionally recover or discard it. Automatic startup cleanup never discards
@@ -978,7 +1057,38 @@ including chunks-only data. Cleanup may delete scratch while the original remain
 safe, or delete recovery only after final persisted-record verification succeeds
 or when a step fails before the original is deleted. If marking gold-standard
 sessions stale fails at that point, the job fails `TUNE_FAILED`, says so and that
-the original collection is unchanged, and the retained copy is discarded.
+the original collection is unchanged, and the retained copy is discarded. Tuning
+durably records its cutover intent before deleting the original (§6.5.1). A
+failure after cutover that leaves the original unverified marks the sessions
+`stale` and records that decision, so a restart doesn't flag them again. If the
+cutover record itself can't be written, the job fails `TUNE_FAILED`, says so and
+that the original collection is unchanged, and the retained copy is discarded
+(#263). A cancellation of the rebuild runs the same reporting and stale marking
+as a failure, and the job reads `failed` (#870).
+
+The recovery copy never reads through a link (#881). Link entries in the
+copied sources folder stay links, which the copy refuses on read as the
+original does, so an outside file's bytes never become retained data. A
+retained-sources folder, ingest or retrieval config, or gold-standard session
+that is itself a link, dangling or not, is refused before the original is
+touched: the rebuild fails, the original is kept, and the error names the path
+relative to its volume, for example `goldstandard_sessions/<file>.json` (#886).
+
+Re-embedding from stored chunk text and re-indexing read the collection a page
+at a time and never hold it in memory (#583). Re-embedding streams the stored
+chunk text into staging. Re-indexing first records the original's UUIDs and
+property and float32 vector fingerprints in a disk-backed snapshot (§6.5), then
+copies records a page at a time, from the original to staging and, after
+cutover, from staging to the new collection; every readback check, including
+whether the original is intact after a failed cutover, compares against that
+snapshot.
+
+Re-chunking, and re-embedding with chunking parameters, read the retained
+originals one file part at a time (#312): each part is parsed, chunked and
+inserted into staging before the next is read, so neither holds the new chunks
+of the whole collection. Every check that needs no parsing, a retained original
+missing from disk included, runs before staging starts; a parse failure, or a
+rebuild that produces no chunks, fails before the original is replaced.
 
 ### 7.5 Weaviate unreadable at a tune route
 
@@ -1091,7 +1201,7 @@ All use the existing envelope, `{"error": {"code", "message", "detail"}}`.
 | `TUNE_IN_PROGRESS` | concurrent tuning of the same collection |
 | `COLLECTION_DELETING` | HTTP 409 for a new export or tune, and an import job's failure: a delete of the collection is in progress (SPECIFICATIONS.md §3.1.2; #302) |
 | `TUNE_FAILED` | an unexpected error during a rebuild; the message carries the cause |
-| `SOURCE_INDEX_INVALID` | HTTP 409: the retained source index is invalid; repair it before source-dependent tuning. Answered by the tuning options, and by a re-chunk or a re-embed with chunking parameters before any job is created (#389). Reindex and re-embed from stored chunks remain available. |
+| `SOURCE_INDEX_INVALID` | HTTP 409: the retained source index is invalid, including one that can't be read or isn't JSON (#52); repair it before source-dependent tuning. Answered by the tuning options, and by a re-chunk or a re-embed with chunking parameters before any job is created (#389). Reindex and re-embed from stored chunks remain available. |
 | `IMPORT_FAILED` | an unexpected error during import; the message carries the cause |
 | `INTERRUPTED` | the API restarted while the export, import or tune job was queued or running; start it again (#23) |
 
@@ -1127,9 +1237,10 @@ All use the existing envelope, `{"error": {"code", "message", "detail"}}`.
 | E12 | Import refuses `EMBEDDING_MISMATCH` when the target uses a different embedding model, naming both models and both dimension counts, and offers no re-embedding (#390) |
 | E13 | A truncated package fails `PACKAGE_CORRUPT` naming the file |
 | E14 | `on_conflict=abort` fails; `rename` imports under a new name; `replace` succeeds |
+| E49 | One import runs per target collection, whatever either job's `on_conflict`: a second import into a target another import holds, under either first-character spelling, fails `IMPORT_IN_PROGRESS` with `error_detail` `{"collection": "<target>"}` before any bundled model is installed and before the deleting and existence checks, builds and registers nothing, and leaves the holder's claim and in-progress marker in place; a `rename` competes for its new name, not the original; the target is free again once its import ends, completed or failed (#391, #492), by `test_import_guard.py` |
 | E15 | Failed new-target builds remove partial collections; failed destructive replacement retains and names verified recovery data and sidecars |
-| E16 | Re-chunking and failed destructive cutover mark sessions under both supported first-character collection aliases `stale`; the reported count includes both spellings, and stored provenance is unchanged |
-| E17 | Re-chunking a `chunks-only`, partially retained or ambiguously retained collection (a name retained under more than one digest, or a name with more than one chunk set) fails `SOURCES_REQUIRED` before staging; re-embed with new chunking parameters uses the same coverage guard. A second name for the same retained content is covered: re-chunking emits one chunk set per (digest, name) pair, under the full logical name (#22). Only pairs whose name has stored chunks are rebuilt: a name the index lists without stored chunks is skipped, and the index keeps it (#311). When no listed name has stored chunks there is nothing to rebuild: the tuning options don't offer re-chunking and say why, and the request is refused up front, HTTP 409 `SOURCES_REQUIRED`, with no job (#328); a Weaviate error during that check answers HTTP 503 `SERVICE_UNAVAILABLE`, with no job (#340) |
+| E16 | Re-chunking, re-embedding that rebuilds the collection, and failed destructive cutover mark sessions under both supported first-character collection aliases `stale`; the reported count includes both spellings, and stored provenance is unchanged |
+| E17 | Re-chunking a `chunks-only`, partially retained or ambiguously retained collection (a name retained under more than one digest, or a name with more than one chunk set) fails `SOURCES_REQUIRED` before staging; re-embed with new chunking parameters uses the same coverage guard. A second name for the same retained content is covered: re-chunking emits one chunk set per (digest, name) pair, under the full logical name (#22). Only pairs whose name has stored chunks are rebuilt: a name the index lists without stored chunks is skipped, and the index keeps it (#311). When no listed name has stored chunks there is nothing to rebuild: the tuning options don't offer re-chunking and say why, and the request is refused up front, HTTP 409 `SOURCES_REQUIRED`, with no job (#328); a Weaviate error during that check answers HTTP 503 `SERVICE_UNAVAILABLE`, with no job (#340); the coverage refusal's `error_detail.uncovered_source_files` names at most 10 files, the first in sorted order, and `uncovered_source_files_omitted` counts the rest (#208), by `test_reingest.py`'s `test_the_coverage_refusal_names_at_most_ten_files` and `test_the_coverage_refusal_cap_boundary`, and live by suite 05's `Mixedsources` check |
 | E18 | `replace` reports the number of orphaned sessions |
 | E19 | Package `README.md` states the collection name, fidelity and file name as delivered, and carries the encryption section (the "Encryption" heading, the `.tar.gz.age` form and that a `.tar.gz` package is not encrypted) (#27) |
 | E20 | `docker compose up -d` still starts five services, with `./exports` mounted |
@@ -1140,24 +1251,32 @@ All use the existing envelope, `{"error": {"code", "message", "detail"}}`.
 | E25 | With the embedding endpoint unavailable, reindex changes the physical index while preserving exact UUIDs/properties/vectors; completed jobs leave retained evaluation sessions unchanged; same-process ingestion is serialized, incompatible vectorizers are refused, and uncertain cutover retains durable recovery |
 | E26 | Importing when the installed embedding model's files don't match their checksums fails `MODEL_INTEGRITY_FAILED`, leaves the model's files untouched and says to restore or re-pull it |
 | E27 | With a namespaced answer LLM (`LLM_MODEL` with `ANSWER_LLM_MODEL` unset, `user/model`), an import of a package without bundled models succeeds and notes the model |
+| E54 | A model tag shaped like an interrupted install's temporary copy (`<tag>.<8 characters>.partial`) is handled as a namespaced name: Ollama is still asked, with the same error codes and details. Every note and error says the tag has that shape and to use another tag, never that it is namespaced or to pull it (#992, #997): reported by Ollama; the embedding model absent; the optional answer LLM absent; the embedding model, and the optional answer LLM, when Ollama can't be reached, by `test_model_bundle.py`'s `test_temporary_copy_tag_*` tests |
 | E28 | Digest-valid malformed retrieval settings are refused before live mutation in all conflict modes; valid historical settings round-trip, a legacy out-of-range integer `ef` imports as `null` with a note, and generated script defaults/metadata remain encoded typed literals. On export, a saved legacy out-of-range integer `ef` is written to the package as `null` with a warning and the saved settings are left alone; other invalid saved settings fail the export before any chunk is read, with an error naming the failing fields and the Retrieval page, and no package is published |
-| E29 | An imported source index with a non-digest identity or linked/mismatched blob fails `PACKAGE_CORRUPT` before live mutation; export and re-chunking refuse unsafe retained-source paths; import and replace-mode recovery ignore unindexed source blobs; invalid-index tune options return `SOURCE_INDEX_INVALID`, and an invalid-index re-chunk or re-embed with chunking parameters is refused with HTTP 409 `SOURCE_INDEX_INVALID` before any job is created (#389), while record-only tuning still works; missing-blob exports pass import preflight, with `null` for the chunks of the missing blob; a chunk whose non-null `source_sha256` isn't in the package's source index fails `PACKAGE_CORRUPT` naming `chunks.jsonl`, before live mutation (#509) |
+| E29 | An imported source index with a non-digest identity or linked/mismatched blob fails `PACKAGE_CORRUPT` before live mutation; export and re-chunking refuse unsafe retained-source paths; import and replace-mode recovery ignore unindexed source blobs; invalid-index tune options return `SOURCE_INDEX_INVALID`, and an invalid-index re-chunk or re-embed with chunking parameters is refused with HTTP 409 `SOURCE_INDEX_INVALID` before any job is created (#389), while record-only tuning still works; missing-blob exports pass import preflight, with `null` for the chunks of the missing blob; a chunk whose non-null `source_sha256` isn't in the package's source index fails `PACKAGE_CORRUPT` naming `chunks.jsonl`, before live mutation (#509); a chunk whose file name the index lists under more than one digest exports `null`, even when only one of those blobs is on disk, and so do its parts; a `chunks.jsonl` line that isn't valid JSON fails `PACKAGE_CORRUPT` naming its line; check 3a's refusal comes before check 4c's when both fail, and bad ingest settings are still refused when the chunks resolve (#520); a re-embed, re-chunk or re-index keeps link entries as links in its recovery copy and refuses a linked retained-sources folder, config or gold-standard session before cutover, naming its path (#881, #886) |
 | E30 | Export refuses `EMBEDDING_MISMATCH` before streaming/bundling when the stored collection model is unknown, named-vector, or differs from the configured model; vectors are never relabeled from current environment settings |
 | E31 | Export, import and tune job records survive an API restart: a completed export reads back unchanged, and an export interrupted by the restart answers `200` with `status: failed`, `error_code: INTERRUPTED` and its `chunks_written` kept; an import interrupted by the restart answers the same (#309); tune likewise, by `test_jobstore.py` |
 | E32 | Re-ingesting a changed file replaces its chunks and its retained source: one digest names it and the replaced blob is gone; re-chunking afterwards brings back only the new version, under each of its names (#22) |
 | E33 | An import whose manifest `files` map lists a key outside the package (an absolute key or a `..` key), with the outside file's real digest or a wrong one, fails `PACKAGE_CORRUPT` with `detail` `{"file": "manifest.json"}` and nothing else; the job reveals neither the outside path nor its digest, and no collection is created (#371) |
 | E34 | A model is bundled whole or not at all: when any of its files can't be copied, none of its files stay in the package or its `files` map, it is left out of `bundled_models`, and a warning names it, while another model before or after it is still bundled whole; when every model fails, the package has no `models/` folder and `models_bundled` is false. A model named for both embedding and the LLM, compared by name and tag (`x` and `x:latest`), is copied once (#449, #494), by `test_retrieval_import.py` |
 | E35 | Digest-valid malformed ingest settings (invalid JSON, a non-object, a wrong type or an invalid value) are refused `PACKAGE_CORRUPT`, naming `ingest_config.json`, before live mutation in all conflict modes, leaving the existing collection's settings unchanged; valid settings, including ones with missing or unknown fields, numeric strings and a `chunk_size`/`min_chunk_size` from before the chunk bounds, import and `GET /ingest/config/{collection}` returns them for the import target (#510), by `test_retrieval_import.py` |
-| E36 | An export holds its collection's writer guard for its whole run: a re-ingest that tries to commit mid-export waits, and the package holds the old chunks with the old source bytes, every non-null `source_sha256` naming a blob in it; gold-standard generation is refused `COLLECTION_BUSY` and guarded writers wait meanwhile; an export started while another writer holds the guard reads `queued`; the guard is released when the export completes, fails or is cancelled (#509); a cancelled export ends `failed` with an `error` saying so, and the cancellation still propagates (#521), by `test_export_snapshot.py` |
+| E52 | Saved ingest settings (#515): an export of a collection whose saved settings are invalid (JSON that isn't an object, a wrong type or an invalid value, as for E35) fails before the collection's configuration or any chunk is read, with an error naming the collection, the failing field and the Chunking Configuration page, publishes nothing and leaves the saved file unchanged; valid saved settings, including missing or unknown fields, numeric strings, a saved `is_default` and a `chunk_size`/`min_chunk_size` from before the chunk bounds, are packaged as validated and import check 4c accepts them unchanged; a saved file that isn't JSON is left out of the package. `GET /ingest/config/{collection}` answers the defaults with `is_default: true` and a logged warning for a saved file that isn't an object, has a wrong-typed field, a non-finite `similarity_threshold` or an `is_default` key, serves values of the right type as saved, and a valid save then replaces the file, by `test_retrieval_import.py` and `test_api_paths.py`, and through the export job on the stack by `ingest_settings_export.py` (#919) |
+| E53 | External Ollama (#673): with `RAG_EXTERNAL_OLLAMA=true`, export with `include_models: true` answers `400 MODELS_NOT_EXPORTABLE` before the collection is looked up, and without models goes on as before; import's model check reads no model store (`installed_state`, `install_model`, `is_installed` and `export_model` are never called, and `store_available()` is false with a store mounted), reports a present embedding model and answer LLM as notes, refuses a missing embedding model `EMBEDDING_MODEL_MISSING` naming `ollama pull <name:tag>` on the Ollama host, bundled or not, notes a missing answer LLM, fails `IMPORT_FAILED` when Ollama can't be reached, and notes that a package's bundled models aren't installed, by `test_external_ollama.py` (`ImportTests`, `ExportTests`); live, suite 26 in a `stack.sh run --external-ollama` |
+| E36 | An export holds its collection's writer guard for its whole run: a re-ingest that tries to commit mid-export waits, and the package holds the old chunks with the old source bytes, every non-null `source_sha256` naming a blob in it; gold-standard generation is refused `COLLECTION_BUSY` and guarded writers wait meanwhile; an export started while another writer holds the guard reads `queued`; the guard is released when the export completes, fails or is cancelled (#509); a cancelled export ends `failed` with an `error` saying so and `error_code` `null`, and the cancellation still propagates (#521); it frees its one-export slot and its delete registration, the registration ended before the status turns terminal, and an export whose task is cancelled before its worker starts ends `failed` the same way with its slot and registration freed (#529), as does one whose task fails with an error before its worker starts, its `error` giving that error's type and message (#926); an export blocks only its own collection, under either first-character spelling, a replace-import started during it waits for it before its conflict check, and queries run during it (#520), by `test_export_snapshot.py` and `test_jobstore.py` |
 | E37 | An export with a `passphrase` writes `<stem>.tar.gz.age`, an age v1 scrypt file at work factor 18 whose decryption satisfies §4.1 to §4.5 and that the listing shows `encrypted: true` with null metadata; the export and import jobs report `encrypted` and hold no passphrase (#27), by `test_export_encryption.py` and suite 05 |
 | E38 | Importing an encrypted package with a wrong passphrase fails `DECRYPT_FAILED` (`reason` `passphrase`), and a damaged or truncated file fails `DECRYPT_FAILED` or `PACKAGE_UNREADABLE` and a scrypt work factor above 20 (21, and decimals of thousands of digits, included) fails `DECRYPT_FAILED` before any key derivation, and one that is not a decimal without a sign or leading zero (`0x12`, `018`, `+18`, `0`) fails `PACKAGE_UNREADABLE` (#549); a file cut inside the payload nonce fails `DECRYPT_FAILED`, with no collection, marker, setting, session or package file changed and no work directory left; the right passphrase imports it with every chunk (#27), by `test_export_encryption.py` and suite 05 |
 | E39 | `POST /import` refuses an encrypted package without a passphrase `400 PASSPHRASE_REQUIRED` and a passphrase for any other package `400 PASSPHRASE_NOT_EXPECTED`, before any job; `POST /export` refuses a passphrase outside 12 to 1024 characters, and both refuse one with no UTF-8 form (a lone surrogate), `422 INVALID_PARAMETER` without echoing it; one bad encrypted file never fails `GET /packages` (#27) |
 | E40 | The age implementation passes every applicable C2SP CCTV age testkit vector, and its output decrypts with an independent decryption written from the age specification (#27), by `test_export_encryption.py` |
-| E41 | A package of more than `max_package_members` entries, directories included, fails `PACKAGE_TOO_MANY_MEMBERS`, folders implied by member paths counting once each (a directory member's own folder as its entry; a name with a `..` component is refused `PACKAGE_UNREADABLE` before its folders are counted), and one whose members add up to more than `max_package_expanded_bytes` fails `PACKAGE_TOO_LARGE`, each with its message and `detail`, for `.tar.gz` and `.tar.gz.age` packages alike; a package exactly at a cap imports; a member with a negative size is refused `PACKAGE_UNREADABLE` before its size is counted, and a sparse file (old GNU type `S`, PAX sparse 0.0, 0.1 or 1.0) is refused `PACKAGE_UNREADABLE`; a `.tar.gz` refusal extracts nothing and reads no header after the refusing member, a `.tar.gz.age` refusal leaves at most the cap's bytes, and the job creates no collection and leaves no work directory (#317), by `test_package_limits.py` with caps of 1 MiB and 20 entries set through the environment |
+| E41 | A package of more than `max_package_members` entries, directories included, fails `PACKAGE_TOO_MANY_MEMBERS`, folders implied by member paths counting once each (a directory member's own folder as its entry, whether that entry comes before or after a file inside the folder, #599; a name with a `..` component or an absolute name is refused `PACKAGE_UNREADABLE` before its folders are counted), and one whose members add up to more than `max_package_expanded_bytes` fails `PACKAGE_TOO_LARGE`, each with its message and `detail`, for `.tar.gz` and `.tar.gz.age` packages alike; a package exactly at a cap imports; a member with a negative size is refused `PACKAGE_UNREADABLE` before its size is counted, and a sparse file (old GNU type `S`, PAX sparse 0.0, 0.1 or 1.0) is refused `PACKAGE_UNREADABLE`; a path needing more folders at once than extraction can make (`RecursionError`) is refused `PACKAGE_UNREADABLE`, with `reason` starting `RecursionError: `, not `IMPORT_FAILED`, through `open_package` and the job (#599); a `.tar.gz` refusal extracts nothing and reads no header after the refusing member, a `.tar.gz.age` refusal leaves at most the cap's bytes, and the job creates no collection and leaves no work directory (#317), by `test_package_limits.py` with caps of 1 MiB and 20 entries set through the environment; a member with a `..` component, a file or a directory, one that resolves inside the work directory but names a folder outside it included, and a member with an absolute name are refused `PACKAGE_UNREADABLE` naming the member, for both package kinds, with none of its folders made, and through the import job the #597 case leaves no folder in `upload_dir` (#597, #911), by `test_package_refusals.py` |
 | E42 | A package's `manifest.json` records `answer_llm` and `build_llm` as `{"model": <name>}`, with `llm` the same as `answer_llm`, at `package_format` 1; with a build model that differs from the answer model, `include_models: true` bundles the embedding and answer models only (#671), by `test_retrieval_import.py` and `validate_package.py` on a real export |
 | E43 | Import checks and installs only this instance's answer model: a build model that differs, absent or not, is neither checked, installed nor noted (#671), by `test_retrieval_import.py` |
 | E44 | A default export is a key export (#676): `<stem>.tar.gz.age` with one `X25519` stanza and `<stem>.tar.gz.age.key` (0600, age's identity layout) beside it, a new key every time, no plaintext archive and nothing left by a failure; the package opens with the key file through import and an independent decryption, every vendored CCTV vector with an X25519 key behaves as its `expect:` says, `KEY_FILE_REQUIRED`, `KEY_FILE_INVALID`, `KEY_FILE_NOT_EXPECTED` and `ENCRYPTION_REQUIRED` refuse before any job, a wrong key fails `DECRYPT_FAILED` (`reason` `key`) touching nothing, and the key file is downloaded once and expired on its own, by `test_export_encryption.py`, `test_package_download.py`, `test_query_only.py` and suites 05, 18 and 24 |
 | E45 | Two exports of one collection whose names would be the same (the same `<id8>` in the same second) get distinct names, the later one `-2`, then `-3` (§4.1, #860): both packages and both key files are kept, no export replaces a file in `./exports`, and a name taken after it was chosen fails the export and leaves that file, by `test_export_encryption.py` (`SameSecondNames`) and suite 05's same-second check |
+| E46 | Retained-source index updates (#52): an index that can't be read (invalid JSON, invalid UTF-8, a read error) is refused like an invalid one and left unchanged; a store into it writes nothing; two stores into one collection from different threads both keep their entries; index saves use unique temporary files and a failed save keeps the previous index; `restore_package` publishes its index with an atomic replace; the #389 invalid-index tune checks include the unreadable forms, by `test_reingest.py`. Tuning options answer 409 `SOURCE_INDEX_INVALID`, export refuses, and an ingest completes and leaves the retained folder unchanged, for an index that isn't JSON, by `test_source_index_boundary.py`. Live, suite 02: two ingests of different files started together both keep their retained entries, and with the index replaced by text that isn't JSON, `GET /tune/{collection}` answers 409 `SOURCE_INDEX_INVALID` and an ingest completes leaving the index and the retained files unchanged |
+| E47 | Retained-source releases and the startup sweep (#880, #882): a re-upload of a name with new content whose read for retention, blob write or final index save fails leaves the name released from its earlier version, listed by no digest; when even the release can't be saved, the failure is logged, saying a re-chunk could rebuild the earlier version, and the file still counts as ingested; the startup sweep removes only `*.<16 hex>.tmp` leftovers (the names `_temporary` makes) in collection folders, and a collection folder it can't list is logged and the sweep goes on to the others, by `test_reingest.py` and `test_startup_sweep.py` |
+| E48 | Re-embedding from stored chunk text and reindexing read and copy the collection a page at a time; a reindex verifies every copy against a disk-backed fingerprint snapshot of the original, removed after the job (#583), by `reindex_cases.py`'s `test_reindex_copies_stream_without_holding_the_collection`, `test_reembed_reads_stored_chunks_lazily_on_every_pass` and `test_record_snapshot_is_removed_after_success_and_failure` |
+| E50 | Two exports of the same chunks, read with their keys and their `properties` keys in different orders, write byte-identical `chunks.jsonl` files whose lines have sorted keys at every level, and get the same `<id8>` (§4.5, #863), by `test_export_encryption.py`'s `SortedChunkKeys` |
+| E51 | Each bundled model has its own `models/<name>/<tag>/` folder, and a name with no tag is bundled and installed as `latest`: two tags of one name (an embedding model `foo:a` and an answer LLM `foo:b`) are both bundled and each installed as itself; a folder serves only the name and tag it holds, so an answer LLM `bar:y` gets the "absent, not bundled" note from a package that bundles `bar:x`, and an embedding model `foo:b` fails `EMBEDDING_MODEL_MISSING` from one that bundles only `foo:a`, with neither tag installed. A `models/<name>/` folder from before #487 holds the one tag of that name the package manifest names, a folder named without a tag included, and counts as not bundled when the manifest names two tags of it (#487), by `test_retrieval_import.py` (`ModelTagFolderTests`) |
 
 ---
 

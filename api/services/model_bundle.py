@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 import logging
 from pathlib import Path
@@ -40,6 +41,13 @@ DEFAULT_TAG = "latest"
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _READ_SIZE = 1024 * 1024
+# The name _publish() gives a blob's temporary copy: the blob's name, a dot,
+# mkstemp's 8 characters from a-z0-9_, then ".partial" (#945).
+_BLOB_PARTIAL = re.compile(r"sha256-[0-9a-f]{64}\.[a-z0-9_]{8}\.partial")
+# The name _publish() gives a manifest's temporary copy, beside the manifest in
+# its model's folder: the tag (a _COMPONENT), a dot, the same 8 characters, then
+# ".partial" (#969).
+_MANIFEST_PARTIAL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.[a-z0-9_]{8}\.partial")
 
 
 def _root() -> Path:
@@ -52,6 +60,11 @@ def split_ref(model: str) -> tuple[str, str]:
     tag = tag or DEFAULT_TAG
     if not _COMPONENT.fullmatch(name) or not _COMPONENT.fullmatch(tag):
         raise ValueError("Model name and tag must be simple path components")
+    # The startup sweep removes a manifest with such a name as a killed install's
+    # temporary copy, so a model under that tag would be uninstalled (#982).
+    if _MANIFEST_PARTIAL.fullmatch(tag):
+        raise ValueError("Model tag has the shape of an interrupted install's temporary "
+                         "copy (<tag>.<8 characters>.partial)")
     return name, tag
 
 
@@ -73,7 +86,13 @@ def blob_path(digest: str) -> Path:
 
 
 def store_available() -> bool:
-    """False when the model store is not mounted, e.g. an older compose file."""
+    """False when the model store is not mounted, e.g. an older compose file.
+
+    Always False with an external Ollama (#673): its models are its own, and
+    rag-docker never reads or writes a model store it doesn't run, whatever is
+    mounted."""
+    if settings.rag_external_ollama:
+        return False
     return _root().is_dir()
 
 
@@ -132,6 +151,17 @@ def supports_name(model: str) -> bool:
     return True
 
 
+def has_temporary_copy_tag(model: str) -> bool:
+    """Whether split_ref() refuses the model for its tag's shape alone.
+
+    Its name is a simple component and its tag has the shape of an interrupted
+    install's temporary manifest copy (<tag>.<8 characters>.partial, #982). The
+    importer words that refusal on its own rather than as a namespaced model (#992).
+    """
+    name, _, tag = model.partition(":")
+    return bool(_COMPONENT.fullmatch(name) and _MANIFEST_PARTIAL.fullmatch(tag or DEFAULT_TAG))
+
+
 def installed_state(model: str) -> str:
     """'present', 'absent' or 'corrupt'.
 
@@ -169,8 +199,8 @@ def export_model(model: str, dest: Path) -> list[tuple[str, Path]]:
     """Files to place under `models/<name>/<tag>/`, as (relative path, source).
 
     Each tag has its own folder, so two tags of one name never overwrite each
-    other's manifest (#487). Returns them rather than copying so the caller can digest each file into the
-    package manifest as it is written.
+    other's manifest (#487). Returns them rather than copying so the caller can
+    digest each file into the package manifest as it is written.
     """
     mp = manifest_path(model)
     if not mp.is_file():
@@ -263,6 +293,74 @@ def _publish(path: Path, write, *, replace: bool = True) -> None:
             os.close(directory)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def _remove_partial(entry: Path, pattern: re.Pattern) -> int | None:
+    """Remove `entry` when its name is `pattern` and it is a regular file.
+
+    Returns its size, or None when it was kept: another name, not a regular
+    file (a link is never followed), or a removal that failed (logged)."""
+    if not pattern.fullmatch(entry.name):
+        return None
+    try:
+        info = entry.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        entry.unlink()
+    except OSError:
+        _log.exception("Could not remove %s", entry)
+        return None
+    return info.st_size
+
+
+def sweep_interrupted_installs() -> list[str]:
+    """Remove the temporary copies that installs killed before publishing left.
+
+    A hard kill skips `_publish()`'s cleanup. It leaves a full-size
+    `<blob>.<random>.partial` in the live blobs folder (#945), or a small
+    `<tag>.<random>.partial` beside the manifest in a model's folder under
+    `manifests/registry.ollama.ai/library/` (#969). Startup only, before any
+    import can install (RAG_EXPORT_SPECIFICATIONS.md §6.5.1). Only those exact
+    names at the top of those folders, only regular files, and never through a
+    link; real blobs and manifests, Ollama's other files, other registries and
+    namespaces, and anything in a sub-folder are kept. rag-docker refuses a tag
+    spelled like a temporary name (split_ref, #982), so it never installs a
+    manifest this would remove; one Ollama itself wrote under such a tag would
+    still be removed. Nothing is read or removed with an external Ollama or an
+    unmounted store, and a missing folder is not created. A linked blobs or
+    manifests folder is refused (ValueError) before anything is removed, and a
+    linked model folder is not entered. A model folder that can't be read is
+    logged and skipped, and the others are still swept (#982).
+    """
+    removed: list[str] = []
+    if not store_available():
+        return removed
+    blobs = _contained(_root(), "blobs")
+    library = _contained(_root(), "manifests", REGISTRY, NAMESPACE)
+    if blobs.is_dir():
+        for entry in sorted(blobs.iterdir()):
+            size = _remove_partial(entry, _BLOB_PARTIAL)
+            if size is not None:
+                removed.append(f"{entry.name} ({size // (1024 * 1024)} MB)")
+    if library.is_dir():
+        try:
+            folders = sorted(library.iterdir())
+        except OSError:
+            _log.exception("Could not list %s", library)
+            folders = []
+        for folder in folders:
+            try:
+                if not stat.S_ISDIR(folder.lstat().st_mode):
+                    continue
+                entries = sorted(folder.iterdir())
+            except OSError:
+                _log.exception("Could not list %s", folder)
+                continue
+            for entry in entries:
+                size = _remove_partial(entry, _MANIFEST_PARTIAL)
+                if size is not None:
+                    removed.append(f"{folder.name}/{entry.name} ({size // (1024 * 1024)} MB)")
+    return removed
 
 
 def install_model(pkg: Path, model: str, package_manifest=None) -> None:

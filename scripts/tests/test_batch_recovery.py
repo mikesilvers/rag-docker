@@ -13,11 +13,11 @@ from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 sys.path.insert(0, os.environ.get('RAG_TEST_API_DIR') or str(Path(__file__).resolve().parents[2] / 'api'))
 from config import settings
-from services import batch_write, collection_recovery as recovery, importer, tuning, weaviate_client as wc
+from services import batch_write, collection_recovery as recovery, collection_writes, importer, tuning, weaviate_client as wc
 
 
 def records(n=2):
@@ -49,6 +49,8 @@ class Batch:
 
     def __exit__(self, *args):
         fault = self.collection.fault
+        if fault == 'cancel':
+            raise asyncio.CancelledError()
         if fault == 'reject':
             self.failed_objects = [object()]
             return
@@ -86,13 +88,16 @@ class Collection:
             self.rows.pop(key, None)
         return SimpleNamespace(failed=0)
 
-    def iterator(self, include_vector=False):
+    def iterator(self, include_vector=False, return_properties=None):
         if self.fault == 'read':
             raise OSError('backend unavailable')
         for row in self.rows.values():
             props = {'source_file': None, 'chunk_size': None, **copy.deepcopy(row['properties'])}
             if isinstance(props.get('created_at'), str):
                 props['created_at'] = datetime.fromisoformat(props['created_at'].replace('Z', '+00:00'))
+            if return_properties is not None:
+                # As Weaviate does: only the properties asked for (#258).
+                props = {key: value for key, value in props.items() if key in return_properties}
             yield SimpleNamespace(uuid=uuid.UUID(row['id']), properties=props,
                                   vector={'default': row['vector']})
 
@@ -368,6 +373,298 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(list(self.cols.items), ['Corpus'])
         self.assertFalse(list(recovery._root().glob('*.json')))
 
+    # #312: a re-chunk's reader is staged one part at a time.
+    def source_reader(self, files):
+        """A real re-chunk reader over retained files of a collection of their own."""
+        from services import sources, splitter
+        for name, data in files:
+            sources.store('Retained', name, data, replace=True)
+        documents = sources.load_index('Retained')['documents']
+        return tuning._SourceChunks('Retained', documents, {name for name, _ in files},
+                                    splitter.Settings('fixed', 1000, 0, 0.85, 0))
+
+    def staging_inserts(self):
+        inserts = []
+        real = wc._insert_chunks_sync
+
+        def insert(name, chunks):
+            inserts.append((name, len(chunks)))
+            return real(name, chunks)
+        return inserts, patch.object(wc, '_insert_chunks_sync', side_effect=insert)
+
+    def test_a_reader_is_staged_one_part_at_a_time(self):
+        reader = self.source_reader([(f'f{i}.jsonl', ''.join(
+            json.dumps({'t': f'{i}-{n} ' + 'x' * 400}) + '\n' for n in range(size)).encode())
+            for i, size in enumerate((4, 9, 2))])
+        expected = [c['content'] for c in reader]
+        inserts, patched = self.staging_inserts()
+        staged = []
+        with patched:
+            written = tuning._rebuild('Corpus', reader, None, None, None, staged=staged.append)
+        sizes = [count for _, count in inserts]
+        self.assertEqual(len(inserts), 3)
+        self.assertTrue(all(name != 'Corpus' for name, _ in inserts), inserts)
+        self.assertEqual(staged, [sizes[0], sizes[0] + sizes[1], sum(sizes)])
+        self.assertEqual(written, len(expected))
+        self.assertEqual(sorted(r['properties']['content'] for r in self.cols.get('Corpus').rows.values()),
+                         sorted(expected))
+        self.assertEqual(list(self.cols.items), ['Corpus'])
+        self.assertFalse(list(recovery._root().glob('*.json')))
+
+    def test_a_started_reader_stages_its_first_part_once(self):
+        # _run calls start() before _rebuild (#312): the part read ahead is
+        # staged once, then the rest, and nothing is lost or repeated.
+        files = [(f'f{i}.jsonl', ''.join(
+            json.dumps({'t': f'{i}-{n} ' + 'x' * 400}) + '\n' for n in range(size)).encode())
+            for i, size in enumerate((4, 9, 2))]
+        expected = [c['content'] for c in self.source_reader(files)]
+        reader = self.source_reader(files)
+        reader.start()
+        inserts, patched = self.staging_inserts()
+        staged = []
+        with patched:
+            written = tuning._rebuild('Corpus', reader, None, None, None, staged=staged.append)
+        reader.close()
+        sizes = [count for _, count in inserts]
+        self.assertEqual(len(inserts), 3)
+        self.assertEqual(staged, [sizes[0], sizes[0] + sizes[1], sum(sizes)])
+        self.assertEqual(written, len(expected))
+        self.assertEqual(sorted(r['properties']['content'] for r in self.cols.get('Corpus').rows.values()),
+                         sorted(expected))
+        self.assertFalse(list(Path(settings.upload_dir).glob('rechunk-*')))
+
+    def test_a_started_reader_closed_unread_removes_its_work_folder(self):
+        # _run's finally closes a reader whose rebuild never consumed it (#312).
+        reader = self.source_reader([('a.jsonl', b'{"t": "alpha"}\n'), ('b.jsonl', b'{"t": "beta"}\n')])
+        reader.start()
+        self.assertEqual(len(list(Path(settings.upload_dir).glob('rechunk-*'))), 1)
+        reader.close()
+        reader.close()  # a second close is harmless
+        self.assertFalse(list(Path(settings.upload_dir).glob('rechunk-*')))
+        self.assertEqual(self.cols.get('Corpus').rows, {r['id']: r for r in self.original})
+
+    def test_a_reader_that_fails_mid_way_leaves_the_original(self):
+        bad = b'{"t": "x"}\n{bad\n'
+        # The reader goes by digest: pick a good file whose digest sorts first.
+        good = next(g for g in (b'{"t": "first %d"}\n' % n for n in range(1000))
+                    if hashlib.sha256(g).hexdigest() < hashlib.sha256(bad).hexdigest())
+        reader = self.source_reader([('a.jsonl', good), ('b.jsonl', bad)])
+        inserts, patched = self.staging_inserts()
+        with patched, self.assertRaisesRegex(ValueError, 'line 2 is not valid JSON'):
+            tuning._rebuild('Corpus', reader, None, None, None)
+        self.assertEqual(len(inserts), 1)  # a.jsonl was staged before b.jsonl failed
+        self.assertEqual(self.cols.get('Corpus').rows, {r['id']: r for r in self.original})
+        self.assertEqual(list(self.cols.items), ['Corpus'])
+        self.assertFalse(list(recovery._root().glob('*.json')))
+        self.assertFalse(list(Path(settings.upload_dir).glob('rechunk-*')))
+
+    def test_a_reader_with_no_chunks_leaves_the_original(self):
+        reader = self.source_reader([('empty.jsonl', b'{}\n')])
+        with self.assertRaises(importer.PackageError) as error:
+            tuning._rebuild('Corpus', reader, None, None, None)
+        self.assertEqual(error.exception.code, 'SOURCES_REQUIRED')
+        self.assertIn('produced no chunks', error.exception.message)
+        self.assertEqual(self.cols.get('Corpus').rows, {r['id']: r for r in self.original})
+        self.assertEqual(list(self.cols.items), ['Corpus'])
+        self.assertFalse(list(recovery._root().glob('*.json')))
+
+    # #881: the recovery copy never reads through a link. A link entry in the
+    # sources folder is copied as a link; a linked sources folder is refused.
+    def plant_source_link(self):
+        outside = self.root / 'outside.txt'
+        outside.write_bytes(b'outside secret bytes')
+        digest = hashlib.sha256(outside.read_bytes()).hexdigest()
+        (Path(settings.sources_dir) / 'Corpus' / digest).symlink_to(outside)
+        return outside, digest
+
+    def test_failed_cutover_copies_source_links_as_links_never_their_bytes(self):
+        outside, digest = self.plant_source_link()
+        folder = self.root / 'outside-folder'
+        folder.mkdir()
+        (folder / 'inside.txt').write_bytes(b'outside secret bytes')
+        (Path(settings.sources_dir) / 'Corpus' / 'linked-folder').symlink_to(folder)
+        flushed, real_fsync = [], os.fsync
+
+        def fsync(fd):
+            flushed.append(os.fstat(fd).st_ino)
+            return real_fsync(fd)
+        self.cols.create_failure = True
+        with patch.object(recovery.os, 'fsync', side_effect=fsync), \
+                patch.object(recovery, '_sync_dir', wraps=recovery._sync_dir) as sync_dir, \
+                self.assertRaises(importer.PackageError):
+            self.rebuild()
+        synced = [Path(c.args[0]) for c in sync_dir.call_args_list]
+        record = self.recovery_record()
+        self.assert_retained(record)
+        copy_dir = Path(settings.sources_dir) / record['staging']
+        self.assertTrue((copy_dir / digest).is_symlink())
+        self.assertEqual(os.readlink(copy_dir / digest), str(outside))
+        self.assertTrue((copy_dir / 'linked-folder').is_symlink())
+        self.assertEqual(os.readlink(copy_dir / 'linked-folder'), str(folder))
+        for root in (copy_dir, recovery._root() / record['operation_id']):
+            for path in root.rglob('*'):
+                if path.is_file() and not path.is_symlink():
+                    self.assertNotIn(b'outside secret bytes', path.read_bytes(), path)
+        self.assertTrue(flushed)
+        self.assertNotIn(outside.stat().st_ino, flushed)
+        self.assertNotIn((folder / 'inside.txt').stat().st_ino, flushed)
+        self.assertFalse([path for path in synced if path.is_symlink()])
+        self.assertEqual(outside.read_bytes(), b'outside secret bytes')
+        self.assertEqual([p.name for p in folder.iterdir()], ['inside.txt'])
+
+    def test_linked_sources_folder_is_refused_before_cutover(self):
+        sources_dir = Path(settings.sources_dir)
+        folder = self.root / 'outside-sources'
+        (sources_dir / 'Corpus').rename(folder)
+        (sources_dir / 'Corpus').symlink_to(folder)
+        with self.assertRaises(ValueError) as error:
+            self.rebuild()
+        self.assertIn('is a link', str(error.exception))
+        self.assertIn("'Corpus' is a link", str(error.exception))  # #886: named relative to the sources root
+        self.assertEqual(self.cols.get('Corpus').rows, {r['id']: r for r in self.original})
+        self.assertEqual(list(self.cols.items), ['Corpus'])
+        self.assertFalse(list(recovery._root().glob('*.json')))
+        self.assertEqual([p.name for p in sources_dir.iterdir()], ['Corpus'])
+        self.assertTrue((sources_dir / 'Corpus').is_symlink())
+        self.assertEqual([p.name for p in folder.iterdir()], ['source-blob'])
+        self.assertEqual((folder / 'source-blob').read_bytes(), b'original source')
+
+    def test_linked_config_sidecar_is_refused_before_cutover(self):
+        # #881: the file branch of _copy's refusal. A linked ingest or
+        # retrieval config is never copied through into the recovery sidecars.
+        for kind in ('ingest', 'retrieval'):
+            with self.subTest(kind=kind):
+                config = Path(settings.upload_dir) / f'{kind}_configs' / 'Corpus.json'
+                outside = self.root / f'outside-{kind}.json'
+                outside.write_text(json.dumps({'collection': 'Corpus', 'secret': 'outside config bytes'}))
+                saved = config.read_bytes()
+                config.unlink()
+                config.symlink_to(outside)
+                try:
+                    with self.assertRaises(ValueError) as error:
+                        self.rebuild()
+                    self.assertIn('is a link', str(error.exception))
+                    # #886: the error names the path under UPLOAD_DIR, not only the file.
+                    self.assertIn(f"'{kind}_configs/Corpus.json' is a link", str(error.exception))
+                    self.assertNotIn(str(self.root), str(error.exception))
+                    self.assertEqual(self.cols.get('Corpus').rows, {r['id']: r for r in self.original})
+                    self.assertEqual(list(self.cols.items), ['Corpus'])
+                    self.assertFalse(list(recovery._root().glob('*.json')))
+                    self.assertEqual([p.name for p in Path(settings.sources_dir).iterdir()], ['Corpus'])
+                    for name in ('ingest_configs', 'retrieval_configs'):
+                        self.assertEqual([p.name for p in (Path(settings.upload_dir) / name).iterdir()], ['Corpus.json'])
+                    for path in recovery._root().rglob('*'):
+                        if path.is_file():
+                            self.assertNotIn(b'outside config bytes', path.read_bytes(), path)
+                    self.assertTrue(config.is_symlink())
+                    self.assertIn('outside config bytes', outside.read_text())
+                finally:
+                    config.unlink()
+                    config.write_bytes(saved)
+
+    def test_duplicate_uuid_is_a_typed_refusal(self):
+        # #890: a repeated UUID is refused with a ValueError subclass carrying
+        # the key, and the reindex snapshot recognises it by type, not wording.
+        rows = records()
+        rows.append(copy.deepcopy(rows[0]))
+        key = rows[0]['id']
+        with batch_write.ExpectedRecords() as expected, \
+                self.assertRaises(batch_write.DuplicateRecordError) as error:
+            expected.capture(rows)
+        self.assertIsInstance(error.exception, ValueError)
+        self.assertEqual(error.exception.key, key)
+        self.assertEqual(str(error.exception), f'Duplicate chunk UUID {key}')
+        with self.assertRaises(RuntimeError) as refused:
+            tuning._snapshot(rows)
+        self.assertEqual(str(refused.exception), f'Reindex received duplicate stored UUID {key}')
+        self.assertIsInstance(refused.exception.__cause__, batch_write.DuplicateRecordError)
+        self.assertFalse(list(Path(settings.upload_dir).glob('batch-verify-*')))
+
+    def test_dangling_session_link_is_refused_naming_its_path(self):
+        # #886: a gold-standard session that is a dangling link can't be read, so
+        # it counts as the collection's; the rebuild is refused before cutover and
+        # the error names the session's path under UPLOAD_DIR, never an absolute one.
+        session = Path(settings.upload_dir) / 'goldstandard_sessions' / 'gs_0123abcd.json'
+        session.unlink()
+        session.symlink_to(self.root / 'missing-session.json')
+        with self.assertRaises(ValueError) as error:
+            self.rebuild()
+        self.assertIn("Recovery source 'goldstandard_sessions/gs_0123abcd.json' is a link", str(error.exception))
+        self.assertNotIn(str(self.root), str(error.exception))
+        self.assertEqual(self.cols.get('Corpus').rows, {r['id']: r for r in self.original})
+        self.assertEqual(list(self.cols.items), ['Corpus'])
+        self.assertFalse(list(recovery._root().glob('*.json')))
+        self.assertEqual([p.name for p in Path(settings.sources_dir).iterdir()], ['Corpus'])
+        self.assertTrue(session.is_symlink())
+
+    def test_linked_package_sidecar_is_refused_naming_its_package_path(self):
+        # #886: in an import's replace-mode recovery copy the sidecars come from
+        # the extracted package, so a linked one is named relative to the
+        # package, never by an absolute path, and the original is kept.
+        outside = self.root / 'outside'
+        outside.mkdir()
+        for name in ('goldstandard', 'collection.json', 'manifest.json'):
+            with self.subTest(name=name):
+                pkg, manifest = self.package()
+                entry = pkg / name
+                moved = outside / name
+                entry.rename(moved)
+                entry.symlink_to(moved)
+                try:
+                    with patch.object(self, 'package', return_value=(pkg, manifest)):
+                        job = self.import_replace()
+                    self.assertEqual(job['status'], 'failed')
+                    self.assertIn(f"Recovery source '{name}' is a link", job['error'])
+                    self.assertNotIn(str(self.root), job['error'])
+                    self.assertEqual(self.cols.get('Corpus').rows, {r['id']: r for r in self.original})
+                    self.assertEqual(list(self.cols.items), ['Corpus'])
+                    self.assertFalse(list(recovery._root().glob('*.json')))
+                finally:
+                    entry.unlink()
+                    moved.rename(entry)
+        # A package's linked config is refused earlier, by the import's settings
+        # check; retain() itself still names it relative to the package root.
+        for kind in ('ingest', 'retrieval'):
+            with self.subTest(kind=kind):
+                pkg, _ = self.package()
+                entry = pkg / f'{kind}_config.json'
+                moved = outside / entry.name
+                entry.rename(moved)
+                entry.symlink_to(moved)
+                try:
+                    record = recovery.begin('Corpus', 'import', self.client)
+                    with self.assertRaises(ValueError) as error:
+                        recovery.retain(record, package=pkg)
+                    self.assertEqual(str(error.exception), f"Recovery source '{kind}_config.json' is a link")
+                finally:
+                    entry.unlink()
+                    moved.rename(entry)
+
+    def test_dangling_source_link_is_copied_as_a_link(self):
+        # #881: copytree(symlinks=True) keeps a dangling link entry as a link
+        # instead of failing the snapshot on a missing target.
+        missing = self.root / 'missing-target'
+        (Path(settings.sources_dir) / 'Corpus' / 'dangling').symlink_to(missing)
+        self.cols.create_failure = True
+        with self.assertRaises(importer.PackageError):
+            self.rebuild()
+        record = self.recovery_record()
+        self.assert_retained(record)
+        copied = Path(settings.sources_dir) / record['staging'] / 'dangling'
+        self.assertTrue(copied.is_symlink())
+        self.assertEqual(os.readlink(copied), str(missing))
+        self.assertFalse(missing.exists())
+
+    def test_success_discards_copied_source_links_without_touching_targets(self):
+        outside, digest = self.plant_source_link()
+        written = tuning._rebuild('Corpus', [r['properties'] for r in self.original], None, None, None)
+        self.assertEqual(written, 2)
+        self.assertFalse(list(recovery._root().glob('*.json')))
+        sources_dir = Path(settings.sources_dir)
+        self.assertEqual([p.name for p in sources_dir.iterdir()], ['Corpus'])
+        self.assertTrue((sources_dir / 'Corpus' / digest).is_symlink())
+        self.assertEqual(outside.read_bytes(), b'outside secret bytes')
+
     def package(self):
         pkg = self.root / 'package'
         pkg.mkdir(exist_ok=True)
@@ -430,7 +727,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertTrue(self.cols.exists('Corpus'))
         stale.assert_not_called()
 
-    def test_interrupted_tuning_keeps_complete_target_and_unreadable_state(self):
+    def test_interrupted_tuning_keeps_complete_target(self):
         self.cols.interrupt = True
         with self.assertRaises(KeyboardInterrupt):
             self.rebuild()
@@ -439,10 +736,6 @@ class RecoveryTests(unittest.TestCase):
         self.cols.create('Corpus', description=recovery.cutover_description(record))
         self.cols.get('Corpus').rows = copy.deepcopy(self.cols.get(record['staging']).rows)
         with patch.object(tuning.goldstandard, 'mark_stale') as stale:
-            recovery.sweep(self.client)
-            self.assertTrue(self.cols.exists('Corpus'))
-            stale.assert_not_called()
-            self.cols.get('Corpus').fault = 'read'
             recovery.sweep(self.client)
             self.assertTrue(self.cols.exists('Corpus'))
             stale.assert_not_called()
@@ -511,6 +804,388 @@ class RecoveryTests(unittest.TestCase):
             recovery.sweep(self.client)
         self.assertFalse(self.recovery_record()['cutover_pending'])
 
+    # Reviewer tests (PR #247 testing review, head 51c1706).
+    def test_interrupted_tuning_missing_target_marks_stale_and_keeps_recovery(self):
+        # A kill right after the target delete leaves no target at all.
+        self.cols.interrupt = True
+        with self.assertRaises(KeyboardInterrupt):
+            self.rebuild()
+        record = self.recovery_record()
+        self.assertTrue(record['cutover_pending'])
+        self.assertFalse(self.cols.exists('Corpus'))
+        with patch.object(tuning.goldstandard, 'mark_stale') as stale:
+            self.assertEqual(recovery.sweep(self.client), [])
+            recovery.sweep(self.client)
+        stale.assert_called_once_with('Corpus', 'interrupted tuning cutover; verified recovery retained')
+        self.assertTrue(self.cols.exists(record['staging']))
+        checked = self.recovery_record()
+        self.assertFalse(checked['cutover_pending'])
+        self.assertEqual(checked['cutover_checked'], 'stale')
+        self.assertTrue((recovery._root() / record['operation_id']).is_dir())
+
+    def test_interrupted_tuning_missing_recovery_never_flags_or_deletes(self):
+        self.cols.interrupt = True
+        with self.assertRaises(KeyboardInterrupt):
+            self.rebuild()
+        record = self.recovery_record()
+        self.cols.interrupt = False
+        self.cols.create('Corpus', description=recovery.cutover_description(record))
+        self.cols.items.pop(record['staging'])
+        with patch.object(tuning.goldstandard, 'mark_stale') as stale:
+            self.assertEqual(recovery.sweep(self.client), [])
+        stale.assert_not_called()
+        self.assertTrue(self.cols.exists('Corpus'))
+        self.assertTrue(self.recovery_record()['cutover_pending'])
+        self.assertTrue((recovery._root() / record['operation_id']).is_dir())
+
+    def test_invalid_cutover_pending_records_never_authorize_cleanup(self):
+        for operation, value in (('tune', 'yes'), ('tune', 1), ('import', True)):
+            with self.subTest(operation=operation, value=value):
+                record = recovery.begin('Corpus', operation, self.client)
+                self.cols.create(record['staging'])
+                path = recovery._root() / (record['operation_id'] + '.json')
+                path.write_text(json.dumps({**record, 'cutover_pending': value}))
+                self.assertEqual(recovery.sweep(self.client), [])
+                self.assertTrue(path.exists())
+                self.assertTrue(self.cols.exists(record['staging']))
+                path.unlink()
+
+    def test_successful_tuning_tags_target_and_leaves_no_pending_record(self):
+        tuning._rebuild('Corpus', [r['properties'] for r in self.original], None, None, None)
+        self.assertTrue(self.cols.get('Corpus').description.startswith('rag-tune:'))
+        self.assertFalse(list(recovery._root().glob('*.json')))
+        with patch.object(tuning.goldstandard, 'mark_stale') as stale:
+            recovery.sweep(self.client)
+        stale.assert_not_called()
+
+    # A handled failure after cutover records its own decision (#263).
+    def test_handled_failure_after_cutover_records_the_decision(self):
+        self.cols.final_fault = 'reject'
+        with patch.object(tuning.goldstandard, 'mark_stale') as stale:
+            with self.assertRaises(importer.PackageError) as error:
+                self.rebuild()
+            stale.assert_called_once()
+            record = self.recovery_record()
+            self.assertEqual(error.exception.detail['recovered_as'], record['staging'])
+            self.assertFalse(record['cutover_pending'])
+            self.assertEqual(record['cutover_checked'], 'stale')
+            recovery.sweep(self.client)
+            recovery.sweep(self.client)
+            stale.assert_called_once()
+        self.assertTrue(self.cols.exists(record['staging']))
+
+    def test_failed_post_cutover_marking_leaves_the_check_for_startup(self):
+        self.cols.final_fault = 'reject'
+        with patch.object(tuning.goldstandard, 'mark_stale', side_effect=OSError('session store unavailable')), \
+                patch.object(tuning, '_log'), self.assertRaises(importer.PackageError):
+            self.rebuild()
+        self.assertTrue(self.recovery_record()['cutover_pending'])
+        with patch.object(tuning.goldstandard, 'mark_stale') as stale:
+            recovery.sweep(self.client)
+            recovery.sweep(self.client)
+        stale.assert_called_once_with('Corpus', 'interrupted tuning final write; verified recovery retained')
+        self.assertEqual(self.recovery_record()['cutover_checked'], 'stale')
+
+    # Reviewer tests (PR #879 testing review, head 8233a39).
+    def test_failed_decision_write_after_handled_failure_leaves_the_check_for_startup(self):
+        # #263: a failed decision write is logged, the job error is unchanged,
+        # and the check stays pending for startup, as after a hard kill.
+        self.cols.final_fault = 'reject'
+        with patch.object(tuning.goldstandard, 'mark_stale') as stale, \
+                patch.object(recovery, 'finish_cutover_check', side_effect=OSError('disk full')), \
+                patch.object(tuning, '_log') as log, \
+                self.assertRaises(importer.PackageError) as error:
+            self.rebuild()
+        stale.assert_called_once()
+        record = self.recovery_record()
+        self.assertEqual(error.exception.code, 'TUNE_FAILED')
+        self.assertEqual(error.exception.detail['recovered_as'], record['staging'])
+        self.assertTrue(record['cutover_pending'])
+        self.assertTrue(any('cutover decision' in str(c.args[0]) for c in log.exception.call_args_list),
+                        log.exception.call_args_list)
+        with patch.object(tuning.goldstandard, 'mark_stale') as stale:
+            recovery.sweep(self.client)
+            recovery.sweep(self.client)
+        stale.assert_called_once_with('Corpus', 'interrupted tuning final write; verified recovery retained')
+        self.assertEqual(self.recovery_record()['cutover_checked'], 'stale')
+
+    def test_handled_reindex_failure_records_the_decision_only_when_history_is_marked(self):
+        # #263 on the records (reindex) path: a failure after cutover whose
+        # preservation can't be verified marks history and records 'stale'; one
+        # whose target verifies as intact marks nothing and keeps no record.
+        records_ = [{'id': r['id'], 'vector': r['vector'], 'properties': r['properties']} for r in self.original]
+        for intact in (False, True):
+            with self.subTest(intact=intact):
+                for path in recovery._root().glob('*.json'):
+                    path.unlink()
+                self.cols.items = {'Corpus': self.cols.get('Corpus')}
+                def write(name, recs):
+                    if name == 'Corpus':
+                        raise RuntimeError('final write failed')
+                verified = []
+                def verify(name, recs):
+                    verified.append(name)
+                    if len(verified) > 1 and not intact:
+                        raise RuntimeError('readback changed')
+                with patch.object(wc, '_validate_reindex_vectorizer_sync'), \
+                        patch.object(tuning, '_write_records', side_effect=write), \
+                        patch.object(tuning, '_verify_records', side_effect=verify), \
+                        patch.object(tuning.goldstandard, 'mark_stale') as stale, \
+                        self.assertRaises(Exception):
+                    tuning._rebuild('Corpus', [], None, None, None, records=records_)
+                self.assertEqual(verified, ['Corpus', 'Corpus'])
+                paths = list(recovery._root().glob('*.json'))
+                if intact:
+                    stale.assert_not_called()
+                    self.assertEqual(paths, [])
+                else:
+                    stale.assert_called_once_with('Corpus', 'reindex replacement failed after cutover began; exact record preservation was not verified')
+                    record = self.recovery_record()
+                    self.assertFalse(record['cutover_pending'])
+                    self.assertEqual(record['cutover_checked'], 'stale')
+                    with patch.object(tuning.goldstandard, 'mark_stale') as again:
+                        recovery.sweep(self.client)
+                    again.assert_not_called()
+                    recovery.discard(record, self.client)
+
+    # #870: a cancelled tuning job ends, and after cutover reports what a failure does.
+    CANCELLED = 'CancelledError: the tuning job was cancelled before it finished'
+    STALE_AFTER_CUTOVER = 'collection replacement failed after cutover began; retained pairs require historical review'
+
+    def run_tune(self, job_id, operation, params):
+        tuning._jobs[job_id] = {'job_id': job_id, 'status': 'queued', 'collection': 'Corpus',
+                                'operation': operation, 'chunks_total': 0, 'chunks_written': 0,
+                                'notes': [], 'error': None, 'error_code': None, 'error_detail': None}
+        # As start_tune_job admits it: the delete registration and the one-tune slot.
+        collection_writes.register_job('Corpus', 'tune', job_id)
+        self.addCleanup(collection_writes.end_job, 'tune', job_id)
+        tuning._active.add('Corpus')
+        self.addCleanup(tuning._active.discard, 'Corpus')
+        with self.assertRaises(asyncio.CancelledError):
+            tuning._run(job_id, 'Corpus', operation, params)
+        self.assertNotIn(('tune', job_id), collection_writes.active_jobs('Corpus'))
+        self.assertNotIn('Corpus', tuning._active)
+        return tuning._jobs[job_id]
+
+    def test_cancellation_before_cutover_fails_the_job_and_leaves_the_original(self):
+        before = copy.deepcopy(self.cols.get('Corpus').rows)
+        with patch.object(wc, '_insert_chunks_sync', side_effect=asyncio.CancelledError()), \
+                patch.object(tuning.goldstandard, 'mark_stale') as stale, patch.object(tuning, '_log'):
+            job = self.run_tune('cancel-early', 'reembed', {})
+        self.assertEqual(job['status'], 'failed')
+        self.assertEqual(job['error_code'], 'TUNE_FAILED')
+        self.assertEqual(job['error'], self.CANCELLED + '.')
+        self.assertIsNone(job['error_detail'])
+        self.assertEqual(self.cols.get('Corpus').rows, before)
+        self.assertEqual(list(self.cols.items), ['Corpus'])
+        self.assertFalse(list(recovery._root().glob('*.json')))
+        stale.assert_not_called()
+
+    def test_cancellation_after_cutover_reports_the_retained_copy(self):
+        self.cols.final_fault = 'cancel'
+        with patch.object(tuning.goldstandard, 'mark_stale', return_value=0) as stale, \
+                patch.object(tuning, '_log'):
+            job = self.run_tune('cancel-late', 'reembed', {})
+        record = self.recovery_record()
+        self.assertEqual(job['status'], 'failed')
+        self.assertEqual(job['error_code'], 'TUNE_FAILED')
+        self.assertEqual(job['error'], f"{self.CANCELLED}. Verified data is retained as '{record['staging']}'.")
+        self.assertEqual(job['error_detail']['recovered_as'], record['staging'])
+        self.assertEqual(job['error_detail']['sidecar_snapshots'], recovery.sidecar_reference(record))
+        # The re-embed's own marking runs before replacement; the failure path's after it.
+        self.assertEqual([c for c in stale.call_args_list if c.args[1] == self.STALE_AFTER_CUTOVER],
+                         [call('Corpus', self.STALE_AFTER_CUTOVER)])
+        self.assertEqual(stale.call_count, 2)
+        self.assertFalse(record['cutover_pending'])
+        self.assertEqual(record['cutover_checked'], 'stale')
+        self.assert_retained(record)
+
+    def test_cancellation_after_reindex_cutover_marks_stale_and_reports_the_copy(self):
+        records_ = [{'id': r['id'], 'vector': r['vector'], 'properties': r['properties']} for r in self.original]
+        def write(name, recs):
+            if name == 'Corpus':
+                raise asyncio.CancelledError()
+        verified = []
+        def verify(name, recs):
+            verified.append(name)
+            if len(verified) > 1:
+                raise RuntimeError('readback changed')
+        seen = []
+        with patch.object(wc, '_validate_reindex_vectorizer_sync'), \
+                patch.object(tuning, '_write_records', side_effect=write), \
+                patch.object(tuning, '_verify_records', side_effect=verify), \
+                patch.object(tuning.goldstandard, 'mark_stale') as stale, \
+                self.assertRaises(asyncio.CancelledError):
+            tuning._rebuild('Corpus', [], None, None, None, records=records_, cancelled=seen.append)
+        stale.assert_called_once_with('Corpus', 'reindex replacement failed after cutover began; exact record preservation was not verified')
+        record = self.recovery_record()
+        self.assertFalse(record['cutover_pending'])
+        self.assertEqual(record['cutover_checked'], 'stale')
+        self.assertEqual(len(seen), 1)
+        self.assertIsInstance(seen[0], importer.PackageError)
+        self.assertEqual(seen[0].code, 'TUNE_FAILED')
+        self.assertEqual(seen[0].detail['recovered_as'], record['staging'])
+        self.assertTrue(seen[0].message.startswith(self.CANCELLED + '. '), seen[0].message)
+        self.assertTrue(self.cols.exists(record['staging']))
+
+    # ── reviewer-added (#870): the windows between retain and cutover, and before the rebuild ──
+
+    def test_cancellation_while_marking_stale_leaves_the_original_and_says_so(self):
+        before = copy.deepcopy(self.cols.get('Corpus').rows)
+        with patch.object(tuning.goldstandard, 'mark_stale', side_effect=asyncio.CancelledError()) as stale, \
+                patch.object(tuning, '_log'):
+            job = self.run_tune('cancel-marking', 'reembed', {})
+        self.assertEqual(job['status'], 'failed')
+        self.assertEqual(job['error_code'], 'TUNE_FAILED')
+        self.assertEqual(job['error'], f"{self.CANCELLED}. Gold-standard sessions could not be marked stale "
+                                       "before replacement, so the original collection is unchanged.")
+        self.assertIsNone(job['error_detail'])
+        stale.assert_called_once()
+        self.assertEqual(self.cols.get('Corpus').rows, before)
+        self.assertEqual(list(self.cols.items), ['Corpus'])
+        self.assertEqual(list(recovery._root().iterdir()), [])
+
+    def test_cancellation_at_the_cutover_record_leaves_the_original_and_says_so(self):
+        before = copy.deepcopy(self.cols.get('Corpus').rows)
+        with patch.object(recovery, 'begin_cutover', side_effect=asyncio.CancelledError()), \
+                patch.object(tuning.goldstandard, 'mark_stale', return_value=0), patch.object(tuning, '_log'):
+            job = self.run_tune('cancel-record', 'reembed', {})
+        self.assertEqual(job['status'], 'failed')
+        self.assertEqual(job['error_code'], 'TUNE_FAILED')
+        self.assertEqual(job['error'], f"{self.CANCELLED}. The cutover record could not be written, so the "
+                                       "original collection is unchanged. Gold-standard sessions were already marked stale.")
+        self.assertIsNone(job['error_detail'])
+        self.assertEqual(self.cols.get('Corpus').rows, before)
+        self.assertEqual(list(self.cols.items), ['Corpus'])
+        self.assertEqual(list(recovery._root().iterdir()), [])
+
+    def test_cancellation_before_the_rebuild_fails_the_job(self):
+        before = copy.deepcopy(self.cols.get('Corpus').rows)
+        with patch.object(tuning, '_existing_chunks', side_effect=asyncio.CancelledError()), \
+                patch.object(tuning, '_rebuild') as rebuild, \
+                patch.object(tuning.goldstandard, 'mark_stale') as stale, patch.object(tuning, '_log'):
+            job = self.run_tune('cancel-read', 'reembed', {})
+        self.assertEqual((job['status'], job['error_code'], job['error']), ('failed', 'TUNE_FAILED', self.CANCELLED + '.'))
+        rebuild.assert_not_called()
+        stale.assert_not_called()
+        self.assertEqual(self.cols.get('Corpus').rows, before)
+        self.assertEqual(list(self.cols.items), ['Corpus'])
+
+    def test_a_failure_still_chains_its_cause(self):
+        # The refactor builds the PackageError first; an Exception still raises it `from` its cause.
+        cause = RuntimeError('session store unavailable')
+        def fail_marking():
+            raise cause
+        seen = []
+        with self.assertRaises(importer.PackageError) as error:
+            tuning._rebuild('Corpus', [r['properties'] for r in self.original], None, None, None,
+                            before_replace=fail_marking, cancelled=seen.append)
+        self.assertIs(error.exception.__cause__, cause)
+        self.assertEqual(seen, [])
+
+    # #871: a cancelled import ends failed, and cleans up or reports as a failure does.
+    CANCELLED_IMPORT = ('CancelledError: the import was cancelled before it finished. '
+                        'Start the import again.')
+
+    def cancelled_import(self, on_conflict, *changes, check=None):
+        """Runs importer._run on the fixture package until a cancellation ends it.
+        Checks the cancellation propagates and no claim or registration is left;
+        returns the job record."""
+        pkg, manifest = self.package()
+        importer._jobs['cancel'] = {'job_id': 'cancel', 'status': 'queued', 'chunks_written': 0,
+                                    'error': None, 'error_code': None, 'error_detail': None}
+        with ExitStack() as stack:
+            for change in (patch.object(importer.packager, 'open_package', return_value=(pkg, manifest)),
+                           patch.object(importer.packager, 'verify_digests'),
+                           patch.object(importer, '_check_embedding', side_effect=check),
+                           patch.object(importer, '_ensure_models', return_value=[]), *changes):
+                stack.enter_context(change)
+            with self.assertRaises(asyncio.CancelledError):
+                importer._run('cancel', 'fixture.tar.gz', on_conflict)
+        self.assertEqual(importer._targets, {})
+        self.assertEqual(collection_writes._active_jobs, {})
+        return importer._jobs['cancel']
+
+    def renamed_target(self):
+        return next(name for name in self.cols.items if name.startswith('Corpus_imported_'))
+
+    def test_import_cancelled_before_the_target_claim_fails_and_claims_nothing(self):
+        before = copy.deepcopy(self.cols.get('Corpus').rows)
+        with patch.object(importer, '_claim_target') as claim:
+            job = self.cancelled_import('rename', check=asyncio.CancelledError())
+        claim.assert_not_called()
+        self.assertEqual((job['status'], job['error_code'], job['error'], job['error_detail']),
+                         ('failed', 'IMPORT_FAILED', self.CANCELLED_IMPORT, None))
+        self.assertEqual(list(self.cols.items), ['Corpus'])
+        self.assertEqual(self.cols.get('Corpus').rows, before)
+        self.assertEqual(list(importer._markers_dir().iterdir()), [])
+        self.assertFalse(list(recovery._root().glob('*.json')))
+
+    def test_import_cancelled_while_building_a_new_target_removes_it(self):
+        before = copy.deepcopy(self.cols.get('Corpus').rows)
+        self.cols.staging_fault = 'cancel'       # any collection but Corpus: the new target
+        job = self.cancelled_import('rename')
+        self.assertEqual((job['status'], job['error_code'], job['error'], job['error_detail']),
+                         ('failed', 'IMPORT_FAILED', self.CANCELLED_IMPORT, None))
+        self.assertEqual(len([n for n in self.cols.deleted if n.startswith('Corpus_imported_')]), 1)
+        self.assertEqual(list(self.cols.items), ['Corpus'])
+        self.assertEqual(self.cols.get('Corpus').rows, before)
+        self.assertEqual(list(importer._markers_dir().iterdir()), [])
+
+    def test_import_cancelled_with_a_failed_cleanup_keeps_the_marker_for_startup(self):
+        self.cols.staging_fault = 'cancel'
+        actual_delete = self.cols.delete
+        def fail_partial_delete(name):
+            if '_imported_' in name:
+                raise OSError('partial target cleanup unavailable')
+            return actual_delete(name)
+        job = self.cancelled_import('rename', patch.object(self.cols, 'delete', side_effect=fail_partial_delete))
+        target = self.renamed_target()
+        self.assertEqual((job['status'], job['error_code'], job['error']),
+                         ('failed', 'IMPORT_FAILED', self.CANCELLED_IMPORT))
+        self.assertEqual(job['error_detail'], {'collection': target, 'cleanup_pending': True})
+        self.assertTrue(importer._marker_path(target).exists())
+        self.assertEqual(len(importer.sweep_interrupted_imports()), 1)
+        self.assertFalse(self.cols.exists(target))
+        self.assertFalse(importer._marker_path(target).exists())
+        self.assertTrue(self.cols.exists('Corpus'))
+
+    def test_import_cancelled_when_weaviate_cannot_confirm_the_removal_keeps_the_marker(self):
+        # The partial target's delete succeeds, but Weaviate then can't answer
+        # whether it is gone: exists_fail_closed counts it as still there (#871).
+        self.cols.staging_fault = 'cancel'
+        actual_exists = wc._collection_exists_sync
+        def unanswered(name):
+            if '_imported_' in name and name in self.cols.deleted:
+                raise OSError('weaviate unavailable')
+            return actual_exists(name)
+        job = self.cancelled_import('rename', patch.object(wc, '_collection_exists_sync', side_effect=unanswered))
+        target = next(n for n in self.cols.deleted if n.startswith('Corpus_imported_'))
+        self.assertEqual((job['status'], job['error_code'], job['error']),
+                         ('failed', 'IMPORT_FAILED', self.CANCELLED_IMPORT))
+        self.assertEqual(job['error_detail'], {'collection': target, 'cleanup_pending': True})
+        self.assertFalse(self.cols.exists(target))
+        self.assertTrue(importer._marker_path(target).exists())
+        # Startup, with Weaviate answering again, finds it gone and retires the marker.
+        self.assertEqual(importer.sweep_interrupted_imports(), [])
+        self.assertFalse(importer._marker_path(target).exists())
+        self.assertTrue(self.cols.exists('Corpus'))
+
+    def test_import_cancelled_after_the_replace_reports_the_retained_copy(self):
+        self.cols.final_fault = 'cancel'          # the build of Corpus after the replace's delete
+        job = self.cancelled_import('replace')
+        record = self.recovery_record()
+        self.assertEqual((job['status'], job['error_code']), ('failed', 'IMPORT_FAILED'))
+        self.assertEqual(job['error'], self.CANCELLED_IMPORT +
+                         f" The imported data is available as '{record['staging']}'.")
+        self.assertEqual(job['error_detail'], {'recovered_as': record['staging'],
+                                               'sidecar_snapshots': recovery.sidecar_reference(record)})
+        self.assertFalse(self.cols.exists('Corpus'))
+        self.assertEqual(list(importer._markers_dir().iterdir()), [])
+        self.assertEqual(self.cols.get(record['staging']).rows, {r['id']: r for r in self.original})
+        self.assert_retained(record)
+        recovery.discard(record, self.client)
+
     def test_import_replace_note_counts_canonical_and_alias_sessions(self):
         seen = []
         def sessions(name):
@@ -577,6 +1252,26 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse((directory / digest).exists())
         sources.store(recovered, 'future.txt', future)
         self.assertEqual((directory / digest).read_bytes(), future)
+
+    def test_failed_replace_recovery_of_indexless_package_retains_no_sources(self):
+        from services import sources
+        pkg, manifest = self.package()
+        (pkg / 'sources' / 'index.json').unlink()
+        self.cols.create_failure = True
+        with patch.object(self, 'package', return_value=(pkg, manifest)):
+            job = self.import_replace()
+        self.assertEqual(job['status'], 'failed')
+        record = self.recovery_record()
+        recovered = job['error_detail']['recovered_as']
+        self.assertEqual(recovered, record['staging'])
+        self.assertFalse(sources.collection_dir(recovered).exists(),
+                         'an indexless package must leave no retained sources in the recovery copy')
+        before = copy.deepcopy(self.cols.get(recovered).rows)
+        recovery.sweep(self.client)
+        self.assertEqual(self.cols.get(recovered).rows, before)
+        self.assertEqual(len(before), len(self.original))
+        recovery.discard(record, self.client)
+        self.assertFalse(list(recovery._root().glob('*.json')))
 
     def test_replace_restart_after_target_delete_preserves_staging(self):
         self.cols.interrupt = True
@@ -962,6 +1657,28 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(list(self.cols.items), ['Corpus'])
         self.assertEqual(list(recovery._root().iterdir()), [])
 
+    def test_cutover_record_failure_is_reported_as_such(self):
+        # #263: the marking ran (or wasn't needed); only the cutover record failed.
+        for marking in (True, False):
+            with self.subTest(marking=marking):
+                calls = []
+                before = copy.deepcopy(self.cols.get('Corpus').rows)
+                with patch.object(recovery, 'begin_cutover', side_effect=OSError('disk full')), \
+                        self.assertRaises(importer.PackageError) as error:
+                    tuning._rebuild('Corpus', [r['properties'] for r in self.original], None, None, None,
+                                    before_replace=(lambda: calls.append('marked')) if marking else None)
+                message = error.exception.message
+                self.assertEqual(error.exception.code, 'TUNE_FAILED')
+                self.assertIn('cutover record could not be written', message)
+                self.assertIn('original collection is unchanged', message)
+                self.assertNotIn('could not be marked stale', message)
+                self.assertEqual('already marked stale' in message, marking)
+                self.assertEqual(calls, ['marked'] if marking else [])
+                self.assertNotIn('recovered_as', error.exception.detail or {})
+                self.assertEqual(self.cols.get('Corpus').rows, before)
+                self.assertEqual(list(self.cols.items), ['Corpus'])
+                self.assertEqual(list(recovery._root().iterdir()), [])
+
     # ── reviewer-added (#126 item 1, 7) ──
 
     def test_every_import_mode_binds_its_target_to_the_marker_instance(self):
@@ -1151,6 +1868,7 @@ class SourceCoverageTests(unittest.TestCase):
                         self.assertEqual(job["status"], "failed")
                         self.assertEqual(job["error_code"], "SOURCES_REQUIRED")
                         self.assertEqual(job["error_detail"]["uncovered_source_files"], expected)
+                        self.assertEqual(job["error_detail"]["uncovered_source_files_omitted"], 0)
                         parse.assert_not_called()
                         self.assertEqual(cols.get("Corpus").rows, {r["id"]: r for r in original})
                         self.assertEqual(cols.deleted, [])
@@ -1234,6 +1952,25 @@ class SourceCoverageTests(unittest.TestCase):
                 self.assertEqual(response.can_rechunk, can_rechunk)
                 self.assertEqual(response.note, note)
                 self.assertEqual(response.fidelity, "with-sources" if retained else "chunks-only")
+
+    def test_tune_options_report_a_linked_original_as_typed_error(self):
+        # can_rechunk reads every blob path, so a retained original that is a
+        # link is the index-invalid 409, not a 500 and not can_rechunk: true.
+        from routers import tuning as tuning_router
+        from services import sources
+        with tempfile.TemporaryDirectory() as tmp:
+            cols = Collections()
+            self.corpus(cols, [("a.txt", 0)])
+            with patch.object(settings, "sources_dir", str(Path(tmp)/"sources")), patch.object(wc, "get_client", return_value=SimpleNamespace(collections=cols)), patch.object(tuning_router.wc, "collection_exists", new_callable=AsyncMock, return_value=True):
+                digest = sources.store("Corpus", "a.txt", b"v1")
+                blob = sources.collection_dir("Corpus") / digest
+                target = Path(tmp) / "outside.txt"
+                target.write_bytes(b"v1")
+                blob.unlink()
+                blob.symlink_to(target)
+                response = asyncio.run(tuning_router.tune_options("Corpus"))
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(json.loads(response.body)["error"]["code"], "SOURCE_INDEX_INVALID")
 
 
 if __name__ == '__main__':

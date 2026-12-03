@@ -175,6 +175,29 @@ def lan_config(checkout, exports, port='8081'):
     return config
 
 
+def external_config(checkout, exports, port='8081'):
+    """passing_config as stack.sh --external-ollama resolves it (#673): no ollama
+    service, the ollama-relay (#966) as Compose renders it (the alias `ollama`,
+    extra_hosts host.docker.internal=host-gateway, its read-only template), the
+    api waiting for weaviate and the relay and mounting no model store, and no
+    extra_hosts on api or weaviate."""
+    config = passing_config(checkout, exports, port)
+    services = config['services']
+    del services['ollama']
+    services['api']['depends_on'] = {'ollama-relay': {'condition': 'service_started', 'required': True},
+                                     'weaviate': {'condition': 'service_healthy', 'required': True}}
+    services['api']['volumes'] = [m for m in services['api']['volumes'] if m['target'] != '/ollama']
+    services['ollama-relay'] = {
+        'image': 'nginx:1.29-alpine', 'command': None, 'entrypoint': None,
+        'environment': {'OLLAMA_RELAY_PORT': '11434'},
+        'extra_hosts': ['host.docker.internal=host-gateway'],
+        'networks': {'rag-internal': {'aliases': ['ollama']}},
+        'volumes': [{'type': 'bind', 'source': str(checkout) + '/proxy/ollama-relay.conf.template',
+                     'target': '/etc/nginx/templates/default.conf.template', 'read_only': True, 'bind': {}}]}
+    del config['volumes']['ollama_models']
+    return config
+
+
 class Sandbox:
     """Scratch TMPDIR, lock path and stubbed docker/curl for one test."""
 
@@ -405,13 +428,13 @@ class LiveGuardTests(unittest.TestCase):
         self.assertEqual(self.box.calls(), [], 'no docker or curl call may come before the refusal')
 
     def test_live_project_is_refused(self):
-        for script in ('all.sh', '02_ingest.sh'):
+        for script in ('all.sh', '02_ingest.sh', '25_weaviate_upgrade.sh', '26_external_ollama.sh'):
             with self.subTest(script=script):
                 self.assert_refused(self.box.run(['bash', str(VERIFY / script)],
                                                  COMPOSE_PROJECT_NAME='rag-docker', RAG_API='http://localhost:9/api'))
 
     def test_live_port_is_refused(self):
-        for script in ('all.sh', '02_ingest.sh'):
+        for script in ('all.sh', '02_ingest.sh', '25_weaviate_upgrade.sh', '26_external_ollama.sh'):
             with self.subTest(script=script):
                 self.assert_refused(self.box.run(['bash', str(VERIFY / script)],
                                                  COMPOSE_PROJECT_NAME='rag-verify', RAG_API='http://localhost:8080/api'))
@@ -597,6 +620,49 @@ class ApiPathsFirstStartTests(unittest.TestCase):
         self.assertEqual(removed[0][removed[0].index('-p') + 1], 'rag-verify')
 
 
+class WeaviateUpgradeGateTests(unittest.TestCase):
+    """#805: suite 25 is skipped under RAG_SKIP_SLOW=1 and refused off the verify project,
+    in both cases before any Docker call, run with Docker and curl stubbed."""
+
+    BOTH = '/c/docker-compose.yml:/h/docker-compose.verify.yml'
+
+    def run_suite(self, **env):
+        box = Sandbox(self)
+        setup = box.root / 'auth_setup.py'
+        (box.root / 'auth').mkdir()
+        setup.write_text('import json, os, sys\n'
+                         'open(os.environ["STUB_LOG"], "a").write(json.dumps(["auth_setup"] + sys.argv[1:]) + "\\n")\n'
+                         'if sys.argv[1] == "login": open(sys.argv[3], "w").close()\n')
+        result = box.run(['bash', str(VERIFY / '25_weaviate_upgrade.sh')], STUB_CURL_CODE='200',
+                         RAG_API='http://localhost:9/api', RAG_AUTH_SETUP=str(setup),
+                         RAG_AUTH_DIR=str(box.root / 'auth'), **env)
+        docker = [call for call in box.calls() if call[:1] == ['docker']]
+        return result, docker
+
+    def test_skipped_in_a_skip_slow_run(self):
+        result, docker = self.run_suite(RAG_SKIP_SLOW='1', COMPOSE_PROJECT_NAME='rag-verify',
+                                        COMPOSE_FILE=self.BOTH)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r'SKIP\s+the Weaviate upgrade path[^\n]*full runs only')
+        self.assertEqual(docker, [])
+
+    def test_another_project_is_refused(self):
+        result, docker = self.run_suite(RAG_SKIP_SLOW='0', COMPOSE_PROJECT_NAME='my-rag',
+                                        COMPOSE_FILE=self.BOTH)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertRegex(result.stdout, r'FAIL\s+the Weaviate upgrade path runs only on the verify project'
+                                        r'[^\n]*rag-verify')
+        self.assertEqual(docker, [])
+
+    def test_verify_project_without_the_overlay_is_refused(self):
+        result, docker = self.run_suite(RAG_SKIP_SLOW='0', COMPOSE_PROJECT_NAME='rag-verify',
+                                        COMPOSE_FILE='/c/docker-compose.yml')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertRegex(result.stdout, r'FAIL\s+the Weaviate upgrade path runs only on the verify project'
+                                        r'[^\n]*docker-compose\.verify\.yml')
+        self.assertEqual(docker, [])
+
+
 # Weaviate's measured cold start on a copy of real data, rounded up to 30s (#130).
 WEAVIATE_START_PERIOD_S = 180
 # The restart check's default limit: the start period plus 60s (#130).
@@ -695,6 +761,169 @@ class RestartTimingTests(unittest.TestCase):
                 self.assertIn(text, result.stdout)
 
 
+class ExternalOllamaGuardTests(ConfigGuardTests):
+    """#673, #966: in external-Ollama mode the guard allows extra_hosts and a
+    network alias only on the ollama-relay, exactly as the overlay sets them,
+    none on api and weaviate, and no ollama service."""
+
+    def guard_external(self, config, port='8081'):
+        path = self.dir / 'config.json'
+        path.write_text(json.dumps(config))
+        return subprocess.run(['python3', '-c', self.block, str(self.checkout), str(self.exports), port, str(path),
+                               str(self.checkout), 'external-ollama'], capture_output=True, text=True)
+
+    def test_the_external_configuration_passes_only_in_its_mode(self):
+        for hosts in (['host.docker.internal=host-gateway'], ['host.docker.internal:host-gateway'],
+                      {'host.docker.internal': 'host-gateway'}):
+            with self.subTest(hosts=hosts):
+                config = external_config(self.checkout, self.exports)
+                config['services']['ollama-relay']['extra_hosts'] = hosts
+                result = self.guard_external(config)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for image in ('docker.io/library/nginx:1.29-alpine', 'nginx:1.29-alpine'):
+            with self.subTest(image=image):
+                config = external_config(self.checkout, self.exports)
+                config['services']['ollama-relay']['image'] = image
+                result = self.guard_external(config)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = self.guard(external_config(self.checkout, self.exports))
+        self.assertEqual(result.returncode, 2, 'the default mode must refuse the relay\'s extra_hosts and alias')
+        self.assertIn("(h) service 'ollama-relay' uses keys not allowed: extra_hosts", result.stdout)
+        self.assertIn("(j) service 'ollama-relay' sets options on network 'rag-internal'", result.stdout)
+
+    def test_its_adverse_variants_are_refused(self):
+        def mutate(change):
+            config = external_config(self.checkout, self.exports)
+            change(config)
+            return config
+        S = lambda c: c['services']
+        R = lambda c: c['services']['ollama-relay']
+        variants = [
+            ('k', 'the old extra_hosts on the api', mutate(lambda c: S(c)['api'].update(extra_hosts=['ollama=host-gateway']))),
+            ('k', 'the old extra_hosts on weaviate', mutate(lambda c: S(c)['weaviate'].update(extra_hosts=['ollama=host-gateway']))),
+            ('h', 'extra_hosts on the api', mutate(lambda c: S(c)['api'].update(extra_hosts=['ollama=host-gateway']))),
+            ('k', 'the relay at another address', mutate(lambda c: R(c).update(extra_hosts=['host.docker.internal=192.168.1.5']))),
+            ('k', 'the relay naming the live stack', mutate(lambda c: R(c).update(extra_hosts=['rag-docker-api-1=host-gateway']))),
+            ('k', 'the relay with a second entry', mutate(lambda c: R(c).update(
+                extra_hosts=['host.docker.internal=host-gateway', 'x=host-gateway']))),
+            ('k', 'the relay with a mapping of another name', mutate(lambda c: R(c).update(extra_hosts={'other': 'host-gateway'}))),
+            ('k', 'the relay with no extra_hosts', mutate(lambda c: R(c).pop('extra_hosts'))),
+            ('k', 'the relay on another image', mutate(lambda c: R(c).update(image='nginx:latest'))),
+            ('k', 'the relay on the live image', mutate(lambda c: R(c).update(image='rag-docker-api:latest'))),
+            ('k', 'the relay under another alias', mutate(lambda c: R(c).update(networks={'rag-internal': {'aliases': ['weaviate']}}))),
+            ('k', 'the relay with a second alias', mutate(lambda c: R(c).update(
+                networks={'rag-internal': {'aliases': ['ollama', 'api']}}))),
+            ('j', 'the relay with other network options', mutate(lambda c: R(c).update(
+                networks={'rag-internal': {'aliases': ['ollama'], 'ipv4_address': '172.30.0.9'}}))),
+            ('k', 'the relay without its alias', mutate(lambda c: R(c).update(networks={'rag-internal': None}))),
+            ('j', 'the alias on another service', mutate(lambda c: S(c)['api'].update(
+                networks={'rag-internal': {'aliases': ['ollama']}}))),
+            ('c', 'a published relay port', mutate(lambda c: R(c).update(
+                ports=[{'host_ip': '127.0.0.1', 'target': 11434, 'published': '11434', 'protocol': 'tcp'}]))),
+            ('d', 'a read-write relay bind', mutate(lambda c: R(c)['volumes'][0].update(read_only=False))),
+            ('h', 'network_mode on the relay', mutate(lambda c: R(c).update(network_mode='host'))),
+            ('h', 'extra_hosts on the ui', mutate(lambda c: S(c)['ui'].update(extra_hosts=['ollama=host-gateway']))),
+            ('h', 'extra_hosts on the proxy', mutate(lambda c: S(c)['proxy'].update(extra_hosts=['ollama=host-gateway']))),
+            ('h', 'network_mode host', mutate(lambda c: S(c)['api'].update(network_mode='host'))),
+            ('k', 'the ollama service still there', mutate(lambda c: S(c).update(
+                ollama=passing_config(self.checkout, self.exports)['services']['ollama']))),
+            ('c', 'a published Ollama port', mutate(lambda c: S(c)['weaviate'].update(
+                ports=[{'host_ip': '127.0.0.1', 'target': 11434, 'published': '11434', 'protocol': 'tcp'}]))),
+        ]
+        for rule, name, config in variants:
+            with self.subTest(rule=rule, variant=name):
+                result = self.guard_external(config)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn('({})'.format(rule), result.stdout + result.stderr)
+
+
+class RegenerationRetryTests(unittest.TestCase):
+    """RD-260: suite 04's regeneration retry, run on the host with curl scripted.
+
+    Only 502 PAIR_GENERATION_FAILED is tried again, 3 attempts at most (#483),
+    and a pass after a retry says so in the log.
+    """
+
+    FAILED = (502, '{"error":{"code":"PAIR_GENERATION_FAILED"}}')
+    OK = (200, '{"pair_id":"p_1","question":"q"}')
+
+    def run_helper(self, answers):
+        box = Sandbox(self)
+        script = box.root / 'answers'
+        script.write_text(''.join(f'{code}\t{body}\n' for code, body in answers))
+        calls = box.root / 'calls'
+        answer = box.root / 'answer.json'
+        stubs = textwrap.dedent(r"""
+            _rag_require_lock_owner() { echo lock >> "$CALLS"; }
+            curl() {
+              local out="" prev="" a line
+              for a in "$@"; do [ "$prev" = -o ] && out="$a"; prev="$a"; done
+              printf 'curl' >> "$CALLS"; printf '\x1f%s' "$@" >> "$CALLS"; echo >> "$CALLS"
+              line=$(sed -n "$(grep -c '^curl' "$CALLS")p" "$ANSWERS")
+              printf '%s' "${line#*$'\t'}" > "$out"
+              printf '%s' "${line%%$'\t'*}"
+            }
+        """)
+        result = box.run(['bash', '-c', f'. "{VERIFY}/lib.sh"\n{stubs}\n'
+                          'regeneration_retry_check regen gs_1 p_1 "$ANSWER"; echo "PASS=$PASS FAIL=$FAIL"'],
+                         RAG_API='http://localhost:9/api', CALLS=str(calls), ANSWERS=str(script),
+                         ANSWER=str(answer))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = calls.read_text().splitlines() if calls.exists() else []
+        requests = [line.split('\x1f')[1:] for line in lines if line.startswith('curl')]
+        return result.stdout, lines, requests, answer.read_text() if answer.exists() else None
+
+    def test_first_attempt_pass(self):
+        out, _, requests, _ = self.run_helper([self.OK])
+        self.assertEqual(len(requests), 1)
+        self.assertIn('PASS  regen\n', out)
+        self.assertIn('PASS=1 FAIL=0', out)
+        self.assertNotIn('passed on attempt', out)
+
+    def test_pass_after_retry_is_logged(self):
+        out, _, requests, _ = self.run_helper([self.FAILED, self.OK])
+        self.assertEqual(len(requests), 2)
+        self.assertIn('PASS  regen\n      passed on attempt 2 of 3; retried: attempt 1 HTTP 502 '
+                      'PAIR_GENERATION_FAILED\n', out)
+        self.assertIn('PASS=1 FAIL=0', out)
+        out, _, requests, _ = self.run_helper([self.FAILED, self.FAILED, self.OK])
+        self.assertEqual(len(requests), 3)
+        self.assertIn('      passed on attempt 3 of 3; retried: attempt 1 HTTP 502 PAIR_GENERATION_FAILED, '
+                      'attempt 2 HTTP 502 PAIR_GENERATION_FAILED\n', out)
+
+    def test_other_answers_stop_at_once(self):
+        for code, error in ((409, 'GENERATION_IN_PROGRESS'), (504, 'PAIR_GENERATION_TIMEOUT'),
+                            (502, 'OTHER_FAILURE')):
+            with self.subTest(code=code, error=error):
+                body = json.dumps({'error': {'code': error}})
+                out, _, requests, _ = self.run_helper([(code, body), self.OK])
+                self.assertEqual(len(requests), 1)
+                self.assertIn(f'FAIL  regen  — HTTP {code} {error} after 1 attempt(s)', out)
+                self.assertIn('PASS=0 FAIL=1', out)
+                self.assertNotIn('passed on attempt', out)
+
+    def test_three_attempts_at_most(self):
+        out, _, requests, _ = self.run_helper([self.FAILED] * 4 + [self.OK])
+        self.assertEqual(len(requests), 3)
+        self.assertIn('FAIL  regen  — HTTP 502 PAIR_GENERATION_FAILED after 3 attempt(s)', out)
+        self.assertNotIn('passed on attempt', out)
+
+    def test_lock_checked_and_request_kept(self):
+        _, lines, requests, _ = self.run_helper([self.FAILED, self.OK])
+        self.assertEqual([line.split('\x1f')[0] for line in lines], ['lock', 'curl', 'lock', 'curl'])
+        for args in requests:
+            with self.subTest(args=args):
+                self.assertEqual(args[args.index('-m') + 1], '1920')
+                self.assertTrue(args[args.index('-o') + 1].endswith('/answer.json'))
+                self.assertIn('http://localhost:9/api/goldstandard/regenerate', args)
+                self.assertEqual(args[args.index('-X') + 1], 'POST')
+                self.assertEqual(json.loads(args[args.index('-d') + 1]), {'session_id': 'gs_1', 'pair_id': 'p_1'})
+
+    def test_answer_file_holds_last_answer(self):
+        _, _, _, answer = self.run_helper([self.FAILED, self.OK])
+        self.assertEqual(answer, self.OK[1])
+
+
 class StackArgumentTests(unittest.TestCase):
     """S7 and S8: bad arguments are refused before any Docker command."""
 
@@ -744,6 +973,26 @@ class StackArgumentTests(unittest.TestCase):
             (['query-only-mode', '--package', 'notes.txt'],
              {'RAG_VERIFY_LOCK_HELD': '1', 'RAG_VERIFY_QUERY_ONLY': '1'}),
             (['query-only-mode'], {'RAG_VERIFY_LOCK_HELD': '1', 'RAG_VERIFY_QUERY_ONLY': '1'}),
+            # External-Ollama mode (#673): its own option, on up and run only, alone.
+            (['down', '--external-ollama'], {}),
+            (['run', '--external-ollama', '--lan'], {}),
+            (['up', '--telemetry', '--external-ollama'], {}),
+            (['run', '--query-only', '--external-ollama'], {}),
+            # #954: the native Ollama's port is a port number, checked before any
+            # Docker or curl call; `all` is the one suite name of run --external-ollama.
+            *[(['up', '--external-ollama'], {'RAG_VERIFY_OLLAMA_PORT': value})
+              for value in ('abc', '0', '70000', '+11435', '123456', '11 435')],
+            # #959: never 8080 or the verify port; `all` needs a test-only port, not 11434.
+            *[(['up', '--external-ollama'], {'RAG_VERIFY_OLLAMA_PORT': value})
+              for value in ('8080', '8081', '08081')],
+            (['up', '--external-ollama'], {'RAG_VERIFY_PORT': '9000', 'RAG_VERIFY_OLLAMA_PORT': '9000'}),
+            (['run', '--external-ollama'], {'RAG_VERIFY_OLLAMA_PORT': '8080'}),
+            (['run', '--external-ollama', 'all'], {}),
+            *[(['run', '--external-ollama', 'all'], {'RAG_VERIFY_OLLAMA_PORT': value}) for value in ('', '11434')],
+            (['run', 'all'], {}),
+            (['run', '--external-ollama', 'all', '02'], {}),
+            (['run', '--external-ollama', '02', 'all'], {}),
+            (['run', '--lan', 'all'], {}),
             (['bogus'], {}),
             ([], {}),
         ]
@@ -753,6 +1002,302 @@ class StackArgumentTests(unittest.TestCase):
                 result = box.run(['bash', str(STACK), *argv], **env)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertEqual(box.calls(), [])
+
+
+class ExternalOllamaPreflightTests(unittest.TestCase):
+    """#673: --external-ollama checks the host's Ollama before any Docker command."""
+
+    # #959: the refusals of the Ollama port say which port it is.
+    def test_the_ollama_port_refusals_name_the_port(self):
+        for argv, env, needle in (
+                (['up', '--external-ollama'], {'RAG_VERIFY_OLLAMA_PORT': '8080'},
+                 "RAG_VERIFY_OLLAMA_PORT can't be 8080: that is the live rag-docker stack's port."),
+                (['up', '--external-ollama'], {'RAG_VERIFY_OLLAMA_PORT': '8081'},
+                 "RAG_VERIFY_OLLAMA_PORT can't be 8081: that is the verify project's port (RAG_VERIFY_PORT)."),
+                (['run', '--external-ollama', 'all'], {},
+                 "run --external-ollama all needs RAG_VERIFY_OLLAMA_PORT set to a test-only native Ollama's port, "
+                 "not 11434")):
+            with self.subTest(argv=argv, env=env):
+                box = Sandbox(self)
+                result = box.run(['bash', str(STACK), *argv], **env)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(needle, result.stderr)
+                self.assertEqual(box.calls(), [])
+
+    def sandbox(self, listening, curl_code, port='11434'):
+        box = Sandbox(self)
+        stubs = {
+            'uname': 'echo Darwin',
+            'lsof': ('printf "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\\n'
+                     'ollama 1 u 3u IPv4 0x1 0t0 TCP %s:' + port + ' (LISTEN)\\n" ' + listening) if listening else 'exit 1',
+        }
+        for name, body in stubs.items():
+            path = box.bin / name
+            path.write_text('#!/bin/bash\n' + body + '\n')
+            path.chmod(0o755)
+        box.env['STUB_CURL_CODE'] = curl_code
+        return box
+
+    def test_a_host_that_doesnt_follow_the_guide_is_refused_before_docker(self):
+        for listening, code, needle in (('', '200', 'nothing listens on port 11434'),
+                                        ("'*'", '200', 'listens on every address'),
+                                        ('192.168.1.5', '200', 'other machines'),
+                                        ('127.0.0.1', '000', 'no Ollama answers at http://127.0.0.1:11434')):
+            with self.subTest(listening=listening, code=code):
+                box = self.sandbox(listening, code)
+                result = box.run(['bash', str(STACK), 'up', '--external-ollama'])
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(needle, result.stdout + result.stderr)
+                self.assertEqual([c for c in box.calls() if c[0] == 'docker'], [])
+
+    def test_up_uses_no_model_copy_and_shows_the_api_check_on_failure(self):
+        box = self.sandbox('127.0.0.1', '200')
+        (box.root / 'config.json').write_text(json.dumps(external_config(ROOT, box.exports)))
+        result = box.run(['bash', str(STACK), 'up', '--external-ollama'])
+        # The stub's `up` fails, so the start fails: after the guard and build.
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertNotIn('configuration is refused', result.stdout + result.stderr)
+        docker = [c[1:] for c in box.calls() if c[0] == 'docker']
+        self.assertFalse([c for c in docker if c[:1] == ['run']], 'the model copy must not run')
+        self.assertFalse([c for c in docker if 'rag-docker_ollama_models' in ' '.join(c)])
+        self.assertIn(['compose', '-p', 'rag-verify', 'exec', '-T', 'api', 'python', '-m', 'ollama_check'], docker)
+        self.assertTrue([c for c in docker if 'build' in c])
+
+    # #954: the native Ollama's port comes from RAG_VERIFY_OLLAMA_PORT.
+    def probes(self, box):
+        return [c[-1] for c in box.calls() if c[0] == 'curl' and c[-1].endswith('/api/version')]
+
+    def test_the_port_setting_reaches_the_listener_check_and_the_probe(self):
+        box = self.sandbox('127.0.0.1', '000', port='11435')
+        result = box.run(['bash', str(STACK), 'up', '--external-ollama'], RAG_VERIFY_OLLAMA_PORT='11435')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn('ok: Ollama listens on 127.0.0.1:11435 (loopback)', result.stdout)
+        self.assertIn('no Ollama answers at http://127.0.0.1:11435', result.stderr)
+        self.assertEqual(self.probes(box), ['http://127.0.0.1:11435/api/version'])
+        self.assertEqual([c for c in box.calls() if c[0] == 'docker'], [])
+
+    def test_a_listener_on_another_port_is_refused_before_docker(self):
+        box = self.sandbox('127.0.0.1', '200', port='11434')
+        result = box.run(['bash', str(STACK), 'up', '--external-ollama'], RAG_VERIFY_OLLAMA_PORT='11435')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn('nothing listens on port 11435', result.stdout + result.stderr)
+        self.assertEqual(self.probes(box), [])
+        self.assertEqual([c for c in box.calls() if c[0] == 'docker'], [])
+
+    def exports_of_up(self, port_setting, port):
+        box = self.sandbox('127.0.0.1', '200', port=port)
+        (box.root / 'config.json').write_text(json.dumps(external_config(ROOT, box.exports)))
+        env = {'STUB_UP_OK': '1'}
+        if port_setting is not None:
+            env['RAG_VERIFY_OLLAMA_PORT'] = port_setting
+        result = box.run(['bash', str(STACK), 'up', '--external-ollama'], **env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        exports = dict(line[len('export '):].split('=', 1) for line in result.stdout.splitlines()
+                       if line.startswith('export '))
+        return box, exports
+
+    def test_up_loads_the_port_overlay_last_and_prints_the_port(self):
+        # Leading zeros are normalised, as RAG_VERIFY_PORT's are.
+        for setting, port in (('11435', '11435'), ('09435', '9435'), (None, '11434'), ('', '11434')):
+            with self.subTest(setting=setting):
+                box, exports = self.exports_of_up(setting, port)
+                self.assertEqual(exports.get('RAG_VERIFY_OLLAMA_PORT'), port)
+                files = shlex.split(exports['COMPOSE_FILE'])[0].split(':')
+                self.assertEqual(files[-1], str(ROOT / 'docker-compose.external-ollama.verify.yml'))
+                self.assertEqual(files[-2], str(ROOT / 'docker-compose.verify.yml'))
+                self.assertEqual(self.probes(box), ['http://127.0.0.1:%s/api/version' % port])
+
+    def test_the_port_setting_is_ignored_without_external_ollama(self):
+        box = Sandbox(self)
+        result = box.run(['bash', str(STACK), 'down'], RAG_VERIFY_OLLAMA_PORT='abc')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        box = Sandbox(self)
+        (box.root / 'config.json').write_text(json.dumps(passing_config(ROOT, box.exports)))
+        result = box.run(['bash', str(STACK), 'up'], RAG_VERIFY_OLLAMA_PORT='abc', STUB_UP_OK='1', STUB_CURL_CODE='200')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('RAG_VERIFY_OLLAMA_PORT', result.stdout)
+        self.assertNotIn('external-ollama.verify.yml', result.stdout)
+
+
+class ExternalOllamaSuiteSetTests(unittest.TestCase):
+    """#954: run --external-ollama all runs every suite; no names, suite 26 only."""
+
+    def run_with(self, *names, port=None):
+        box = ExternalOllamaPreflightTests.sandbox(self, '127.0.0.1', '200', port=port or '11434')
+        checkout = box.root / 'checkout'
+        (checkout / 'scripts/verify').mkdir(parents=True)
+        (checkout / 'docker-compose.yml').write_text('services: {}\n')
+        (checkout / 'docker-compose.external-ollama.yml').write_text('services: {}\n')
+        (checkout / 'scripts/verify/all.sh').write_text('echo "all.sh args=[$*] port=$RAG_VERIFY_OLLAMA_PORT"\n')
+        (box.root / 'config.json').write_text(json.dumps(external_config(checkout, box.exports)))
+        env = {'STUB_UP_OK': '1'}
+        if port:
+            env['RAG_VERIFY_OLLAMA_PORT'] = port
+        result = box.run(['bash', str(STACK), 'run', '--external-ollama', '--checkout', str(checkout), *names], **env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def test_all_no_names_and_named_suites(self):
+        # `all` needs a test-only port (#959); the others keep the 11434 default.
+        for names, port, expected in ((['all'], '11435', 'all.sh args=[] port=11435'),
+                                      ([], None, 'all.sh args=[26_external_ollama] port=11434'),
+                                      (['02', '05'], None, 'all.sh args=[02 05] port=11434'),
+                                      ([], '11434', 'all.sh args=[26_external_ollama] port=11434')):
+            with self.subTest(names=names, port=port):
+                self.assertIn(expected, self.run_with(*names, port=port))
+
+
+class ExternalOllamaVerifyOverlayTests(unittest.TestCase):
+    """#954: the harness overlay gives the api and weaviate the native Ollama's
+    port from RAG_VERIFY_OLLAMA_PORT, and nothing else."""
+
+    PATH = ROOT / 'docker-compose.external-ollama.verify.yml'
+    VALUE = '${RAG_VERIFY_OLLAMA_PORT:?set by scripts/verify/stack.sh}'
+
+    def test_it_sets_only_the_three_port_values(self):
+        text = self.PATH.read_text()
+        if yaml is None:
+            self.assertIn('OLLAMA_PORT: "%s"' % self.VALUE, text)
+            self.assertIn('TEXT2VEC_OLLAMA_APIENDPOINT: "http://ollama:%s"' % self.VALUE, text)
+            self.assertIn('OLLAMA_RELAY_PORT: "%s"' % self.VALUE, text)
+            return
+        data = yaml.safe_load(text)
+        self.assertEqual(data, {'services': {
+            'ollama-relay': {'environment': {'OLLAMA_RELAY_PORT': self.VALUE}},
+            'api': {'environment': {'OLLAMA_PORT': self.VALUE}},
+            'weaviate': {'environment': {'TEXT2VEC_OLLAMA_APIENDPOINT': 'http://ollama:' + self.VALUE}}}})
+
+    # Testing reviewer (#954): the overlay as Compose really resolves it, with
+    # the four files in stack.sh's order. Needs the real Docker CLI (config only:
+    # nothing is built or started, and no Ollama is contacted).
+    def resolve(self, exports, port):
+        docker = shutil.which('docker')
+        if not docker:
+            self.skipTest('the Docker CLI is not on PATH')
+        env = {k: v for k, v in os.environ.items() if k != 'RAG_VERIFY_OLLAMA_PORT'}
+        env.update({'RAG_VERIFY_PORT': '8081', 'RAG_EXPORTS_DIR': str(exports),
+                    'COMPOSE_FILE': ':'.join(str(ROOT / f) for f in (
+                        'docker-compose.yml', 'docker-compose.external-ollama.yml',
+                        'docker-compose.verify.yml', 'docker-compose.external-ollama.verify.yml'))})
+        if port is not None:
+            env['RAG_VERIFY_OLLAMA_PORT'] = port
+        return subprocess.run([docker, 'compose', '-p', 'rag-verify', 'config', '--format', 'json'],
+                              cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+
+    def test_the_resolved_configuration_carries_the_port(self):
+        box = ExternalOllamaPreflightTests.sandbox(self, '127.0.0.1', '200', port='11435')
+        result = self.resolve(box.exports, '11435')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = json.loads(result.stdout)
+        self.assertNotIn('ollama', config['services'])
+        self.assertEqual(config['services']['api']['environment'].get('OLLAMA_PORT'), '11435')
+        self.assertEqual(config['services']['api']['environment'].get('OLLAMA_HOST'), 'ollama')
+        self.assertEqual(config['services']['weaviate']['environment'].get('TEXT2VEC_OLLAMA_APIENDPOINT'),
+                         'http://ollama:11435')
+        # #966: the name `ollama` is the relay, on the same port.
+        relay = config['services']['ollama-relay']
+        self.assertEqual(relay['environment'], {'OLLAMA_RELAY_PORT': '11435'})
+        self.assertEqual(relay['networks'], {'rag-internal': {'aliases': ['ollama']}})
+        self.assertEqual(relay['extra_hosts'], ['host.docker.internal=host-gateway'])
+        for svc in ('api', 'weaviate'):
+            self.assertNotIn('extra_hosts', config['services'][svc])
+        # The guard in stack.sh accepts that real configuration, and it is built.
+        (box.root / 'config.json').write_text(json.dumps(config))
+        run = box.run(['bash', str(STACK), 'up', '--external-ollama'], RAG_VERIFY_OLLAMA_PORT='11435',
+                      STUB_UP_OK='1')
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        compose = [c[1:] for c in box.calls() if c[0] == 'docker' and c[1:2] == ['compose']]
+        self.assertTrue(any('build' in c or 'up' in c for c in compose), 'the configuration was never built')
+
+    def test_the_overlay_refuses_to_resolve_without_the_port(self):
+        with tempfile.TemporaryDirectory() as exports:
+            result = self.resolve(exports, None)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('set by scripts/verify/stack.sh', result.stderr)
+
+
+class ExternalOllamaContainerOnlySkipTests(unittest.TestCase):
+    """#954: in external-Ollama mode the checks that need the ollama container
+    skip with a reason (01's exact inventory, 05's E30 mismatch exports and the
+    #452 install-then-report check, and since #959 05's model_integrity.py check
+    and its E26/E27 block, which need a model store, and since #981 01's two
+    checks of the default-mode memory report); the rest of each suite runs."""
+
+    GATE = 'if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then'
+
+    def gated(self, suite, needle):
+        """Each line holding needle sits in the else branch of the nearest
+        external-Ollama gate above it, whose then branch is a skip whose reason
+        starts "external-Ollama mode:" (directly or through $INVENTORY_SKIP)."""
+        text = (VERIFY / suite).read_text()
+        lines = text.splitlines()
+        hits = [i for i, line in enumerate(lines) if needle in line]
+        self.assertTrue(hits, f'{needle!r} not found in {suite}')
+        for i in hits:
+            gate = max((j for j in range(i) if lines[j].strip() == self.GATE), default=None)
+            self.assertIsNotNone(gate, f'{suite}:{i + 1} has no external-Ollama gate above it')
+            indent = lines[gate][:len(lines[gate]) - len(lines[gate].lstrip())]
+            between = lines[gate + 1:i]
+            closers = [k for k, line in enumerate(between) if line == indent + 'fi']
+            self.assertEqual(closers, [], f'{suite}:{i + 1} is past its gate\'s fi')
+            other = [k for k, line in enumerate(between) if line == indent + 'else']
+            self.assertEqual(len(other), 1, f'{suite}:{i + 1} is not in the gate\'s else branch')
+            then = '\n'.join(between[:other[0]]).strip()
+            self.assertTrue(then.startswith('skip '), f'{suite}:{gate + 1}: the then branch is not a skip')
+            if '"$INVENTORY_SKIP"' in then:
+                self.assertIn('INVENTORY_SKIP="external-Ollama mode:', text)
+            else:
+                self.assertIn('"external-Ollama mode:', then)
+
+    def ungated(self, suite, needle):
+        """Each line holding needle runs in every mode: the nearest external-Ollama
+        gate above it, if any, is closed by its fi before the line."""
+        lines = (VERIFY / suite).read_text().splitlines()
+        hits = [i for i, line in enumerate(lines) if needle in line]
+        self.assertTrue(hits, f'{needle!r} not found in {suite}')
+        for i in hits:
+            gate = max((j for j in range(i) if lines[j].strip() == self.GATE), default=None)
+            if gate is None:
+                continue
+            indent = lines[gate][:len(lines[gate]) - len(lines[gate].lstrip())]
+            self.assertIn(indent + 'fi', lines[gate + 1:i], f'{suite}:{i + 1} is inside an external-Ollama gate')
+
+    def test_01_inventory_checks(self):
+        lines = (VERIFY / '01_infrastructure.sh').read_text()
+        self.assertIn('INVENTORY_SKIP="external-Ollama mode: there is no ollama service', lines)
+        self.assertEqual(lines.count('\n  verify_service_inventory\n') + lines.count('\n    verify_service_inventory\n'), 3)
+        self.gated('01_infrastructure.sh', 'check "exact configured and running service inventory')
+        self.gated('01_infrastructure.sh', 'check "exact service inventory survives')
+        self.gated('01_infrastructure.sh', '  verify_service_inventory')
+        self.assertIn('test_service_inventory.py', lines.split(self.GATE)[0], 'the policy unit check still runs')
+
+    def test_01_memory_checks(self):
+        # #981: /health/details has no allocation or recommendation in external mode.
+        self.gated('01_infrastructure.sh', 'check_eq "the recommended minimum defaults to 12.0 GB"')
+        self.gated('01_infrastructure.sh', 'check "the memory status agrees with the reported allocation"')
+        # The external report is checked in their place, and the override checks run in both modes.
+        text = (VERIFY / '01_infrastructure.sh').read_text()
+        self.assertIn('check "in external-Ollama mode the memory report is \'external\'', text)
+        self.assertIn('scripts/verify/memory_override.py" "$mem_alloc")', text)
+        for needle in ('scripts/verify/memory_override.py"',
+                       'check_eq "a recommendation above the allocation reports below_recommended"',
+                       'check "the below-recommended report includes an explanatory note"'):
+            self.ungated('01_infrastructure.sh', needle)
+
+    def test_05_e30_and_452(self):
+        self.gated('05_transfer.sh', '"include_models\\":true')
+        self.gated('05_transfer.sh', 'alias_mounts=$(cd')
+        self.ungated('05_transfer.sh', 'E30: a matching collection records its stored model')
+
+    def test_05_model_store_blocks(self):
+        # #959: the api mounts no model store in external-Ollama mode.
+        for needle in ('scripts/verify/model_integrity.py',
+                       'live_manifest = models.manifest_path(model)',
+                       'check_eq "E26 a damaged installed embedding model fails the import"',
+                       'e27c=$(m e27_collection)'):
+            self.gated('05_transfer.sh', needle)
+        text = (VERIFY / '05_transfer.sh').read_text()
+        self.assertEqual(text.count('"external-Ollama mode: the api mounts no model store (#673)'), 2)
 
 
 class StackDockerCallTests(unittest.TestCase):
@@ -1518,6 +2063,65 @@ class ModelSyncTests(unittest.TestCase):
         bad = self.live / 'models/blobs/sha256-0000'
         bad.write_bytes(b'x')
         self.assertIn('does not match its name', self.sync().stderr)
+
+
+class ExternalOllamaNoModelWritesTests(unittest.TestCase):
+    """An external Ollama is shared (#673): no verify suite may pull or delete a
+    model in it. `stack.sh run --external-ollama <suites>` runs any suite named,
+    so each suite that pulls or deletes a model, itself or through a helper,
+    must skip when RAG_VERIFY_EXTERNAL_OLLAMA is 1."""
+
+    WRITES = re.compile(r'/api/(pull|delete|create|copy|push)\b|ollama\s+(pull|rm|cp|create|push)\b')
+    GATE = re.compile(r'RAG_VERIFY_EXTERNAL_OLLAMA')
+
+    @staticmethod
+    def code(text):
+        return '\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('#'))
+
+    def suites_that_write(self):
+        writers = {}
+        files = sorted(VERIFY.glob('*.sh')) + sorted(VERIFY.glob('*.py'))
+        for path in files:
+            if path.name in ('stack.sh', 'all.sh', 'lib.sh'):
+                continue
+            if self.WRITES.search(self.code(path.read_text())):
+                writers[path.name] = path
+        suites = {}
+        for suite in sorted(VERIFY.glob('[0-9][0-9]_*.sh')):
+            text = suite.read_text()
+            hit = [name for name in writers if name == suite.name or name in text]
+            if hit:
+                suites[suite.name] = (text, hit)
+        return suites
+
+    def test_a_suite_that_writes_models_skips_in_external_mode(self):
+        suites = self.suites_that_write()
+        self.assertIn('23_llm_split.sh', suites, 'expected llm_split.py to be found as a writer')
+        for name, (text, hit) in suites.items():
+            with self.subTest(suite=name):
+                self.assertRegex(self.code(text), self.GATE,
+                              f'{name} pulls or deletes a model (through {hit}) but never '
+                              'checks RAG_VERIFY_EXTERNAL_OLLAMA, so stack.sh run '
+                              '--external-ollama would write to the shared Ollama')
+
+
+class LlmSplitExternalSkipTests(unittest.TestCase):
+    """Suite 23 pulls and deletes a model (#671), so in external-Ollama mode it
+    skips before it reaches Docker, the API or Ollama (#673)."""
+
+    def test_it_skips_with_the_reason_and_calls_nothing(self):
+        sandbox = Sandbox(self)
+        fixtures = sandbox.root / 'fixtures'
+        fixtures.mkdir()
+        out = sandbox.run(['bash', str(VERIFY / '23_llm_split.sh')],
+                          RAG_VERIFY_EXTERNAL_OLLAMA='1', RAG_FIXTURES=str(fixtures),
+                          RAG_API='http://localhost:8081/api', COMPOSE_PROJECT_NAME='rag-verify')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn('SKIP', out.stdout)
+        self.assertIn('external-Ollama mode: this suite pulls and deletes qwen2.5:0.5b', out.stdout)
+        self.assertIn('rag-docker never writes models to it (#673)', out.stdout)
+        self.assertIn('0 passed, 0 failed, 1 skipped', out.stdout)
+        self.assertEqual(sandbox.calls(), [], 'no docker or curl call in external-Ollama mode')
 
 
 if __name__ == '__main__':
