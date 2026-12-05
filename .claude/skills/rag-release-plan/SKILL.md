@@ -117,12 +117,12 @@ Write it in the format of "The report" in `reference.md`, as `<EPIC>-release-pla
 
 ### 9. Review the report
 
-Review the report until **two consecutive reviews make no changes**, with at most 10 reviews. Each review is a real pass:
+Review the report until **two consecutive reviews make no changes**, with at most 5 reviews. Each review is a real pass:
 - re-read the sources the report cites, and the whole report;
 - recheck the counts;
 - add one line to the review log saying exactly what changed, or "No changes" only when nothing did.
 
-If the 10th review ends without two consecutive reviews with no changes, the loop fails. Stop there: ask no approval questions and apply nothing. Tell the maintainer the changes made in the last reviews, from the review log, and the point that keeps changing.
+If the 5th review ends without two consecutive reviews with no changes, the loop fails. Stop there: ask no approval questions and apply nothing. Tell the maintainer the changes made in the last reviews, from the review log, and the point that keeps changing.
 
 ### 10. Ask for approval
 

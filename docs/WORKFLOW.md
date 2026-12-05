@@ -50,7 +50,7 @@ flowchart TD
 
 Before a release's work starts, `rag-release-plan` runs on its epic (`/rag-release-plan <epic key>`). (`CLAUDE.md` "Planning a release", `rag-release-plan`)
 
-- **Phase 1 is read-only.** It lists the epic's items, reads each GitHub source in full, checks housekeeping, status, fit and dependencies, groups the lanes, and writes a report. The report is reviewed until two consecutive reviews make no changes, with at most 10 reviews. Then the maintainer answers its decisions, one question at a time. Nothing in Jira or GitHub changes before his approval.
+- **Phase 1 is read-only.** It lists the epic's items, reads each GitHub source in full, checks housekeeping, status, fit and dependencies, groups the lanes, and writes a report. The report is reviewed until two consecutive reviews make no changes, with at most 5 reviews. Then the maintainer answers its decisions, one question at a time. Nothing in Jira or GitHub changes before his approval.
 - **Phase 2 applies only what was approved:** the decisions recorded as Q/A comments, moves and housekeeping, closes, folds and splits, lane labels and links, the epic's Lanes section, and the report attached to the epic.
 - **After the release ships,** its Jira version is marked released only on the maintainer's go-ahead, with the ship date he gives, after he has said where each unfinished ticket goes.
 

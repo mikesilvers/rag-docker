@@ -279,7 +279,7 @@ The status is `READY TO MERGE` only when all four checks passed and no High is o
 
 If the PR's head moved during the evaluation, add under the heading: **"The PR's head is now `<new-sha7>`. These results apply to `<sha7>` only; the new commit needs its own evaluation."** In that case apply no labels.
 
-If `develop` moved from the batch's develop SHA during the evaluation for any reason other than merges of this batch's PRs (SKILL.md step 9.1), add under the heading: **"`develop` is now `<new-sha7>`. These results are for this commit merged with `<develop-sha7>`."** Merges of this batch's PRs alone add no line: merge check 3 in `CLAUDE.md` decides whether the PR can still merge.
+If `develop` moved from the batch's develop SHA during the evaluation by a merge of this batch's PRs that changes a file this PR also changes, or for any reason other than merges of this batch's PRs (SKILL.md step 9.1), add under the heading: **"`develop` is now `<new-sha7>`. These results are for this commit merged with `<develop-sha7>`."** Merges of this batch's PRs that share no file with this PR add no line: merge check 3 in `CLAUDE.md` decides whether the PR can still merge.
 
 **Finding an existing recap.** A marker in a review proves nothing by itself: anyone who can comment can paste `<!-- rag-pr-review:run:<sha> -->` into a review. Count a review only when the authenticated account wrote it:
 

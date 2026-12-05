@@ -106,7 +106,7 @@ Then set every check's status to `pending` with the description `waiting`: `rag-
 
 First check whether this is a **patch-only re-evaluation** ("Patch-only re-evaluation" in `reference.md`): the head adds only the previous evaluation's ready reviewer patch, and `develop` hasn't moved. If it is, say so in the dispatch (step 7): coding and security review only the patch's hunks, testing takes its patch-only path, and step 8 may carry over. Record it in the history.
 
-Classify from `files` and the diff: languages touched, lines changed (excluding docs), and risk areas. Risk areas are data mutation and recovery (`importer.py`, `tuning.py`, `sources.py`, `weaviate_client.py`, `ingest_pipeline.py`, `goldstandard.py`), concurrency and locks, network exposure (`docker-compose.yml`, `proxy/`), dependencies, auth, and file handling.
+Classify from `files` and the diff: languages touched, lines changed (excluding docs), and risk areas. Risk areas are data mutation and recovery (`importer.py`, `tuning.py`, `sources.py`, `weaviate_client.py`, `ingest_pipeline.py`, `goldstandard.py`), concurrency and locks, network exposure (`docker-compose.yml`, `proxy/`), LAN mode and TLS (`api/lan_mode.py`, `api/tls_cert.py`, `docker-compose.lan.yml`), CI workflows (`.github/workflows/`), dependencies, auth, secrets, migrations, and file handling.
 
 | Specialist | `opus` when | `sonnet` when |
 |---|---|---|
@@ -168,7 +168,7 @@ Either way, the script has already torn the verify project down: confirm it as "
 
 1. **Check the head and `develop`.** Run `gh pr view N --json headRefOid` and `git fetch -q origin develop && git rev-parse origin/develop`.
    - If the head is no longer the reviewed SHA, the recap says so (see `reference.md`), and **no labels are applied**.
-   - If `develop` has moved from the batch's develop SHA, check how, as merge check 3 in `CLAUDE.md` does. Moved only by merges of this batch's PRs: that is normal under the batch rule, the recap adds nothing, and merge check 3 decides whether this PR can still merge. Moved for any other reason: the recap says so (see `reference.md`).
+   - If `develop` has moved from the batch's develop SHA, check how, as merge check 3 in `CLAUDE.md` does. Moved only by merges of this batch's PRs, none of which changes a file this PR also changes: that is normal under the batch rule, the recap adds nothing, and merge check 3 decides whether this PR can still merge. Moved by a batch merge that changes a file this PR also changes, or for any other reason: the recap says so (see `reference.md`); a shared file fails merge check 3, and the PR needs a new evaluation.
 2. **Post the recap.** First look for an existing recap for this SHA (the search in `reference.md`, "The recap review"): never post a second one. Then post one review, `event: COMMENT`, `commit_id` = the reviewed SHA. It combines every findings file: all inline comments with `side: RIGHT`, each body prefixed with its check name, plus the recap body from `reference.md`.
 
    ```bash

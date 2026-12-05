@@ -40,7 +40,7 @@ The coordinating session works one ticket or batch per session. Once the ticket 
 
 ## Developing a fix
 
-Every fix starts in a fresh agent run with the `rag-fix` skill (`rag-fix RD-<n>`), which holds the procedure. One agent works the ticket until its context passes about 200k tokens; then it saves its notes in the work folder and a fresh agent continues. Agents report in 5 lines or fewer. Its always-on rules:
+Every fix starts in a fresh agent run with the `rag-fix` skill (`rag-fix RD-<n>`), which holds the procedure. One agent works the ticket until its context passes about 200k tokens; then it saves its notes in the work folder and a fresh agent continues. Agents report in 5 lines or fewer. The skill's always-on rules:
 
 - The agent first takes the Jira ticket as assignee.
 - Three dev-docs come before any code: the analysis, the specifications and the implementation plan. They live in the private repository `mikesilvers/rag-docker-work`, in `RD-<n>/`, never in rag-docker. Existing `dev-docs/issue-*` folders stay where they are.
