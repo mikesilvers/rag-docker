@@ -837,10 +837,17 @@ def read_manifest(archive: Path) -> dict:
     MANIFEST_MAX_BYTES or not a JSON object. Headers are read through the same
     bounded reader as import (#908, #1050), so a crafted header record or too
     many bytes of names raises PackageError, and the listing shows the package
-    as unreadable.
+    as unreadable. Members are counted as import counts them, implied folders
+    included, so a package over the member cap raises PackageError too (#1053).
+    tarfile keeps every member it reads; each is dropped once read, so only the
+    one being looked at is held (#1062).
     """
-    with tarfile.open(archive, "r:gz", tarinfo=_bounded_tarinfo(_Budget(archive.name))) as tar:
+    budget = _Budget(archive.name)
+    with tarfile.open(archive, "r:gz", tarinfo=_bounded_tarinfo(budget)) as tar:
         while (member := tar.next()) is not None:
+            tar.members.clear()
+            budget.count(member)
+            budget.folders(member)
             if not (_is_top_manifest(member.name) and member.isfile()):
                 continue
             if member.size > MANIFEST_MAX_BYTES:

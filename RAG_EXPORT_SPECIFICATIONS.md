@@ -711,7 +711,9 @@ default; this project's writer names are at most 845 bytes) is refused as
 `PACKAGE_UNREADABLE` with `'<file>' has more than 102,400,000 bytes of member
 names (1,024 for each entry MAX_PACKAGE_MEMBERS allows), so nothing from it was
 imported.` and `detail` `{"limit": 102400000}` (with the configured cap). The
-package listing reads headers with the same bounds (#1050).
+package listing reads headers with the same bounds (#1050), and counts entries
+as check 1 does, refusing a package over `max_package_members` as
+`PACKAGE_TOO_MANY_MEMBERS` (#1053).
 Exactly at a bound is within it. A member's parsed PAX records are not kept once
 tarfile has applied them to its fields. As for the caps above, the first failure
 decides and no header after it is read.
