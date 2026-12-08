@@ -15,4 +15,6 @@ are kept; an export never replaces a file in `./exports`.
 
 **`manifest.json` is authoritative.** Import reads the collection name from there
 and never parses the filename. Renaming a package file changes nothing about what
-it contains.
+it contains. The Transfer page lists only files whose names start `ragpkg-` and end
+`.tar.gz` or `.tar.gz.age`, so keep that start and ending when you rename one, or
+it won't be listed.

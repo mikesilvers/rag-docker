@@ -54,6 +54,10 @@ Each release has a Jira version (a Jira Release), named like the release (`v1.3.
 
 **Mark a version released** (after the release ships, only on the maintainer's go-ahead, and after its unfinished tickets are moved as the maintainer answered): `executeDestructive` with `name: "manageJiraProjectVersion"`, `inputs: {action: "release", versionId: "<id>", releaseDate: "<ship date, yyyy-mm-dd>"}` and `cloudId` as a top-level argument. Never pass `moveUnfixedIssuesTo`.
 
+**List a release epic's unfinished children** (read-only): `searchJiraIssuesUsingJql` with `parent = <epic> AND statusCategory != Done`, paged and counted.
+
+**Close the release epic** (after the release ships and its version is released, covered by the go-ahead to release it, and only when the epic has no unfinished children): `addOrEditJiraIssueComment` on the epic with a dated comment naming the release, the release PR, its merge commit and the tag, then `transitionJiraIssue` to Done, with the transition found as "Close" says. The release PR is the `develop` → `main` PR for the release, its merge commit comes from `gh pr view <N> --json mergeCommit`, and the tag is `v<x.y.z>` on that commit. A release epic has no GitHub issue to close.
+
 ## Closing, folding and splitting
 
 Each one gets a comment on both sides: on the Jira ticket and on its GitHub issue, and on the other ticket and issue involved, naming each other.

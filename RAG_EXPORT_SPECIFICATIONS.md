@@ -306,7 +306,9 @@ and on import.
   "fidelity": "with-sources",
   "models_bundled": false,
   "bundled_models": [],
-  "files": {"chunks.jsonl": "sha256:...", "collection.json": "sha256:..."}
+  "retrieve_script": true,
+  "files": {"chunks.jsonl": "sha256:...", "collection.json": "sha256:..."},
+  "warnings": []
 }
 ```
 
@@ -322,6 +324,14 @@ build model.
 `bundled_models` lists each model the package carries whole, as `name:tag`
 (a name with no tag is `name:latest`), sorted; it is `[]` when none is, and
 `models_bundled` is true exactly when it isn't empty (§6.3, #425, #487).
+
+`retrieve_script` is true exactly when the package carries `retrieve.py` (§5.2).
+`warnings` lists the export's warnings as strings, `[]` when there are none.
+
+`GET /packages` lists only files named `ragpkg-*.tar.gz` and
+`ragpkg-*.tar.gz.age` (§4.1). A package renamed to any other name is not listed,
+so the Transfer page doesn't offer it, though `POST /import` still imports it by
+its filename.
 
 The package listing (`GET /packages`) shows `collection.name` and
 `collection.chunk_count`, `fidelity` and `created_at`, with the types above:
@@ -469,6 +479,13 @@ python retrieve.py --timeout 900 "..."
    Defaults: collection and parameters from the package; `--api-url` defaults to
    `http://localhost:8080/api`; `--timeout` defaults to 600 seconds, because
    generation runs on CPU and a single answer was measured at 236 s.
+
+   The query flags are `--collection` (default: the package's collection),
+   `--mode`, `--top-k`, `--alpha` (the hybrid keyword/meaning balance, 0 to 1),
+   `--format` (`end_user` or `engineer`, the answer style), `--citations` (also
+   print the source chunks behind the answer) and `--json` (print the raw API
+   response instead of formatted text). `--mode`, `--top-k`, `--alpha` and
+   `--format` default to the package's saved settings.
 3a. **Logs in (#25).** The API needs an account. `--username` (default
    `$RAG_USERNAME`) names it; the password is asked for with `getpass`, or read
    from the first line of standard input with `--password-stdin`, and is never a
@@ -505,8 +522,10 @@ python retrieve.py --timeout 900 "..."
 
 ### 5.2 Generation is conditional
 
-If Prerequisite B (§3) is not in place, the exporter MUST omit `retrieve.py` and
-record `"retrieve_script": false` in the manifest. A script carrying API defaults
+The exporter generates `retrieve.py` only when the collection has saved
+retrieval settings (§3.1, `retrieval_configs/<collection>.json`). Without them it
+MUST omit `retrieve.py` and record `"retrieve_script": false` in the manifest and
+in the export job. A script carrying API defaults
 while claiming to carry the corpus's tuned parameters is worse than no script,
 because nothing signals the discrepancy.
 
@@ -665,6 +684,39 @@ the most a package may expand to (MAX_PACKAGE_EXPANDED_BYTES), so nothing from i
 was imported.` with `detail` `{"limit": 17179869184, "member": "<member that went
 over>"}` (each with the configured cap; a cap that isn't a whole number of MiB is
 given in bytes). There is no per-member cap: the total bounds every member.
+
+Before a member is counted, the header records tarfile reads for it are bounded
+as they are read (#908): GNU long-name and long-link records, PAX extended and
+global headers, old GNU sparse extension blocks and a PAX 1.0 sparse map, which
+tarfile would otherwise read whole, whatever size they declare. Everything read
+for a member beyond its own 512-byte header block counts. A read that would take
+one member's records over 65,536 bytes is refused, unread, as
+`PACKAGE_UNREADABLE` with the message `Package contains an entry with more than
+65,536 bytes of archive header records (long names, PAX records or a sparse map),
+which is not allowed.` and `detail` `{"limit": 65536}`; a read with no size is
+refused the same way. A read that would take the package's records, added up over
+its members, over 2,048 bytes for each entry `max_package_members` allows
+(204,800,000 bytes by default; twice what this project's writer uses per member)
+is refused as `PACKAGE_UNREADABLE` with `'<file>' has more than 204,800,000 bytes
+of archive header records (2,048 for each entry MAX_PACKAGE_MEMBERS allows), so
+nothing from it was imported.` and `detail` `{"limit": 204800000}` (with the
+configured cap). A global PAX header that sets any record is refused as
+`PACKAGE_UNREADABLE`, `Package contains a global PAX header, which is not
+allowed.`, with `detail` `{"member": "<the member after it>"}`: tarfile would keep
+its records for the rest of the archive and copy them into every later member.
+Then the member's name and link name, as UTF-8 bytes, are added to the package's
+total of names (#1050): tarfile keeps every member it reads, so a total over
+1,024 bytes for each entry `max_package_members` allows (102,400,000 bytes by
+default; this project's writer names are at most 845 bytes) is refused as
+`PACKAGE_UNREADABLE` with `'<file>' has more than 102,400,000 bytes of member
+names (1,024 for each entry MAX_PACKAGE_MEMBERS allows), so nothing from it was
+imported.` and `detail` `{"limit": 102400000}` (with the configured cap). The
+package listing reads headers with the same bounds (#1050), and counts entries
+as check 1 does, refusing a package over `max_package_members` as
+`PACKAGE_TOO_MANY_MEMBERS` (#1053).
+Exactly at a bound is within it. A member's parsed PAX records are not kept once
+tarfile has applied them to its fields. As for the caps above, the first failure
+decides and no header after it is read.
 
 Check 3 checks every `files` key before it hashes anything (#371). A key that is
 empty, absolute, has a `..` component, isn't in normalised form (`./a`, `a//b`,
@@ -882,7 +934,9 @@ live server, along with two related facts that import relies on:
   from `Casetest`.
 
 If the renamed target is also taken — which happens when the same package is
-imported twice — a numeric suffix is appended (`..._2`, `..._3`).
+imported twice — a numeric suffix is appended (`..._2`, `..._3`, up to
+`..._99`). If `<name>_imported_<id8>` and every suffix up to `_99` are taken, the
+import fails with `COLLECTION_EXISTS`.
 
 ### 6.5 Atomicity
 
@@ -1186,12 +1240,12 @@ All use the existing envelope, `{"error": {"code", "message", "detail"}}`.
 | `KEY_FILE_INVALID` | HTTP 400 from `POST /import`: a `key` that isn't an age X25519 key file; no job (#676) |
 | `KEY_FILE_NOT_EXPECTED` | HTTP 400 from `POST /import`: a `key` for a package that is not encrypted; no job (#676) |
 | `ENCRYPTION_REQUIRED` | HTTP 400 from `POST /export`: `encryption: "none"` in LAN mode; no job (#676) |
-| `PACKAGE_FORMAT_UNSUPPORTED` | `package_format` newer than this instance |
+| `PACKAGE_FORMAT_UNSUPPORTED` | the package has no `manifest.json`, its manifest isn't valid JSON, or its `package_format` isn't an integer or is newer than this instance (§6.2 check 2); or the manifest's collection name, in the form Weaviate stores it (§6.4), isn't a usable collection name (`[A-Za-z][A-Za-z0-9_]*`), `detail` `{"name": "<the manifest's name>"}` |
 | `PACKAGE_CORRUPT` | digest mismatch, a manifest `files` key outside the package (check 3), invalid retained sources or a chunk naming a source the package lacks (check 3a), or invalid evaluation-session metadata (check 4a); names the file |
 | `EMBEDDING_MISMATCH` | model or dimensions differ; names both |
 | `EMBEDDING_MODEL_MISSING` | target lacks the embedding model and the package does not bundle it |
 | `MODEL_INTEGRITY_FAILED` | the embedding model is installed but a file is missing or doesn't match its checksum; names the model |
-| `COLLECTION_EXISTS` | collision with `on_conflict=abort` |
+| `COLLECTION_EXISTS` | collision with `on_conflict=abort`, or `on_conflict=rename` finding no free name up to `..._99` (§6.4) |
 | `COLLECTION_NOT_FOUND` | export requested for a collection that does not exist |
 | `SERVICE_UNAVAILABLE` | HTTP 503: Weaviate can't be read to check whether the collection exists, from `POST /export` (#366) and from `POST /tune/rechunk`, `/tune/reembed`, `/tune/reindex` and `GET /tune/{collection}` (#349); or can't be read for the re-chunk coverage check, from `POST /tune/rechunk`, `POST /tune/reembed` with chunking fields and `GET /tune/{collection}` (#340). No job is created, `detail` is `{"collection": "<name>"}` and the cause is logged, not returned (§7.5) |
 | `SOURCES_REQUIRED` | tuning needs retained originals covering every stored source file unambiguously; missing or ambiguous coverage is refused before staging; a collection none of whose retained names has stored chunks is refused before any job is created (HTTP 409) (#328) |
@@ -1267,7 +1321,7 @@ All use the existing envelope, `{"error": {"code", "message", "detail"}}`.
 | E38 | Importing an encrypted package with a wrong passphrase fails `DECRYPT_FAILED` (`reason` `passphrase`), and a damaged or truncated file fails `DECRYPT_FAILED` or `PACKAGE_UNREADABLE` and a scrypt work factor above 20 (21, and decimals of thousands of digits, included) fails `DECRYPT_FAILED` before any key derivation, and one that is not a decimal without a sign or leading zero (`0x12`, `018`, `+18`, `0`) fails `PACKAGE_UNREADABLE` (#549); a file cut inside the payload nonce fails `DECRYPT_FAILED`, with no collection, marker, setting, session or package file changed and no work directory left; the right passphrase imports it with every chunk (#27), by `test_export_encryption.py` and suite 05 |
 | E39 | `POST /import` refuses an encrypted package without a passphrase `400 PASSPHRASE_REQUIRED` and a passphrase for any other package `400 PASSPHRASE_NOT_EXPECTED`, before any job; `POST /export` refuses a passphrase outside 12 to 1024 characters, and both refuse one with no UTF-8 form (a lone surrogate), `422 INVALID_PARAMETER` without echoing it; one bad encrypted file never fails `GET /packages` (#27) |
 | E40 | The age implementation passes every applicable C2SP CCTV age testkit vector, and its output decrypts with an independent decryption written from the age specification (#27), by `test_export_encryption.py` |
-| E41 | A package of more than `max_package_members` entries, directories included, fails `PACKAGE_TOO_MANY_MEMBERS`, folders implied by member paths counting once each (a directory member's own folder as its entry, whether that entry comes before or after a file inside the folder, #599; a name with a `..` component or an absolute name is refused `PACKAGE_UNREADABLE` before its folders are counted), and one whose members add up to more than `max_package_expanded_bytes` fails `PACKAGE_TOO_LARGE`, each with its message and `detail`, for `.tar.gz` and `.tar.gz.age` packages alike; a package exactly at a cap imports; a member with a negative size is refused `PACKAGE_UNREADABLE` before its size is counted, and a sparse file (old GNU type `S`, PAX sparse 0.0, 0.1 or 1.0) is refused `PACKAGE_UNREADABLE`; a path needing more folders at once than extraction can make (`RecursionError`) is refused `PACKAGE_UNREADABLE`, with `reason` starting `RecursionError: `, not `IMPORT_FAILED`, through `open_package` and the job (#599); a `.tar.gz` refusal extracts nothing and reads no header after the refusing member, a `.tar.gz.age` refusal leaves at most the cap's bytes, and the job creates no collection and leaves no work directory (#317), by `test_package_limits.py` with caps of 1 MiB and 20 entries set through the environment; a member with a `..` component, a file or a directory, one that resolves inside the work directory but names a folder outside it included, and a member with an absolute name are refused `PACKAGE_UNREADABLE` naming the member, for both package kinds, with none of its folders made, and through the import job the #597 case leaves no folder in `upload_dir` (#597, #911), by `test_package_refusals.py` |
+| E41 | A package of more than `max_package_members` entries, directories included, fails `PACKAGE_TOO_MANY_MEMBERS`, folders implied by member paths counting once each (a directory member's own folder as its entry, whether that entry comes before or after a file inside the folder, #599; a name with a `..` component or an absolute name is refused `PACKAGE_UNREADABLE` before its folders are counted), and one whose members add up to more than `max_package_expanded_bytes` fails `PACKAGE_TOO_LARGE`, each with its message and `detail`, for `.tar.gz` and `.tar.gz.age` packages alike; a package exactly at a cap imports; a member with a negative size is refused `PACKAGE_UNREADABLE` before its size is counted, and a sparse file (old GNU type `S`, PAX sparse 0.0, 0.1 or 1.0) is refused `PACKAGE_UNREADABLE`; a path needing more folders at once than extraction can make (`RecursionError`) is refused `PACKAGE_UNREADABLE`, with `reason` starting `RecursionError: `, not `IMPORT_FAILED`, through `open_package` and the job (#599); a `.tar.gz` refusal extracts nothing and reads no header after the refusing member, a `.tar.gz.age` refusal leaves at most the cap's bytes, and the job creates no collection and leaves no work directory (#317); a GNU long-name or PAX record over 65,536 bytes, one declaring 1 GiB in a small archive, and an old GNU or PAX 1.0 sparse map over that bound are refused `PACKAGE_UNREADABLE` unread, header records exactly at the bound open, header records over 2,048 bytes for each entry the member cap allows are refused `PACKAGE_UNREADABLE`, and so is a global PAX header, each with its message and `detail`, for both package kinds (#908), and so are member names over 1,024 bytes for each entry the member cap allows, read in full at that bound (#1050), by `test_package_limits.py` with caps of 1 MiB and 20 entries set through the environment; a member with a `..` component, a file or a directory, one that resolves inside the work directory but names a folder outside it included, and a member with an absolute name are refused `PACKAGE_UNREADABLE` naming the member, for both package kinds, with none of its folders made, and through the import job the #597 case leaves no folder in `upload_dir` (#597, #911), by `test_package_refusals.py` |
 | E42 | A package's `manifest.json` records `answer_llm` and `build_llm` as `{"model": <name>}`, with `llm` the same as `answer_llm`, at `package_format` 1; with a build model that differs from the answer model, `include_models: true` bundles the embedding and answer models only (#671), by `test_retrieval_import.py` and `validate_package.py` on a real export |
 | E43 | Import checks and installs only this instance's answer model: a build model that differs, absent or not, is neither checked, installed nor noted (#671), by `test_retrieval_import.py` |
 | E44 | A default export is a key export (#676): `<stem>.tar.gz.age` with one `X25519` stanza and `<stem>.tar.gz.age.key` (0600, age's identity layout) beside it, a new key every time, no plaintext archive and nothing left by a failure; the package opens with the key file through import and an independent decryption, every vendored CCTV vector with an X25519 key behaves as its `expect:` says, `KEY_FILE_REQUIRED`, `KEY_FILE_INVALID`, `KEY_FILE_NOT_EXPECTED` and `ENCRYPTION_REQUIRED` refuse before any job, a wrong key fails `DECRYPT_FAILED` (`reason` `key`) touching nothing, and the key file is downloaded once and expired on its own, by `test_export_encryption.py`, `test_package_download.py`, `test_query_only.py` and suites 05, 18 and 24 |

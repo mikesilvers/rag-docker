@@ -548,8 +548,8 @@ GET /health
 ```
 
 Needs no login: the container healthcheck, `stack.sh`, CI and the verify wait loops read it. It answers
-only the overall status (#750): **200** `{"status": "ok"}`, or **503** `{"status": "degraded"}` when any
-downstream service is unreachable, by the same rule and checks as `GET /health/details` below.
+only the overall status (#750): **200** `{"status": "ok"}`, or **503** `{"status": "degraded"}` when Weaviate
+fails its check, Ollama can't be read, or Ollama lacks a required model, by the same rule and checks as `GET /health/details` below.
 
 ```
 GET /health/details
@@ -581,7 +581,8 @@ The full report, for Developers and AI Engineers, with a session or a service ke
 }
 ```
 
-**Response 503** if any downstream service is unreachable. Individual service `status` is `"ok"` or `"error"`.
+**Response 503** if Weaviate fails its check, Ollama can't be read, or Ollama lacks the answer, build or embedding
+model. Individual service `status` is `"ok"` or `"error"`.
 
 `llm` is the answer model (`ANSWER_LLM_MODEL`), `build_llm` the build model (`BUILD_LLM_MODEL`), each
 falling back to `LLM_MODEL` (#671); a missing one of either makes the response 503. `same_model` is true when
@@ -590,6 +591,9 @@ its exact `name:tag`, a name without a tag being `:latest` (#673). `version` is 
 (`GET /api/version`), or `null`; it never affects the status (#673). With an external Ollama (§2.7) `resources` is
 `{"memory": {"status": "external", "note": ...}, "ollama_loaded": [...]}`: no Docker-memory recommendation, and
 what Ollama has loaded, information only.
+
+**Ollama is probed with one `GET /api/tags`**, with a 10 s timeout; the models are checked against that list. If the
+call fails, `llm`, `build_llm` and `embed` all read `error`.
 
 **Weaviate is probed through the client, not over plain HTTP.** A bare `GET
 /v1/.well-known/ready` cannot detect a client/server version mismatch: the server
@@ -605,7 +609,7 @@ hung connect cannot stall past the container healthcheck's own 5 s limit.
 | `allocated_gb` | `MemTotal` from `/proc/meminfo`, which on Docker Desktop is the VM's total memory |
 | `recommended_minimum_gb` | From `RECOMMENDED_MEMORY_GB` (default 12) |
 | `status` | `ok`, `below_recommended`, or `unknown` if `/proc/meminfo` is unreadable |
-| `note` | Present only when below recommended; states what to change |
+| `note` | Present when `status` is `below_recommended` (states what to change), `unknown` (says why memory couldn't be read) or `external` (§2.7) |
 
 The guest always sees slightly less than the figure configured in Docker Desktop
 — 12288 MiB configured reads as 11.7 GB, roughly 5% lost to VM overhead — so the
@@ -715,6 +719,9 @@ ignore valid HNSW settings.
 
 **Response 409** if collection already exists.
 
+**Response 500** `CREATE_FAILED` when the collection's access state (§3.1.8) or the collection itself can't be
+created. The cause is logged, not returned.
+
 **Response 503** `SERVICE_UNAVAILABLE` when Weaviate can't be read to check whether the
 collection exists (#366). No collection is created; `detail` is `{"collection": "<name>"}`.
 The cause is logged, not returned.
@@ -734,8 +741,10 @@ collection without it answers `400`, not `404` (#302). The UI and the MCP tool
 
 **Response 200:**
 ```json
-{ "name": "Documents", "status": "deleted", "objects_removed": 1842 }
+{ "name": "Documents", "objects_deleted": 1842 }
 ```
+
+`objects_deleted` is the number of objects the collection held when it was deleted.
 
 Before deletion, resolves the backend's canonical collection name. After successful backend deletion, removes retained source documents and ingest/retrieval configurations for both the canonical name and its lowercase-first-character alias, regardless of the spelling used in the request. Only that first-character alias matches; distinct collection names are not case-folded or swept. Matching sessions for both spellings are preserved and durably marked orphaned. Also removes both spellings from `collection_registry.json`. Import-replace reports the number of retained sessions across both spellings. Deleting an original collection preserves distinct retained recovery copies; explicitly deleting a retained recovery collection retires only its matching ownership journal and snapshots.
 
@@ -795,6 +804,8 @@ the collection being deleted (#336). After the delete, admission behaves as befo
 `404 COLLECTION_NOT_FOUND`). Deletions an import-replace or a tune makes of its own target are
 not subject to these checks.
 
+**Response 500** `DELETE_FAILED` when the delete fails. The cause is logged, not returned.
+
 ---
 
 #### 3.1.3 Ingest
@@ -838,6 +849,9 @@ Invalid multipart settings, including values that aren't numbers, return **422
 sanitized field errors in `error.detail`. Raw input/error-context values are omitted from validation replies
 so non-finite input also produces a serializable 422. Defaults remain unchanged.
 
+A missing required form field (`collection` or `files`) is a request error, not a settings error: it answers
+**422 `INVALID_PARAMETER`**.
+
 **Response 202 (accepted, async):**
 ```json
 {
@@ -847,6 +861,9 @@ so non-finite input also produces a serializable 422. Defaults remain unchanged.
   "collection": "Documents"
 }
 ```
+
+`files_queued` is the number of file parts in the request, a ZIP counting as one; it isn't the number of
+documents ingested.
 
 Ingest runs asynchronously. Progress is polled via `/ingest/job/{job_id}`.
 
@@ -866,6 +883,7 @@ unreadable member, is refused as a whole; nothing is repaired or recovered.
 | 400 | `ARCHIVE_TOO_MANY_MEMBERS` | one ZIP holds more than `max_zip_members` entries (5,000 by default; below, #28) |
 | 400 | `ARCHIVE_RATIO_TOO_HIGH` | a ZIP member of 1 MiB or more expands to more than `max_zip_member_ratio` times its compressed size (200 by default; below, #28) |
 | 400 | `UPLOAD_WRITE_FAILED` | a filesystem error while saving the upload or extracting a member (disk full, name too long, ...); the message gives the reason |
+| 404 | `COLLECTION_NOT_FOUND` | the collection doesn't exist, or the caller may not use it (§3.1.8, #606); nothing is saved or queued |
 | 409 | `COLLECTION_DELETING` | a delete of the collection is in progress (§3.1.2; #302); nothing is saved or queued |
 | 503 | `SERVICE_UNAVAILABLE` | Weaviate can't be read to check that the collection exists (#366); nothing is saved or queued, `detail` is `{"collection": "<name>"}` and the cause is logged, not returned |
 | 500 | `INGEST_FAILED` | anything unexpected; the message says so and the API log holds the traceback, collection and filenames |
@@ -1336,6 +1354,9 @@ When `include_citations` is `true`:
 }
 ```
 
+A citation's `excerpt` is the first 200 characters of the chunk's text. `llm_latency_ms` times the synthesis call
+only; the reformulation call (step 1 below) is counted in neither latency.
+
 A citation's `score` is higher-is-better in every retrieval mode (#376). Citations are listed in
 retrieval order, best match first, so their scores don't increase down the list.
 
@@ -1497,7 +1518,9 @@ The iterator caches 100 objects and selection retains at most `sample_size` cand
   "session_id": "gs_abc123",
   "status": "generating",
   "pairs_total": 20,
-  "pairs_completed": 0
+  "pairs_attempted": 0,
+  "pairs_completed": 0,
+  "pairs_failed": 0
 }
 ```
 
@@ -1535,7 +1558,7 @@ GET /goldstandard/session/{session_id}
 
 Every session response also carries `collection`, `stale`, `orphaned`, and each flag's nullable `_reason` and `_at` metadata. Flags default to false and metadata to null for legacy sessions. Stale means the retained pairs no longer describe current chunks; orphaned means the collection is gone. These warnings do not delete or remap historical pairs.
 
-`status` (session): `"generating"`, `"completed"`, `"failed"`.  
+`status` (session): `"generating"`, `"completed"`, `"failed"`, `"cancelled"`.  
 `status` (pair): `"pending"`, `"approved"`, `"edited"`, `"rejected"`.
 
 The `pairs` array contains only pairs whose generation has completed so far. During generation, pairs are added to the array as each LLM call finishes. `pairs_completed` equals the length of the `pairs` array at any point.
@@ -1607,9 +1630,11 @@ Regenerates one specific pair. Preserves all other pairs in the session.
 
 **Response 404** if the session or pair ID does not exist (same error format as PATCH above): `SESSION_NOT_FOUND` for an unknown session, `PAIR_NOT_FOUND` for an unknown pair in an existing session. Neither calls the model.
 
-**Response 409** (`SESSION_BUSY`) if called while the session's `status` is still `"generating"`.
+**Response 409** (`GENERATION_IN_PROGRESS`) if called while the session's `status` is still `"generating"`.
 
 **Response 504** (`PAIR_GENERATION_TIMEOUT`) if model work passes the 1800-second regeneration deadline. The existing pair is unchanged.
+
+**Response 502** (`PAIR_GENERATION_FAILED`) if the model gives no usable pair; the message names the cause. The existing pair is unchanged.
 
 ---
 
@@ -2405,21 +2430,35 @@ Standard error codes:
 | `COLLECTION_EXISTS` | 409 | Collection already exists |
 | `COLLECTION_BUSY` | 409 | Delete refused while an ingest, export, import, tune or gold-standard generation job is active for the collection; generation could not get the collection's writer guard within one second |
 | `COLLECTION_DELETING` | 409 | A new ingest, export, tune or generation job refused while a delete of its collection is in progress (an import job fails with it) |
+| `CREATE_FAILED` | 500 | `POST /collections`: the collection's access state or the collection itself couldn't be created; the cause is logged, not returned |
+| `DELETE_FAILED` | 500 | `DELETE /collections/{name}`: the delete failed; the cause is logged, not returned |
+| `EXPORT_IN_PROGRESS` | 409 | `POST /export`: an export of the collection is already running |
+| `IMPORT_IN_PROGRESS` | 409 | `POST /import`: the package is already being imported; as an import job's `error_code`, another import into the same target is running |
+| `TUNE_IN_PROGRESS` | 409 | The collection is already being tuned |
+| `SOURCE_INDEX_INVALID` | 409 | The collection's retained source index is invalid (`/tune/rechunk`, `/tune/reembed` with chunking fields, `GET /tune/{collection}`) |
 | `EXPORT_STARTING` | 409 | An export of the collection is still storing its first record after 30 s; no `job_id`; retry shortly |
-| `INVALID_FILE_TYPE` | 422 | Uploaded file type not supported |
+| `NO_SUPPORTED_FILES` | 400 | Nothing in an upload (`POST /ingest/upload`, `POST /prepare/upload`) is a supported type (§3.1.3) |
+| `ARCHIVE_UNREADABLE` | 400 | An uploaded ZIP is damaged: it can't be opened or a member can't be read (§3.1.3) |
+| `ARCHIVE_UNSUPPORTED` | 400 | An uploaded ZIP has a password-protected member or one in a compression method the server can't read (§3.1.3) |
+| `ARCHIVE_TOO_LARGE` | 400 | An upload's ZIPs expand to more than `max_zip_expanded_bytes` in all (§3.1.3) |
+| `ARCHIVE_TOO_MANY_MEMBERS` | 400 | An uploaded ZIP holds more than `max_zip_members` entries (§3.1.3) |
+| `ARCHIVE_RATIO_TOO_HIGH` | 400 | A member of 1 MiB or more in an uploaded ZIP expands to more than `max_zip_member_ratio` times its compressed size (§3.1.3) |
+| `UPLOAD_WRITE_FAILED` | 400 | A filesystem error while saving an upload or extracting a member (§3.1.3) |
 | `DUPLICATE_NAMES` | 409 | Document preparation (§3.1.11): two selected documents have parts with one name (import), or two inputs of one upload have one name (upload, #640) |
 | `IMPORT_TOO_LARGE` | 409 | A preparation import (§3.1.11) whose selected parts total more than 512 MB, one upload's limit; nothing is staged; import in smaller selections |
-| `JOB_NOT_FOUND` | 404 | Ingest job ID not found |
+| `JOB_NOT_FOUND` | 404 | No ingest, export, import, tune or document-preparation job has the ID (`GET /ingest/job/{job_id}`, `GET /export/job/{job_id}`, `GET /import/job/{job_id}`, `GET /tune/job/{job_id}`, `GET /prepare/job/{job_id}`, `POST /prepare/job/{job_id}/cancel`); on the ingest, export and import routes, also a job on a collection the caller may not use (§3.1.8, #606) |
 | `SERVICE_UNAVAILABLE` | 503 | Weaviate or Ollama unreachable |
 | `NOT_FOUND` | 404 | No API route matches the path |
 | `METHOD_NOT_ALLOWED` | 405 | The route doesn't accept the request's method |
 | `INTERNAL_ERROR` | 500 | An unexpected error no route handles; the cause is logged, not returned |
+| `HELP_RENDER_FAILED` | 500 | `GET /help/transfer`: a help template is invalid or can't be read |
 | `INVALID_PARAMETER` | 422 | Request parameter out of range or invalid |
 | `INVALID_SETTINGS` | 422 | Multipart chunking settings invalid before ingest work |
 | `SESSION_NOT_FOUND` | 404 | Gold standard session ID not found |
 | `PAIR_CHANGED_DURING_REGENERATION` | 409 | Target changed during model generation; acknowledged edit retained |
 | `SESSION_WRITE_FAILED` | 503 | Failure before replacement; prior session snapshot unchanged |
 | `PAIR_GENERATION_TIMEOUT` | 504 | Regeneration model deadline exceeded; existing pair unchanged |
+| `PAIR_GENERATION_FAILED` | 502 | Regeneration got no usable pair from the model; existing pair unchanged |
 | `SESSION_DURABILITY_UNCERTAIN` | 503 | Replacement published but directory durability uncertain; refresh before retry |
 | `CONFIRMATION_REQUIRED` | 400 | Destructive operation called without `?confirm=true` |
 | `INVALID_PATH` | 400 | Gold-standard export name breaks the name rule (1-128 ASCII letters, digits, `_`, `-`, `.` or spaces, ending in `.json`), or the name in the exports folder is not a regular file |
@@ -2433,7 +2472,7 @@ Standard error codes:
 | `KEY_FILE_NOT_EXPECTED` | 400 | `POST /import` with a `key` for an unencrypted package (#676) |
 | `EXPORTS_FOLDER_INVALID` | 409 | Gold-standard save or download refused: `goldstandard_exports` in `UPLOAD_DIR` is a file or a symbolic link, not a directory; move or rename it |
 | `PAIR_NOT_FOUND` | 404 | pair_id not found within the given session |
-| `SESSION_BUSY` | 409 | Operation not allowed while session is still generating |
+| `GENERATION_IN_PROGRESS` | 409 | `POST /goldstandard/regenerate` while the session is still generating |
 | `HISTORICAL_SESSION` | 409 | Explicit historical export choice required for stale/orphaned session |
 | `SETUP_REQUIRED` | 503 | No account exists yet; run `python -m auth bootstrap` (§3.1.8) |
 | `AUTH_REQUIRED` | 401 | No valid session: none, unknown, ended or of a disabled user |
@@ -2687,7 +2726,8 @@ follows the job-and-poll pattern.
 
 `on_conflict` is **required and has no default** — silently choosing a policy
 could destroy a collection the caller did not mean to touch. It is one of
-`abort`, `rename` or `replace` (spec §6.4).
+`abort`, `rename` or `replace` (spec §6.4). A missing `on_conflict`, or any other value, answers
+**422 `INVALID_PARAMETER`**.
 
 An encrypted package, one whose name ends in `.tar.gz.age`, takes the secret its age header names (#676). A key
 package takes `key`, the text of its key file (at most 4096 characters), which is never stored, logged, attached to
@@ -2759,6 +2799,7 @@ GET /import/job/{job_id}
   "fidelity": "with-sources",
   "renamed": true,
   "notes": ["3 gold-standard session(s) restored"],
+  "restored_sessions": [],
   "error": null,
   "error_code": null,
   "error_detail": null,
@@ -2769,7 +2810,9 @@ GET /import/job/{job_id}
 `collection` is the name actually imported under and differs from
 `original_collection` when `rename` resolved a collision. On failure,
 `error_code` is one of the codes in `RAG_EXPORT_SPECIFICATIONS.md` §11 and
-`error_detail` names the offending file, model or collection.
+`error_detail` names the offending file, model or collection. `restored_sessions` lists the
+gold-standard sessions the import restored, each `{source_session_id, session_id, collection}`;
+it is empty when none was.
 
 An import whose run is cancelled reads `failed` with `error_code` `IMPORT_FAILED` and the
 `error` "CancelledError: the import was cancelled before it finished. Start the import again."
@@ -2784,6 +2827,8 @@ message (#932).
 
 Validation order, the conflict policies and the atomicity guarantees are
 specified in `RAG_EXPORT_SPECIFICATIONS.md` §6.
+
+**404 `JOB_NOT_FOUND`** for an unknown id.
 
 ---
 
@@ -2801,6 +2846,10 @@ long-running and return `202` + `job_id`.
 | `/tune/rechunk` | re-splits the retained originals and rebuilds | `with-sources` |
 | `/tune/reembed` | regenerates vectors; with chunking fields it re-chunks too | chunking fields need `with-sources` |
 | `/tune/reindex` | changes `index_type` or `distance_metric`, reusing the existing vectors | nothing |
+
+`/tune/reindex` takes `index_type` (`hnsw` or `flat`) and `distance_metric` (`cosine`,
+`dot` or `l2-squared`), both optional; an omitted one keeps the collection's current
+value. Any other value answers 422.
 
 Chunking fields (`chunking_strategy`, `chunk_size`, `chunk_overlap`,
 `similarity_threshold`, `min_chunk_size`) are optional; an omitted field takes the
@@ -2834,7 +2883,8 @@ ingest default.
   chunk set) or a retained original is missing from disk. The coverage refusal's
   `error_detail.uncovered_source_files` names the stored source files a rebuild
   would not reproduce, at most 10 (the first in sorted order), and
-  `uncovered_source_files_omitted` counts the rest (#208).
+  `uncovered_source_files_omitted` counts the rest (#208). A re-chunk that
+  produces no chunks is also refused this way, before the original is replaced.
 - Re-chunking rebuilds only the names that have stored chunks (#311). A name the
   retained index lists without stored chunks (for example a file that produced no
   chunks at ingest) is skipped, not brought back; the index keeps it.
@@ -2877,6 +2927,9 @@ retained original, or a retained original is missing from disk. `note` says
 which; when no retained original has stored chunks it says so, whatever else
 holds.
 
+- **404 `COLLECTION_NOT_FOUND`** for a collection that doesn't exist or that the
+  caller may not use (§3.1.8).
+- **409 `SOURCE_INDEX_INVALID`** when the retained source index is invalid.
 - **503 `SERVICE_UNAVAILABLE`** when Weaviate can't be read for the options
   (#349). The cause is logged, not returned.
 
@@ -2899,13 +2952,17 @@ holds.
 GET /tune/job/{job_id}
 ```
 
-Reports `status`, `chunks_total`, `chunks_written`, `notes` (including how many
-gold-standard sessions were marked stale) and, on failure, `error_code`. For a re-chunk, or a
+Reports `job_id`, `status`, `collection`, `operation`, `chunks_total`, `chunks_written`,
+`notes` (including how many gold-standard sessions were marked stale), `error`, `error_code`
+and `error_detail`. `status` is `queued`, `running`, `completed` or `failed`; `error`,
+`error_code` and `error_detail` are set on failure. For a re-chunk, or a
 re-embed with chunking parameters, `chunks_total` counts the chunks staged so far (#312).
 A job whose run is cancelled reads `failed` with `error_code` `TUNE_FAILED` and an `error`
 saying it was cancelled before it finished. A cancellation after cutover runs the failure path's
 recovery reporting: the error names the retained copy, and `error_detail` holds `recovered_as`
 and `sidecar_snapshots` (#870).
+
+**404 `JOB_NOT_FOUND`** for an unknown id.
 
 ---
 
@@ -2924,6 +2981,9 @@ renders the markdown rather than holding its own copy, so the page cannot drift
 from what ships inside a package. The embedding dimensions quoted in the page
 come from a real embedding call, not a constant.
 
+**Response 500** `HELP_RENDER_FAILED` when a help template is invalid or can't be read. The
+cause is logged, not returned.
+
 ---
 
 ```
@@ -2931,7 +2991,10 @@ GET /packages
 ```
 
 Lists the packages sitting in `./exports` — both those exported here and those
-dropped in to be imported.
+dropped in to be imported. Only files named `ragpkg-*.tar.gz` and
+`ragpkg-*.tar.gz.age` are listed: a package renamed to any other name is not
+listed, so the Transfer page doesn't offer it, though `POST /import` still
+imports it by its filename.
 
 **Response 200:**
 ```json
@@ -2979,6 +3042,13 @@ decompressed to list it (#383). New packages put the manifest first
 past, which is slower but works. The manifest read is bounded at 16 MiB: a larger
 manifest is not read and its package is listed `readable: false`, as is one whose
 manifest is missing, damaged, not UTF-8, not valid JSON or not a JSON object.
+The listing reads each header with import's header-record and member-name bounds
+(`RAG_EXPORT_SPECIFICATIONS.md` §6.2), so a crafted header record is refused
+before it is read, and a package those bounds refuse is listed `readable: false`
+(#1050). It also counts entries as import does, folders a path implies included,
+and lists a package with more than `max_package_members` entries up to its
+manifest `readable: false` (#1053), and it keeps only the member it is reading,
+not every member it has read past (#1062).
 
 The listed values are typed as in the manifest (`RAG_EXPORT_SPECIFICATIONS.md`
 §4.4): `collection` an object, its `name` a string and its `chunk_count` an
@@ -3362,6 +3432,10 @@ Chunk:
 ```json
 { "question": "...", "answer": "...", "ground_truth": "..." }
 ```
+
+A reply is read this way: a Markdown code fence at its start or end is removed; then each `{` is tried in order, and
+the first that decodes to a JSON object is the reply's object, whatever text follows it. A reply with no `{`, or none
+that decodes to an object, has no JSON object.
 
 Each chunk gets at most three attempts. A reply is usable when it holds a JSON object whose `question` and `answer` are nonempty strings and whose `ground_truth` is a nonempty string or left out; a left-out `ground_truth` defaults to the validated `answer`. A missing `question` or `answer`, or a null, list, object, number, boolean or blank value in any of the three, makes the reply unusable, and such a value is never stored as its Python representation. After an unusable reply the API asks again with the same user message, up to two more times, adding one of these texts to the end of the system prompt. Each starts with a space.
 
@@ -3994,7 +4068,7 @@ Optional telemetry (#282) is configured by API container environment settings, n
 | `RAG_OTEL_HEADERS_FILE` | none | Mounted JSON regular file with `Authorization` and/or `X-Api-Key`; at most 8 KiB, 2 KiB per value; requires an HTTPS endpoint |
 | `RAG_OTEL_CA_FILE` | none (bundled roots) | Mounted PEM CA bundle (a regular file); at most 1 MiB; must load as a CA bundle; replaces the bundled roots; requires an HTTPS endpoint (#356) |
 | `RAG_OTEL_SERVICE_NAME` | `rag-api` | 1–64 ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit |
-| `RAG_OTEL_SERVICE_VERSION` | `1.4.0` | As `RAG_OTEL_SERVICE_NAME` |
+| `RAG_OTEL_SERVICE_VERSION` | `1.4.1` | As `RAG_OTEL_SERVICE_NAME` |
 | `RAG_OTEL_ENVIRONMENT` | `development` | As `RAG_OTEL_SERVICE_NAME` |
 | `RAG_OTEL_TRACES`, `RAG_OTEL_LOGS`, `RAG_OTEL_METRICS` | `true` | Exact `true` or `false` |
 | `RAG_OTEL_SAMPLE_RATIO` | `1.0` | Finite 0–1 |
@@ -4915,8 +4989,8 @@ progress bar, always reaches the total), `pairs_completed` (pairs that exist) an
       *Evidence: `scripts/tests/test_collection_registry.py` (suite 01) and `scripts/tests/test_settings_persistence.py` (suite 07); the folder-fsync checks and the startup check (a leftover still there after the lifespan) fail on the code before #445.*
 - [x] A settings save fsyncs its temporary file before the replacement, and a failed fsync fails the save with the old value kept and no temporary file; API startup removes the `.<name>.json.<8 random>.tmp` files of interrupted settings saves in `ingest_configs/` and `retrieval_configs/`, keeping the saved settings, look-alike names and sub-folders, removing a link without following it, logging one it can't remove and not creating a missing folder; a registry sweep that fails at startup is logged and startup and the later sweeps carry on; the API's five folder fsyncs share one helper (#488).
       *Evidence: `scripts/tests/test_settings_persistence.py` (suite 07: the temporary-file fsync before the replace, a failed one, the sweep's names, and a real lifespan run removing leftovers in both folders) and `scripts/tests/test_collection_registry.py` (suite 01: a lifespan run whose registry sweep raises); the settings checks fail on the code before #488, and the registry one fails without the try/except around that sweep.*
-- [x] `GET /packages` reads each package only up to its top-level manifest, with the manifest read bounded at 16 MiB; new packages put `manifest.json` first in the archive; a package with an oversized, missing or unreadable manifest is listed `readable: false` while the listing still answers 200 (#383).
-      *Evidence: `scripts/tests/test_package_listing.py` in the built API image with `--network none` (suite 05): a package cut off after its manifest still lists, listing reads under 1 MiB of a package carrying 8 MiB after its manifest, an oversized manifest is refused unread, a manifest of exactly 16 MiB lists while one byte more is refused, and seven kinds of unreadable file are each listed `readable: false`; its cut-off, bytes-read, oversized-manifest, JSON-array and archive-order checks fail on the code before #383. `validate_package.py` checks a real export puts the manifest first, and suite 05 checks that `GET /packages` lists that export as readable with its collection, chunk count, fidelity and creation time.*
+- [x] `GET /packages` reads each package only up to its top-level manifest, with the manifest read bounded at 16 MiB; new packages put `manifest.json` first in the archive; a package with an oversized, missing or unreadable manifest is listed `readable: false` while the listing still answers 200 (#383); it counts entries as import does, folders a path implies included, and a package with more than `max_package_members` (env `MAX_PACKAGE_MEMBERS`) entries up to its manifest is listed `readable: false` while one at the cap lists (#1053).
+      *Evidence: `scripts/tests/test_package_listing.py` in the built API image with `--network none` (suite 05): a package cut off after its manifest still lists, listing reads under 1 MiB of a package carrying 8 MiB after its manifest, an oversized manifest is refused unread, a manifest of exactly 16 MiB lists while one byte more is refused, and seven kinds of unreadable file are each listed `readable: false`; a 200 MiB GNU long-name record is refused unread (under 16 MiB of allocations), a PAX record over 65,536 bytes and a global PAX header are listed `readable: false`, a package the writer writes lists, and member names over 1,024 bytes for each entry the member cap allows are listed `readable: false` (#1050); a package with more entries than the member cap, implied folders counted, is listed `readable: false` and one at the cap lists (#1053), and members read past are not kept (#1062); its cut-off, bytes-read, oversized-manifest, JSON-array and archive-order checks fail on the code before #383. `validate_package.py` checks a real export puts the manifest first, and suite 05 checks that `GET /packages` lists that export as readable with its collection, chunk count, fidelity and creation time.*
 - [x] `GET /packages` lists a package whose manifest has a wrongly typed listed value (`collection` not an object, `name`, `fidelity` or `created_at` not a string, `chunk_count` not an integer) as `readable: false` with null metadata, never coercing it, and still answers 200; a `null` or absent value is listed as `null` (#451).
       *Evidence: `scripts/tests/test_package_listing.py` in the built API image with `--network none` (suite 05): eight wrongly typed manifests are each listed `readable: false` beside a readable package, and `collection: null` and absent values list as `null`; both checks fail on the code before #451 (the listing answered 500).*
 - [x] Export with a `passphrase` writes `<stem>.tar.gz.age`, an age v1 scrypt (passphrase) file at work factor 18 that the same passphrase decrypts to the package an unencrypted export would write, with no unencrypted archive written and the package streamed in 64 KiB chunks; the README and `retrieve.py` name the `.age` file; a passphrase outside 12 to 1024 characters is refused 422 without being echoed; export and import jobs report `encrypted` and never hold the passphrase; `GET /packages` lists an encrypted package with `encrypted: true` and null metadata, without scrypt (#27).
@@ -4967,7 +5041,7 @@ progress bar, always reaches the total), `pairs_completed` (pairs that exist) an
   *Evidence: `scripts/tests/test_backup_scripts.py`, run on the host by suite 01 with the docker CLI on throwaway volumes of its own random project (removed afterwards), from a scratch checkout with its own `HOME`: the backup folder holds only the archives (`age-encryption.org/v1`, an X25519 stanza) and keys, with their modes, and no gzip or tar stream; six keys over two runs all differ; a missing `lan_certs` is skipped and a running container of the project is stopped, not removed; the prefix and location refusals, and the checkout named in another case refused (where the filesystem ignores case); a Docker error in the key step shown, with no line holding a secret key; a volume holding such a folder is backed up without it, the folder left in place, and restored without it; the image pins, the tag following the whole Dockerfile and the age folder (a stub docker: a new digest or an added instruction gives a new tag, a comment or a blank line doesn't, #856; an added or changed parser directive gives a new tag, a `# key=value` comment after the first comment doesn't; a file added to or changed in `scripts/age` gives a new tag and removing it gives the tag back; a file in a subfolder counts by its path, an empty subfolder doesn't count, and a link counts by its target, #862; an unreadable entry in `scripts/age` stops `rb_image` before any docker call, #937), and `*.key` in `.gitignore`.*
 - [x] `scripts/restore.sh` takes each archive with its key file, and first decrypts every archive with its key and reads it to its end: a missing key file or argument, a wrong key, or a damaged or cut archive is refused with `Nothing was stopped, emptied or restored.`, as is a volume that doesn't exist; only then, after confirmation, does it stop the project's running containers and replace each volume's contents, decrypting while streaming into a staging folder in the volume that is swapped in only once the extraction has succeeded, so a failed extraction leaves the volume unchanged (#848, #852). A staging folder left by an interrupted restore is removed by the next restore (#856). A failed check shows what age or Docker said (#852).
   *Evidence: `scripts/tests/test_backup_scripts.py` (suite 01): a backup then a restore of five volumes gives back every file, folder, link, mode, owner and digest; a wrong key, a missing key file, a damaged and a cut archive each leave the volume unchanged and the project's container running, and a wrong key or a Docker error in the check shows what age or Docker said; an extraction that fails after the check (a damaged copy fed to it by a docker wrapper) leaves the volume unchanged, the volume root's mode and owner included.*
-- [x] Every pull request to `develop` or `main` runs the verification suite in CI (#24): `.github/workflows/verify.yml` on `ubuntu-latest`, with `RAG_SKIP_SLOW=1`, on the disposable verify project (`stack.sh up`, `all.sh`, `stack.sh down`, never `RAG_VERIFY_LIVE`). It always uploads the compose logs as an artifact and caches the Ollama models under a key built from the model names `ollama/entrypoint.sh` pulls. It runs with `contents: read` only and no secrets, and pins every action, all GitHub's own, to a full commit SHA. The README shows its status badge.
+- [x] Every pull request to `develop` or `main`, and every push to `develop` (#1036), runs the verification suite in CI (#24): `.github/workflows/verify.yml` on `ubuntu-latest`, with `RAG_SKIP_SLOW=1`, on the disposable verify project (`stack.sh up`, `all.sh`, `stack.sh down`, never `RAG_VERIFY_LIVE`). It always uploads the compose logs as an artifact and caches the Ollama models under a key built from the model names `ollama/entrypoint.sh` pulls. It runs with `contents: read` only and no secrets, and pins every action, all GitHub's own, to a full commit SHA. The README shows its status badge.
   *Evidence: `scripts/tests/test_ci_workflow.py`, run on the host by suite 01 as the check `the CI workflow runs the verify suite on every pull request (#24)`, checks the trigger, permissions, pins, step order, the always-run logs, upload and teardown, the cache key and save conditions, the badge and the embedded copies; it fails on the code before #24. The workflow's own run on the #24 pull request is its first execution.*
 
 ### 10.6 Authentication (#25)

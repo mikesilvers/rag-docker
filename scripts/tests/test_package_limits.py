@@ -111,8 +111,11 @@ def gnu_header(name, size, kind=tarfile.REGTYPE):
     return info.tobuf(format=tarfile.GNU_FORMAT)
 
 
-def pax_header(records):
-    """A PAX extended header holding `records` in order, repeated keywords kept."""
+def pax_header(records, kind=tarfile.XHDTYPE):
+    """A PAX extended header holding `records` in order, repeated keywords kept.
+
+    `kind` tarfile.XGLTYPE makes it a global header instead.
+    """
     body = b""
     for key, value in records:
         record = f" {key}={value}\n".encode()
@@ -122,7 +125,7 @@ def pax_header(records):
         body += str(length).encode() + record
     info = tarfile.TarInfo("././@PaxHeader")
     info.size = len(body)
-    info.type = tarfile.XHDTYPE
+    info.type = kind
     return info.tobuf(format=tarfile.USTAR_FORMAT) + block(body)
 
 
@@ -170,6 +173,40 @@ def sparse_tar(kind):
     return gzip.compress(gnu_header(TOP, 0, tarfile.DIRTYPE)
                          + gnu_header(f"{TOP}/manifest.json", len(MANIFEST)) + block(MANIFEST)
                          + member + b"\0" * 1024)
+
+
+def header_tar(*members):
+    """The top directory, the manifest, then the raw `members` and the end-of-archive blocks."""
+    return gzip.compress(gnu_header(TOP, 0, tarfile.DIRTYPE)
+                         + gnu_header(f"{TOP}/manifest.json", len(MANIFEST)) + block(MANIFEST)
+                         + b"".join(members) + b"\0" * 1024)
+
+
+def long_name(name, declared=None):
+    """A GNU long-name record holding `name`, then an empty regular file's header.
+
+    `declared` overrides the size the record's header declares.
+    """
+    data = name.encode() + b"\0"
+    size = len(data) if declared is None else declared
+    return (gnu_header("././@LongLink", size, tarfile.GNUTYPE_LONGNAME) + block(data)
+            + gnu_header(name[:100], 0))
+
+
+# Header records (#908): per member at most 65,536 bytes; per package 2,048 bytes for each
+# entry the member cap allows, so 40,960 with the 20-entry cap.
+RECORDS_MAX = 65536
+PACKAGE_RECORDS_MAX = 2048 * CAP_MEMBERS
+# Member names (#1050): 1,024 bytes for each entry the member cap allows, so 20,480.
+NAME_BYTES_MAX = 1024 * CAP_MEMBERS
+
+
+def names_message(archive_name):
+    return (f"'{archive_name}' has more than 20,480 bytes of member names (1,024 for each "
+            f"entry MAX_PACKAGE_MEMBERS allows), so nothing from it was imported.")
+OVERSIZED = f"{TOP}/" + "a" * 70000
+RECORDS_MESSAGE = ("Package contains an entry with more than 65,536 bytes of archive header records "
+                   "(long names, PAX records or a sparse map), which is not allowed.")
 
 
 def folder_tar(names):
@@ -332,6 +369,12 @@ class DefaultTests(unittest.TestCase):
         fields = type(settings).model_fields
         self.assertEqual(fields["max_package_expanded_bytes"].default, 16 * 1024 ** 3)
         self.assertEqual(fields["max_package_members"].default, 100000)
+
+    def test_the_name_bound_with_the_default_cap(self):
+        # Reviewer (#1050): 1,024 bytes of names for each entry, 102,400,000 at the default cap.
+        self.assertEqual(packager.NAME_BYTES_PER_ENTRY, 1024)
+        with patch.object(settings, "max_package_members", 100000):
+            self.assertEqual(packager._Budget("p").max_name_bytes, 102_400_000)
 
 
 class OpenPackageTests(Fixture):
@@ -659,6 +702,279 @@ class OpenPackageTests(Fixture):
         archive.write_bytes(out.getvalue())
         error, _dest = self.refused(archive, "PACKAGE_UNREADABLE")
         self.assertEqual(error.detail, {"member": f"{TOP}/link"})
+
+    def refused_records(self, data, code="PACKAGE_UNREADABLE"):
+        """Each package kind of `data` is refused, a .tar.gz with nothing extracted."""
+        errors = []
+        for encrypted in (False, True):
+            with self.subTest(encrypted=encrypted):
+                archive = self.package(None, encrypted, data)
+                error, dest = self.refused(archive, code)
+                if not encrypted:
+                    self.assertEqual(list(dest.iterdir()), [])
+                errors.append((archive, error))
+        return errors
+
+    def test_an_oversized_long_name_is_refused(self):
+        # tarfile would read the whole GNU long-name record before the member is checked (#908).
+        for _archive, error in self.refused_records(header_tar(long_name(OVERSIZED))):
+            self.assertEqual(error.message, RECORDS_MESSAGE)
+            self.assertEqual(error.detail, {"limit": RECORDS_MAX})
+
+    def test_an_oversized_pax_record_is_refused(self):
+        data = header_tar(pax_header([("path", OVERSIZED)]) + gnu_header(f"{TOP}/short", 0))
+        for _archive, error in self.refused_records(data):
+            self.assertEqual(error.message, RECORDS_MESSAGE)
+            self.assertEqual(error.detail, {"limit": RECORDS_MAX})
+
+    def test_a_huge_declared_record_is_never_read(self):
+        # The header declares 1 GiB; the archive holds a few bytes. Refused before the read,
+        # not as an archive cut short.
+        data = header_tar(long_name(f"{TOP}/f", declared=1 << 30))
+        for _archive, error in self.refused_records(data):
+            self.assertEqual(error.message, RECORDS_MESSAGE)
+            self.assertEqual(error.detail, {"limit": RECORDS_MAX})
+
+    def test_header_records_at_the_bound_open(self):
+        # A PAX header block and a 64,900-character record padded to 65,024 bytes: 65,536 in
+        # all. 65,100 characters pad to 65,536, one block over. The member cap is raised so
+        # the package bound doesn't decide first.
+        def member(width):
+            return pax_header([("comment", "x" * width)]) + gnu_header(f"{TOP}/f", 0)
+        self.assertEqual(len(member(64900)) - 512, RECORDS_MAX)
+        with patch.object(settings, "max_package_members", 1000):
+            for encrypted in (False, True):
+                with self.subTest(encrypted=encrypted, at="bound"):
+                    dest, run = self.open(self.package(None, encrypted, header_tar(member(64900))))
+                    run()
+                    self.assertTrue((dest / TOP / "f").is_file())
+            for _archive, error in self.refused_records(header_tar(member(65100))):
+                self.assertEqual(error.detail, {"limit": RECORDS_MAX})
+
+    def test_a_long_sparse_map_is_refused_before_the_sparse_check(self):
+        # Old GNU 'S': 130 extension blocks, each flagged as followed by another (byte 504).
+        extension = bytearray(512)
+        extension[504] = 1
+        raw = bytearray(old_gnu_sparse_header(SPARSE, 0, [], 0))
+        raw[482] = 1
+        raw[148:156] = b" " * 8
+        raw[148:156] = b"%06o\0 " % sum(raw)
+        old = bytes(raw) + bytes(extension) * 129 + bytes(512)
+        # PAX 1.0: a map of 20,000 offset/size pairs, about 80,000 bytes, read from the data.
+        sparse_map = block(b"20000\n" + b"0\n" * 40000)
+        pax = (pax_header([("GNU.sparse.major", 1), ("GNU.sparse.minor", 0),
+                           ("GNU.sparse.realsize", 0), ("GNU.sparse.name", SPARSE)])
+               + gnu_header(f"{TOP}/GNUSparseFile.0/sparse.bin", len(sparse_map)) + sparse_map)
+        # Read a block at a time, they would pass the 20-entry package bound first.
+        with patch.object(settings, "max_package_members", 1000):
+            for kind, member in (("GNU S", old), ("PAX 1.0", pax)):
+                with self.subTest(kind=kind):
+                    for _archive, error in self.refused_records(header_tar(member)):
+                        self.assertEqual(error.message, RECORDS_MESSAGE)
+
+    def test_header_records_over_the_package_bound_are_refused(self):
+        # 12 members with a PAX header block and a 3,072-byte record each: 3,584 bytes, so
+        # 11 come to 39,424 and the 12th would take the package past 40,960.
+        members = [pax_header([("comment", "y" * 3000)]) + gnu_header(f"{TOP}/f{i:02d}", 0)
+                   for i in range(12)]
+        self.assertEqual(len(members[0]) - 512, 3584)
+        for archive, error in self.refused_records(header_tar(*members)):
+            self.assertEqual(error.message,
+                             f"'{archive.name}' has more than 40,960 bytes of archive header "
+                             f"records (2,048 for each entry MAX_PACKAGE_MEMBERS allows), so "
+                             f"nothing from it was imported.")
+            self.assertEqual(error.detail, {"limit": PACKAGE_RECORDS_MAX})
+
+    def test_a_global_pax_header_is_refused(self):
+        # Its records would be kept for the rest of the archive and copied into every member.
+        data = header_tar(pax_header([("comment", "everywhere")], tarfile.XGLTYPE)
+                          + gnu_header(f"{TOP}/g.txt", 0))
+        for _archive, error in self.refused_records(data):
+            self.assertEqual(error.message,
+                             "Package contains a global PAX header, which is not allowed.")
+            self.assertEqual(error.detail, {"member": f"{TOP}/g.txt"})
+
+    def test_an_oversized_long_link_is_refused_before_the_link_check(self):
+        # A GNU long-link record ('K') over the bound, then a symlink: the record is refused
+        # unread, before the link itself would be refused (#908).
+        target = ("t" * 70000).encode() + b"\0"
+        data = header_tar(gnu_header("././@LongLink", len(target), tarfile.GNUTYPE_LONGLINK)
+                          + block(target) + gnu_header(f"{TOP}/link", 0, tarfile.SYMTYPE))
+        for _archive, error in self.refused_records(data):
+            self.assertEqual(error.message, RECORDS_MESSAGE)
+            self.assertEqual(error.detail, {"limit": RECORDS_MAX})
+
+    def test_a_gnu_long_name_under_the_bound_opens(self):
+        # A GNU long-name record (a 200-character path) well under the bound still opens,
+        # for both package kinds.
+        name = f"{TOP}/" + "/".join(["n" * 60] * 3)
+        for encrypted in (False, True):
+            with self.subTest(encrypted=encrypted):
+                dest, run = self.open(self.package(None, encrypted, header_tar(long_name(name))))
+                run()
+                self.assertTrue((dest / name).is_file())
+
+    def test_member_names_over_the_package_bound_are_refused(self):
+        # A name of 21,000 bytes in a PAX path record: its records are within both header
+        # bounds, but with the top directory and the manifest the names pass 20,480 (#1050).
+        name = f"{TOP}/" + "n" * (21000 - len(TOP) - 1)
+        data = header_tar(pax_header([("path", name)]) + gnu_header(f"{TOP}/short", 0))
+        for archive, error in self.refused_records(data):
+            self.assertEqual(error.message, names_message(archive.name))
+            self.assertEqual(error.detail, {"limit": NAME_BYTES_MAX})
+
+    def test_header_records_at_the_package_bound_open(self):
+        # 10 members with a PAX header block and a record padded to 3,584 bytes: 4,096 each,
+        # 40,960 in all, exactly the package bound with the 20-entry cap (#908).
+        def member(i, width):
+            return pax_header([("comment", "z" * width)]) + gnu_header(f"{TOP}/p{i:02d}", 0)
+        width = 3500
+        self.assertEqual(len(member(0, width)) - 512, 4096)
+        members = [member(i, width) for i in range(10)]
+        self.assertEqual(sum(len(m) - 512 for m in members), PACKAGE_RECORDS_MAX)
+        for encrypted in (False, True):
+            with self.subTest(encrypted=encrypted):
+                dest, run = self.open(self.package(None, encrypted, header_tar(*members)))
+                run()
+                self.assertTrue((dest / TOP / "p09").is_file())
+
+    def test_a_package_written_by_the_writer_at_the_member_cap_opens(self):
+        # The writer's tar.add gives each member a PAX header for its mtime (#908): a package
+        # it writes with as many entries as the cap allows stays within the header bounds.
+        stage = self.root / "stage"
+        stage.mkdir()
+        (stage / "manifest.json").write_bytes(MANIFEST)
+        for i in range(CAP_MEMBERS - 2):
+            (stage / f"file-{i:02d}.txt").write_bytes(b"x")
+        for encrypted in (False, True):
+            with self.subTest(encrypted=encrypted):
+                archive = self.exports / ("ragpkg-writer.tar.gz" + (".age" if encrypted else ""))
+                with patch.object(age_stream, "WORK_FACTOR", LOW):
+                    packager._write_archive(stage, TOP, archive,
+                                            PASSPHRASE if encrypted else None)
+                if not encrypted:
+                    with tarfile.open(archive, "r:gz") as tar:
+                        members = tar.getmembers()
+                    self.assertEqual(len(members), CAP_MEMBERS)
+                    self.assertTrue(all("mtime" in m.pax_headers for m in members))
+                dest, run = self.open(archive)
+                run()
+                self.assertEqual(len(list((dest / TOP).iterdir())), CAP_MEMBERS - 1)
+
+
+class HeaderReaderTests(unittest.TestCase):
+    """The reader that bounds header records, and what a member keeps (#908)."""
+
+    def test_member_names_at_the_package_bound_are_read(self):
+        # Names adding up to exactly 20,480 bytes are read in full, as open_package reads
+        # them; one byte more is refused (#1050). Read, not extracted: the bound needs names
+        # of 1,024 bytes or more on average, longer than the host's PATH_MAX (macOS: 1,024).
+        def names(total):
+            fixed = [TOP, f"{TOP}/manifest.json"]
+            left = total - sum(len(n) for n in fixed)
+            per, extra = divmod(left - 9 * (len(TOP) + 4), 9)
+            out = [f"{TOP}/{i:02d}-" + "m" * (per + (extra if i == 8 else 0)) for i in range(9)]
+            self.assertEqual(sum(len(n) for n in fixed + out), total)
+            return out
+
+        def read(total):
+            data = folder_tar(names(total))
+            tarinfo = packager._bounded_tarinfo(packager._Budget("p"))
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz", tarinfo=tarinfo) as tar:
+                return tar.getmembers()
+
+        self.assertEqual(len(read(NAME_BYTES_MAX)), 11)
+        with self.assertRaises(packager.PackageError) as caught:
+            read(NAME_BYTES_MAX + 1)
+        self.assertEqual(caught.exception.message, names_message("p"))
+        self.assertEqual(caught.exception.detail, {"limit": NAME_BYTES_MAX})
+
+    def read_names(self, members):
+        """Read `members` (TarInfo, after the top directory and manifest) through a bounded reader."""
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode="w:gz", format=tarfile.PAX_FORMAT) as tar:
+            top = tarfile.TarInfo(TOP)
+            top.type, top.mode = tarfile.DIRTYPE, 0o755
+            tar.addfile(top)
+            info = tarfile.TarInfo(f"{TOP}/manifest.json")
+            info.size = len(MANIFEST)
+            tar.addfile(info, io.BytesIO(MANIFEST))
+            for member in members:
+                tar.addfile(member)
+        tarinfo = packager._bounded_tarinfo(packager._Budget("p"))
+        with tarfile.open(fileobj=io.BytesIO(out.getvalue()), mode="r:gz", tarinfo=tarinfo) as tar:
+            return tar.getmembers()
+
+    def test_link_names_count_toward_the_name_bound(self):
+        # Reviewer (#1050): the bound adds link names to names. Nine symbolic links with
+        # short names: link names of 2,300 bytes pass 20,480 together, 2,000 don't.
+        def links(length):
+            out = []
+            for i in range(9):
+                link = tarfile.TarInfo(f"{TOP}/link-{i}")
+                link.type, link.linkname = tarfile.SYMTYPE, "t" * length
+                out.append(link)
+            return out
+
+        self.assertEqual(len(self.read_names(links(2000))), 11)
+        with self.assertRaises(packager.PackageError) as caught:
+            self.read_names(links(2300))
+        self.assertEqual(caught.exception.code, "PACKAGE_UNREADABLE")
+        self.assertEqual(caught.exception.message, names_message("p"))
+        self.assertEqual(caught.exception.detail, {"limit": NAME_BYTES_MAX})
+
+    def test_member_names_are_counted_as_utf8_bytes(self):
+        # Reviewer (#1050): names count in UTF-8 bytes, not characters. Nine names of 1,200
+        # characters: ASCII ones (about 10,900 bytes in all) are read; two-byte ones (about
+        # 21,700 bytes) are refused, with fewer characters than the bound.
+        def files(char):
+            return [tarfile.TarInfo(f"{TOP}/{i}-" + char * 1200) for i in range(9)]
+
+        self.assertEqual(len(self.read_names(files("e"))), 11)
+        with self.assertRaises(packager.PackageError) as caught:
+            self.read_names(files("\u00e9"))
+        self.assertEqual(caught.exception.message, names_message("p"))
+
+    def test_names_that_are_not_utf8_are_counted_without_an_error(self):
+        # Reviewer (#1050): tarfile decodes name bytes that aren't UTF-8 as lone surrogates
+        # (surrogateescape), and the name bound counts them with surrogatepass instead of
+        # failing with UnicodeEncodeError. A short such name is read; 25,000 such bytes in a
+        # GNU long-name record, within both header-record bounds, are refused PACKAGE_UNREADABLE.
+        def read(count):
+            name = TOP.encode() + b"/" + b"\xff" * count
+            data = name + b"\0"
+            raw = (gnu_header("././@LongLink", len(data), tarfile.GNUTYPE_LONGNAME) + block(data)
+                   + gnu_header(f"{TOP}/x", 0))
+            tarinfo = packager._bounded_tarinfo(packager._Budget("p"))
+            with tarfile.open(fileobj=io.BytesIO(header_tar(raw)), mode="r:gz",
+                              tarinfo=tarinfo) as tar:
+                return tar.getmembers()
+
+        members = read(100)
+        self.assertEqual(len(members), 3)
+        self.assertEqual(members[-1].name, f"{TOP}/" + "\udcff" * 100)
+        with self.assertRaises(packager.PackageError) as caught:
+            read(25000)
+        self.assertEqual(caught.exception.code, "PACKAGE_UNREADABLE")
+        self.assertEqual(caught.exception.message, names_message("p"))
+        self.assertEqual(caught.exception.detail, {"limit": NAME_BYTES_MAX})
+
+    def test_a_read_with_no_bound_is_refused(self):
+        for args in ((), (-1,), (None,)):
+            with self.subTest(args=args):
+                reader = packager._HeaderReader(io.BytesIO(bytes(2048)), packager._Budget("p"))
+                with self.assertRaises(packager.PackageError) as caught:
+                    reader.read(*args)
+                self.assertEqual(caught.exception.message, RECORDS_MESSAGE)
+
+    def test_members_keep_their_fields_but_not_their_pax_records(self):
+        name = f"{TOP}/" + "long-name/" * 30 + "f"
+        data = folder_tar([name])
+        tarinfo = packager._bounded_tarinfo(packager._Budget("p"))
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz", tarinfo=tarinfo) as tar:
+            members = tar.getmembers()
+        self.assertEqual(members[-1].name, name)
+        self.assertEqual([m.pax_headers for m in members], [{}] * len(members))
 
 
 class RunTests(Fixture):

@@ -12,12 +12,14 @@ packages there. `GET /packages` goes through `main.app` with FastAPI's TestClien
 without the lifespan; nothing reaches a backend.
 """
 import contextlib
+import gzip
 import io
 import json
 import os
 import sys
 import tarfile
 import tempfile
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -314,6 +316,189 @@ class ListingTestCase(unittest.TestCase):
             (f"{STEM}/retrieval_config.json", b"{}")])
         self.assertEqual(packager.read_manifest(path), MANIFEST)
         self.assert_readable(self.listing()[path.name])
+
+    def assert_unreadable(self, path):
+        self.assertEqual(self.listing()[path.name], dict(
+            filename=path.name, size_bytes=path.stat().st_size, readable=False, encrypted=False,
+            encryption="none", key_on_server=False, **NULLS))
+
+    def test_a_huge_long_name_record_is_refused_unread(self):
+        # The listing reads headers through import's bounded reader (#1050): a GNU long-name
+        # record of 200 MiB of zeros, about 200 KB compressed, is refused before it is read.
+        path = self.exports / "ragpkg-huge.tar.gz"
+        size = 200 * 1024 * 1024
+        record = tarfile.TarInfo("././@LongLink")
+        record.type, record.size = tarfile.GNUTYPE_LONGNAME, size
+        with gzip.open(path, "wb") as out:
+            out.write(record.tobuf(format=tarfile.GNU_FORMAT))
+            zeros = bytes(1024 * 1024)
+            for _ in range(size // len(zeros)):
+                out.write(zeros)
+            out.write(tarfile.TarInfo(f"{STEM}/manifest.json").tobuf(format=tarfile.GNU_FORMAT))
+        self.assertLess(path.stat().st_size, 1024 * 1024)
+        tracemalloc.start()
+        try:
+            with self.assertRaises(packager.PackageError) as caught:
+                packager.read_manifest(path)
+            _current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(caught.exception.code, "PACKAGE_UNREADABLE")
+        self.assertEqual(caught.exception.message,
+                         "Package contains an entry with more than 65,536 bytes of archive header "
+                         "records (long names, PAX records or a sparse map), which is not allowed.")
+        self.assertEqual(caught.exception.detail, {"limit": 65536})
+        self.assertLess(peak, 16 * 1024 * 1024)
+        self.assert_unreadable(path)
+
+    def test_oversized_pax_records_and_global_headers_list_unreadable(self):
+        body = json.dumps(MANIFEST).encode()
+
+        def package(name, top_pax=None, global_pax=None):
+            path = self.exports / name
+            with tarfile.open(path, "w:gz", format=tarfile.PAX_FORMAT,
+                              pax_headers=global_pax) as tar:
+                top = tarfile.TarInfo(STEM)
+                top.type, top.mode = tarfile.DIRTYPE, 0o755
+                top.pax_headers = top_pax or {}
+                tar.addfile(top)
+                info = tarfile.TarInfo(f"{STEM}/manifest.json")
+                info.size = len(body)
+                tar.addfile(info, io.BytesIO(body))
+            return path
+
+        cases = {
+            "pax-record": (package("ragpkg-pax.tar.gz", top_pax={"comment": "x" * 70000}),
+                           "Package contains an entry with more than 65,536 bytes"),
+            "global-header": (package("ragpkg-global.tar.gz", global_pax={"comment": "g"}),
+                              "Package contains a global PAX header"),
+        }
+        for case, (path, message) in cases.items():
+            with self.subTest(case=case):
+                with self.assertRaises(packager.PackageError) as caught:
+                    packager.read_manifest(path)
+                self.assertEqual(caught.exception.code, "PACKAGE_UNREADABLE")
+                self.assertTrue(caught.exception.message.startswith(message),
+                                caught.exception.message)
+                self.assert_unreadable(path)
+
+    def test_a_writer_package_lists(self):
+        # Every member the writer writes has a PAX header (#908); the bounded listing reads it.
+        stage = Path(self.tmp.name) / "stage"
+        stage.mkdir()
+        (stage / "manifest.json").write_bytes(json.dumps(MANIFEST).encode())
+        (stage / "README.md").write_bytes(b"readme")
+        (stage / "chunks.jsonl").write_bytes(b"{}\n")
+        path = self.exports / f"{STEM}.tar.gz"
+        packager._write_archive(stage, STEM, path)
+        self.assertEqual(packager.read_manifest(path), MANIFEST)
+        self.assert_readable(self.listing()[path.name])
+
+    def test_member_names_over_the_bound_list_unreadable(self):
+        # Reviewer (#1050): the listing also applies import's bound on member names. With a
+        # 5-entry cap (5,120 bytes of names) the top directory and three 1,842-byte names come
+        # to 5,567 bytes at the fourth member, 3 entries in, so the name bound refuses before
+        # the member cap (#1053); read with a 100-entry cap.
+        body = json.dumps(MANIFEST).encode()
+        members = [(STEM, None)] + [(f"{STEM}/{k}" + "c" * 1799, b"")
+                                    for k in range(3)] + [(f"{STEM}/manifest.json", body)]
+        path = write_archive(self.exports / f"{STEM}.tar.gz", members)
+        with patch.object(settings, "max_package_members", 5):
+            with self.assertRaises(packager.PackageError) as caught:
+                packager.read_manifest(path)
+            self.assertEqual(caught.exception.code, "PACKAGE_UNREADABLE")
+            self.assertEqual(caught.exception.message,
+                             f"'{path.name}' has more than 5,120 bytes of member names (1,024 for "
+                             f"each entry MAX_PACKAGE_MEMBERS allows), so nothing from it was imported.")
+            self.assertEqual(caught.exception.detail, {"limit": 5120})
+            self.assert_unreadable(path)
+        with patch.object(settings, "max_package_members", 100):
+            self.assertEqual(packager.read_manifest(path), MANIFEST)
+
+    def chunks_first(self, name):
+        """A package of its top directory, 20 empty files, then the manifest: 22 entries."""
+        body = json.dumps(MANIFEST).encode()
+        members = [(STEM, None)] + [(f"{STEM}/chunk-{i:02d}", b"") for i in range(20)]
+        return write_archive(self.exports / name, members + [(f"{STEM}/manifest.json", body)])
+
+    def assert_too_many(self, path, cap):
+        with self.assertRaises(packager.PackageError) as caught:
+            packager.read_manifest(path)
+        self.assertEqual(caught.exception.code, "PACKAGE_TOO_MANY_MEMBERS")
+        self.assertEqual(caught.exception.message,
+                         f"'{path.name}' holds more than {cap:,} entries, the most a package may "
+                         f"hold (MAX_PACKAGE_MEMBERS), so nothing from it was imported.")
+        self.assertEqual(caught.exception.detail, {"limit": cap})
+        self.assert_unreadable(path)
+
+    def test_members_over_the_cap_list_unreadable(self):
+        # The listing counts entries as import does (#1053): the manifest's own entry counts,
+        # and so does each folder a path implies.
+        path = self.chunks_first("ragpkg-chunks.tar.gz")
+        with patch.object(settings, "max_package_members", 21):
+            self.assert_too_many(path, 21)
+        with patch.object(settings, "max_package_members", 22):
+            self.assertEqual(packager.read_manifest(path), MANIFEST)
+            self.assert_readable(self.listing()[path.name])
+        body = json.dumps(MANIFEST).encode()
+        deep = write_archive(self.exports / "ragpkg-deep.tar.gz",
+                             [(f"{STEM}/a/b/c/file", b""), (f"{STEM}/manifest.json", body)])
+        with patch.object(settings, "max_package_members", 5):
+            self.assert_too_many(deep, 5)
+        with patch.object(settings, "max_package_members", 6):
+            self.assertEqual(packager.read_manifest(deep), MANIFEST)
+            self.assert_readable(self.listing()[deep.name])
+
+    def test_members_read_past_are_not_kept(self):
+        # tarfile keeps every member it reads; the listing drops each once read (#1062).
+        path = self.chunks_first(f"{STEM}.tar.gz")
+        real_next = tarfile.TarFile.next
+        held = []
+
+        def counted(tar):
+            member = real_next(tar)
+            held.append(len(tar.members))
+            return member
+
+        with patch.object(tarfile.TarFile, "next", counted):
+            self.assertEqual(packager.read_manifest(path), MANIFEST)
+        self.assertEqual(len(held), 23)
+        self.assertLessEqual(max(held), 1)
+
+    def test_members_after_the_manifest_are_not_counted(self):
+        # Reviewer (#1053): the listing counts entries only up to the manifest, since it reads
+        # nothing after it (#383). The top directory and the manifest are 2 entries, followed by
+        # 30 files: listed at a 2-entry cap, unreadable at 1.
+        body = json.dumps(MANIFEST).encode()
+        members = [(STEM, None), (f"{STEM}/manifest.json", body)]
+        path = write_archive(self.exports / f"{STEM}.tar.gz",
+                             members + [(f"{STEM}/chunk-{i:02d}", b"") for i in range(30)])
+        with patch.object(settings, "max_package_members", 2):
+            self.assertEqual(packager.read_manifest(path), MANIFEST)
+            self.assert_readable(self.listing()[path.name])
+        with patch.object(settings, "max_package_members", 1):
+            self.assert_too_many(path, 1)
+
+    def test_a_folder_already_implied_counts_once(self):
+        # Reviewer (#1053): as import counts (#599), a directory member naming a folder an
+        # earlier path implied adds nothing, and a repeated directory member counts again.
+        # STEM/a/file, then STEM/a and STEM: the file and its two implied folders are 3 entries,
+        # the two directory members add none, and the manifest makes 4.
+        body = json.dumps(MANIFEST).encode()
+        head = [(f"{STEM}/a/file", b""), (f"{STEM}/a", None), (STEM, None)]
+        path = write_archive(self.exports / f"{STEM}.tar.gz",
+                             head + [(f"{STEM}/manifest.json", body)])
+        with patch.object(settings, "max_package_members", 4):
+            self.assertEqual(packager.read_manifest(path), MANIFEST)
+            self.assert_readable(self.listing()[path.name])
+        with patch.object(settings, "max_package_members", 3):
+            self.assert_too_many(path, 3)
+        repeated = write_archive(self.exports / "ragpkg-repeated.tar.gz",
+                                 head + [(f"{STEM}/a", None), (f"{STEM}/manifest.json", body)])
+        with patch.object(settings, "max_package_members", 4):
+            self.assert_too_many(repeated, 4)
+        with patch.object(settings, "max_package_members", 5):
+            self.assertEqual(packager.read_manifest(repeated), MANIFEST)
 
     def test_embedded_copy_matches(self):
         document = (ROOT / "IMPLEMENTATION.md").read_text()

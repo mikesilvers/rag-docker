@@ -13,13 +13,15 @@ Read `reference.md` in this directory before starting. It defines severities, th
 
 **The PR's creator is notified once:** by the recap review you post when the evaluation completes. Until then, post nothing on the PR (no comments, reviews or labels). Track the claim and progress with commit statuses instead.
 
-**A PR is evaluated as it will merge:** its unchanged head merged with the current `develop`, built locally and never pushed (the **evaluated commit**, see `reference.md`). Statuses, the recap and labels stay on the head (the **reviewed SHA**).
+**A PR is evaluated as it will merge:** its unchanged head merged with `develop` at the batch's develop SHA ("Batches" in `reference.md`), built locally and never pushed (the **evaluated commit**, see `reference.md`). Statuses, the recap and labels stay on the head (the **reviewed SHA**).
 
 ## Inputs
 
 One or more PR numbers on `mikesilvers/rag-docker`: a full evaluation of each, in the order given. With "the open PRs", list them with `gh pr list --state open` and confirm the list with the user before starting.
 
-Every check, security included, runs at the PR's turn, against the `develop` of that turn. Don't review a PR's security ahead of its turn: what runs is the head merged with `develop`, and `develop` decides what executes on build and start.
+Every check, security included, runs at the PR's turn, against the batch's develop SHA. Don't review a PR's security ahead of its turn: what runs is the head merged with `develop`, and `develop` decides what executes on build and start.
+
+**One run is one batch.** Before the first PR, fix the batch's develop SHA: `git fetch -q origin develop && git rev-parse origin/develop`. Every PR of the run is evaluated against it, even when `develop` moves during the run, for example by merges of this batch's READY PRs. The PRs the run finds READY TO MERGE form a batch: they may merge one after another under merge check 3 in `CLAUDE.md`. A PR evaluated later, a new head or one that shares a file with an already-merged batch PR, is in the next run's batch (maintainer decision, 2026-12-03, #1035; "Batches" in `reference.md`).
 
 ## Procedure
 
@@ -32,10 +34,9 @@ Keep a history as you go, one line per step with a UTC time (claimed, dispatched
 ```bash
 gh pr view N --json number,title,body,author,headRefOid,headRefName,baseRefName,isCrossRepository,maintainerCanModify,files,closingIssuesReferences,labels
 git fetch -q origin develop "pull/N/head"
-git rev-parse origin/develop
 ```
 
-Record `headRefOid` as the **reviewed SHA**, and `origin/develop` as the **develop SHA**.
+Record `headRefOid` as the **reviewed SHA**, and the batch's develop SHA (Inputs) as the **develop SHA**, not `origin/develop` at this PR's turn.
 
 ### 2. Establish the source-of-truth issue
 
@@ -48,7 +49,7 @@ Record `headRefOid` as the **reviewed SHA**, and `origin/develop` as the **devel
 ### 3. Check that it merges
 
 ```bash
-git merge-tree --write-tree origin/develop <reviewed-sha> > <scratchpad>/pr-N-merge-tree.txt; echo "merge-tree exit=$?"
+git merge-tree --write-tree <develop-sha> <reviewed-sha> > <scratchpad>/pr-N-merge-tree.txt; echo "merge-tree exit=$?"
 ```
 
 Read the exit code before the file. Never pipe merge-tree's output (into `head`, for example): a pipe returns the last command's exit code, so a conflict would look clean.
@@ -66,7 +67,7 @@ Read the exit code before the file. Never pipe merge-tree's output (into `head`,
 | none | Claim it (below). |
 | `success` or `failure` | This commit is done. **Don't run anything.** Report its results to the user, with the status's `target_url` as the link to the recap. |
 | `pending`, created in the last 2 hours | Another evaluation is running. **Don't start.** Tell the user. |
-| `pending` for 2 hours or more | It probably died. Ask the user whether to resume it. On yes, keep the run id from its description, add "resumed" to the history, and re-dispatch only the checks that have no final status and no findings file in the bundle. If `develop` has moved since the develop SHA in the claim, the evaluated commit changes: re-dispatch every check, and for a cross-repository PR ask for the go-ahead again. |
+| `pending` for 2 hours or more | It probably died. Ask the user whether to resume it. On yes, keep the run id from its description, add "resumed" to the history, and re-dispatch only the checks that have no final status and no findings file in the bundle. The run keeps the develop SHA in the claim, its batch's, even if `develop` has moved since: the evaluated commit doesn't change, a cross-repository go-ahead for that SHA still holds, and merge check 3 in `CLAUDE.md` decides at merge time (#1035). |
 | `error` | It was abandoned. Ask the user before starting it again. |
 
 **Claim:** make a run id (`<UTC yyyymmddTHHMMZ>-<4 random hex>`), then set:
@@ -76,7 +77,7 @@ gh api repos/mikesilvers/rag-docker/statuses/<sha> --method POST \
   -f state=pending -f context=rag-pr-review -f description="run <id>: claimed, develop <develop-sha>"
 ```
 
-Use the full 40-character develop SHA (the description stays under GitHub's 140-character limit). It's what a resumed run, even in another session, compares with `git rev-parse origin/develop` after `git fetch origin develop`: equal strings mean `develop` hasn't moved.
+Use the full 40-character develop SHA (the description stays under GitHub's 140-character limit). It's the batch's develop SHA: a resumed run, even in another session, keeps it, and merge check 3 in `CLAUDE.md` compares it with `git rev-parse origin/develop` after `git fetch origin develop`.
 
 **Two coordinators racing:** after claiming, run the race check in `reference.md` ("Commit statuses"). If the oldest `pending` claim from the last few minutes carries a different run id, the other coordinator claimed first. Stop without touching its statuses.
 
@@ -89,7 +90,7 @@ Then set every check's status to `pending` with the description `waiting`: `rag-
   - `diff.patch`: `gh pr diff N`;
   - `issue-<n>.json` for each linked issue: `gh issue view <n> --json number,title,body,labels,comments`;
   - `worktree/` at the reviewed SHA: `git worktree add --detach <bundle>/worktree <sha>`;
-  - `merged/` at the evaluated commit. Build it from the tree step 3 printed, against the develop SHA **as it is now** (on a resumed run, run step 3 again first: `develop` may have moved). Set the identity only through environment variables, never `git config`, and never push the commit:
+  - `merged/` at the evaluated commit. Build it from the tree step 3 printed, against the develop SHA from step 1 (on a resumed run, the claim's: run step 3 again first, against that SHA). Set the identity only through environment variables, never `git config`, and never push the commit:
 
     ```bash
     GIT_AUTHOR_NAME=rag-pr-review GIT_AUTHOR_EMAIL=rag-pr-review@localhost \
@@ -105,23 +106,25 @@ Then set every check's status to `pending` with the description `waiting`: `rag-
 
 First check whether this is a **patch-only re-evaluation** ("Patch-only re-evaluation" in `reference.md`): the head adds only the previous evaluation's ready reviewer patch, and `develop` hasn't moved. If it is, say so in the dispatch (step 7): coding and security review only the patch's hunks, testing takes its patch-only path, and step 8 may carry over. Record it in the history.
 
-Classify from `files` and the diff: languages touched, lines changed (excluding docs), and risk areas. Risk areas are data mutation and recovery (`importer.py`, `tuning.py`, `sources.py`, `weaviate_client.py`, `ingest_pipeline.py`, `goldstandard.py`), concurrency and locks, network exposure (`docker-compose.yml`, `proxy/`), dependencies, auth, and file handling.
+Classify from `files` and the diff: languages touched, lines changed (excluding docs), and risk areas. Risk areas are data mutation and recovery (`importer.py`, `tuning.py`, `sources.py`, `weaviate_client.py`, `ingest_pipeline.py`, `goldstandard.py`), concurrency and locks, network exposure (`docker-compose.yml`, `proxy/`), LAN mode and TLS (`api/lan_mode.py`, `api/tls_cert.py`, `docker-compose.lan.yml`), CI workflows (`.github/workflows/`), dependencies, auth, secrets, migrations, and file handling.
 
 | Specialist | `opus` when | `sonnet` when |
 |---|---|---|
-| Coding | any risk area, or more than 300 changed non-doc lines, or more than one language with logic changes | docs, config or UI-only changes with no risk area |
+| Coding | any risk area, or more than 300 changed non-doc lines, or more than one language with logic changes | everything else (docs, config or UI-only changes with no risk area) |
 | Security | always | never |
-| Testing | tests must be designed for data mutation, recovery or concurrency | behaviour is simple and the work is mostly running existing suites |
+| Testing | any risk area, or more than 300 changed non-doc lines (tests must be designed for data mutation, recovery or concurrency) | everything else (simple behaviour, mostly running existing suites) |
 
-Never use `haiku` for a verdict. Record the model and a one-line reason for each specialist; both go in the recap.
+Never use `haiku` for a verdict. The overall verdict is the coordinating session's own and is never handed to a `sonnet` or `haiku` agent. Record the model and a one-line reason for each specialist; both go in the recap.
 
 ### 7. Dispatch the specialists
 
 Use the Agent tool with `subagent_type: general-purpose` and the chosen `model`. `{skills}` is the absolute path of the `.claude/skills` directory this skill was loaded from, not the PR worktree's: a PR branch may predate the skills or change them, and reviewers must follow the maintainer's copy. Give each one this prompt, filled in:
 
 > You are the {coding|security|testing} reviewer for rag-docker PR #N. Invoke the `rag-pr-review-{coding|security|tests}` skill with the Skill tool and follow it exactly. If the Skill tool can't find it, read `{skills}/rag-pr-review-{…}/SKILL.md` and `{skills}/rag-pr-review/reference.md` in full and follow them exactly. Wherever the skills say `.claude/skills/`, use `{skills}/`.
-> Reviewed SHA: {sha}. Evaluated commit: {evaluated-sha}, the reviewed SHA merged with `develop` at {develop-sha7}. Source-of-truth issue(s): #{n}{; Part of — deferred: …}. Context bundle: {path}. Worktree (reviewed SHA): {path}/worktree. Merged worktree (evaluated commit): {path}/merged. Cross-repository PR: {true|false}. Your model: {model}.{ Patch-only re-evaluation of {previous-sha7}: review only the patch's hunks ({patch path}); the previous findings files are in {previous bundle}.}
+> Reviewed SHA: {sha}. Evaluated commit: {evaluated-sha}, the reviewed SHA merged with `develop` at {develop-sha7}. Source-of-truth issue(s): #{n}{; Part of — deferred: …}. Context bundle: {path}. Diff: `git -C {path}/worktree diff {develop-sha}...{sha}`. Changed files: from `files`. Worktree (reviewed SHA): {path}/worktree. Merged worktree (evaluated commit): {path}/merged. Cross-repository PR: {true|false}. Your model: {model}.{ Patch-only re-evaluation of {previous-sha7}: review only the patch's hunks ({patch path}); the previous findings files are in {previous bundle}.}
 > Write your findings file and return the result block, both as defined in `reference.md`. Post nothing on GitHub, apply no labels, and never change git config.{ For coding and security on a cross-repository PR: Run no command on the PR's files, not even `py_compile`, `bash -n` or `node --check`. Read them only.}{ For testing: Wait for long runs as the tests skill's "Waiting for long runs" says: never end your turn while a run is in progress, and never rely on a notification, monitor or watcher to resume you.}
+
+Reviewers get the diff, the source-of-truth issue(s), the changed files and the paths their skill lists, not the whole repository: they read other files only when the review needs them, by path or `git grep`. This doesn't shorten a check: the coding reviewer still reads every changed file whole, security still reads the files its skill lists, and testing still runs the suites.
 
 - Dispatch **coding** and **security** together, in the background.
 - Dispatch **testing** after them:
@@ -165,7 +168,7 @@ Either way, the script has already torn the verify project down: confirm it as "
 
 1. **Check the head and `develop`.** Run `gh pr view N --json headRefOid` and `git fetch -q origin develop && git rev-parse origin/develop`.
    - If the head is no longer the reviewed SHA, the recap says so (see `reference.md`), and **no labels are applied**.
-   - If `develop` has moved since the evaluated commit was built, the recap says so: the evaluated commit is no longer what would merge.
+   - If `develop` has moved from the batch's develop SHA, check how, as merge check 3 in `CLAUDE.md` does. Moved only by merges of this batch's PRs, none of which changes a file this PR also changes: that is normal under the batch rule, the recap adds nothing, and merge check 3 decides whether this PR can still merge. Moved by a batch merge that changes a file this PR also changes, or for any other reason: the recap says so (see `reference.md`); a shared file fails merge check 3, and the PR needs a new evaluation.
 2. **Post the recap.** First look for an existing recap for this SHA (the search in `reference.md`, "The recap review"): never post a second one. Then post one review, `event: COMMENT`, `commit_id` = the reviewed SHA. It combines every findings file: all inline comments with `side: RIGHT`, each body prefixed with its check name, plus the recap body from `reference.md`.
 
    ```bash
@@ -187,7 +190,7 @@ Either way, the script has already torn the verify project down: confirm it as "
 
 ### 10. Report to the user
 
-For each PR: the verdict per check, the High findings in one line each, any check Tests scored as flaky or environmental (with how many times it failed, so the user can overrule it), whether it's ready to merge, the develop SHA it was evaluated against, and a link to the recap. It is ready only when Coding, Security, Tests and Build all passed and no High is open. This skill never merges: merging is a separate step for the coordinating session, as "Merging into `develop`" in `CLAUDE.md` says: without asking for a covered PR in a triaged release, otherwise after the maintainer's go-ahead. Tell the user the evaluation holds only while `develop` is still at that SHA, so nothing else should merge into `develop` first. If the head moved during the evaluation, ask whether to evaluate the new commit. For a PR by `joefeser`, don't offer a follow-up issue (his agents open it), and post the Governed Talks summary (see "Maintainer follow-ups" in `reference.md`). For a covered PR with a ready reviewer patch, name the patch's path and the findings it addresses, and say that the coordinating session sends it to the PR's fix agent before the merge ("Reviewer patches before merge" in `reference.md`). Don't ask the maintainer about it: the new head gets its own evaluation, and its merge then follows "Merging into `develop`" in `CLAUDE.md`.
+For each PR: the verdict per check, the High findings in one line each, any check Tests scored as flaky or environmental (with how many times it failed, so the user can overrule it), whether it's ready to merge, the develop SHA it was evaluated against, and a link to the recap. It is ready only when Coding, Security, Tests and Build all passed and no High is open. This skill never merges: merging is a separate step for the coordinating session, as "Merging into `develop`" in `CLAUDE.md` says: without asking for a covered PR in a triaged release, otherwise after the maintainer's go-ahead. After the last PR, report the run as one batch ("Batches" in `reference.md`): its develop SHA; the READY TO MERGE PRs, in queue order, which may merge one after another; any of them that change the same file, of which only the first to merge can merge on this evaluation (the other needs a new evaluation, in the next run's batch); and that the evaluations hold while `develop` moves only by this batch's merges, with CI `verify` green on `develop` after the last one (merge check 3 in `CLAUDE.md`). If the head moved during the evaluation, ask whether to evaluate the new commit. For a PR by `joefeser`, don't offer a follow-up issue (his agents open it), and post the Governed Talks summary (see "Maintainer follow-ups" in `reference.md`). For a covered PR with a ready reviewer patch, name the patch's path and the findings it addresses, and say that the coordinating session sends it to the PR's fix agent before the merge ("Reviewer patches before merge" in `reference.md`). Don't ask the maintainer about it: the new head gets its own evaluation, and its merge then follows "Merging into `develop`" in `CLAUDE.md`.
 
 ## Common mistakes
 
@@ -202,7 +205,7 @@ For each PR: the verdict per check, the High findings in one line each, any chec
 | Setting a commit identity with `git config` | Only through `GIT_AUTHOR_*` / `GIT_COMMITTER_*` on the `commit-tree` call. Worktrees share the repository's config. |
 | Pushing the evaluated commit anywhere | Never. It exists only in the local repository. |
 | Running an outside contributor's code before security has looked at it | Testing and Build wait for a clean security result and the user's go-ahead. |
-| Reusing a go-ahead for a different evaluated commit | A go-ahead covers the head merged with one develop SHA. On a resumed run where `develop` has moved, run security again and ask again. |
+| Reusing a go-ahead for a different evaluated commit | A go-ahead covers the head merged with one develop SHA. A resumed run keeps its claim's develop SHA, so its go-ahead still holds. A new evaluation of the PR, in a later run's batch, runs security again and asks again. |
 | Reviewing security before the PR's turn | Security runs at the turn, on the head and on the merged commit. |
 | Two PRs' test runs sharing the verify project | One at a time. The verify project is torn down afterwards. |
 | Building, starting or restarting the live `rag-docker` stack for an evaluation | Never. Tests and Build run on the verify project, through the main checkout's `stack.sh`, checked against `origin/develop`. |

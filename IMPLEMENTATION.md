@@ -13155,10 +13155,20 @@ def read_manifest(archive: Path) -> dict:
     so a package is not decompressed in full (#383). New packages put the
     manifest first; in older ones chunks.jsonl comes before it and is read past.
     Raises when the package has no readable manifest, or one larger than
-    MANIFEST_MAX_BYTES or not a JSON object.
+    MANIFEST_MAX_BYTES or not a JSON object. Headers are read through the same
+    bounded reader as import (#908, #1050), so a crafted header record or too
+    many bytes of names raises PackageError, and the listing shows the package
+    as unreadable. Members are counted as import counts them, implied folders
+    included, so a package over the member cap raises PackageError too (#1053).
+    tarfile keeps every member it reads; each is dropped once read, so only the
+    one being looked at is held (#1062).
     """
-    with tarfile.open(archive, "r:gz") as tar:
+    budget = _Budget(archive.name)
+    with tarfile.open(archive, "r:gz", tarinfo=_bounded_tarinfo(budget)) as tar:
         while (member := tar.next()) is not None:
+            tar.members.clear()
+            budget.count(member)
+            budget.folders(member)
             if not (_is_top_manifest(member.name) and member.isfile()):
                 continue
             if member.size > MANIFEST_MAX_BYTES:
@@ -13197,6 +13207,21 @@ def listing_fields(manifest: dict) -> dict:
     if count is not None and (not isinstance(count, int) or isinstance(count, bool)):
         raise ValueError("manifest chunk_count is not an integer")
     return fields
+
+
+# Header records (#908): what tarfile reads for one member beyond its own 512-byte
+# header block, before it hands the member over: GNU long-name and long-link
+# records, PAX extended and global headers, old GNU sparse extension blocks and a
+# PAX 1.0 sparse map. tarfile reads each whole, whatever size it declares, so they
+# are bounded as they are read: per member, and over the whole package at twice
+# the about 1 KiB the writer uses per member (one PAX header for its mtime).
+HEADER_RECORDS_MAX_BYTES = 64 * 1024
+HEADER_RECORDS_PER_ENTRY = 2 * 1024
+# Member names (#1050): tarfile keeps every member it reads, names included, so a
+# package's names and link names, added up as they are read, are bounded at 1 KiB
+# for each entry the member cap allows. The writer's longest name is 845 bytes: a
+# 248-byte stem, then a bundled model's blob path with a 255-byte name and tag.
+NAME_BYTES_PER_ENTRY = 1024
 
 
 def _check_member(member: tarfile.TarInfo, dest: Path, root: Path) -> None:
@@ -13293,14 +13318,26 @@ class _Budget:
     A member's header size is added to a running total; for a member that isn't
     sparse (sparse files are refused) it is exactly what extraction writes, so
     the total bounds what is written. Equal to a cap is within it.
+
+    The header records tarfile reads for a member (#908) are checked before
+    each read, against HEADER_RECORDS_MAX_BYTES for the member and against
+    HEADER_RECORDS_PER_ENTRY for each entry the member cap allows for the
+    package, so neither a single record nor many small ones read more than that.
+    The names and link names of the members read are added up as each header
+    is read (#1050), against NAME_BYTES_PER_ENTRY for each entry the member cap
+    allows, since tarfile keeps every member it reads.
     """
 
     def __init__(self, archive_name: str):
         self.archive_name = archive_name
         self.max_members = settings.max_package_members
         self.max_bytes = settings.max_package_expanded_bytes
+        self.max_header_bytes = HEADER_RECORDS_PER_ENTRY * self.max_members
+        self.max_name_bytes = NAME_BYTES_PER_ENTRY * self.max_members
         self.members = 0
         self.size = 0
+        self.header_bytes = 0
+        self.name_bytes = 0
         # The work directory. Every folder added later has been counted, so the
         # tree holds no more than the cap's entries.
         self._root = _Folder()
@@ -13356,6 +13393,108 @@ class _Budget:
                 f"(MAX_PACKAGE_EXPANDED_BYTES), so nothing from it was imported.",
                 {"limit": self.max_bytes, "member": member.name})
 
+    def check_headers(self, records: int | None) -> None:
+        """Refuse a read that would take a member's header records to `records` bytes.
+
+        None is a read with no bound, which would read to the end of the archive.
+        """
+        if records is None or records > HEADER_RECORDS_MAX_BYTES:
+            raise PackageError(
+                "PACKAGE_UNREADABLE",
+                f"Package contains an entry with more than {HEADER_RECORDS_MAX_BYTES:,} bytes "
+                f"of archive header records (long names, PAX records or a sparse map), which "
+                f"is not allowed.",
+                {"limit": HEADER_RECORDS_MAX_BYTES})
+        if self.header_bytes + records > self.max_header_bytes:
+            raise PackageError(
+                "PACKAGE_UNREADABLE",
+                f"'{self.archive_name}' has more than {self.max_header_bytes:,} bytes of archive "
+                f"header records ({HEADER_RECORDS_PER_ENTRY:,} for each entry "
+                f"MAX_PACKAGE_MEMBERS allows), so nothing from it was imported.",
+                {"limit": self.max_header_bytes})
+
+    def add_headers(self, records: int) -> None:
+        """Add a member's header records, once they are read, to the package's total."""
+        self.header_bytes += records
+
+    def add_names(self, member: tarfile.TarInfo) -> None:
+        """Add a member's name and link name, as UTF-8 bytes, to the package's total."""
+        self.name_bytes += (len(member.name.encode("utf-8", "surrogatepass"))
+                            + len(member.linkname.encode("utf-8", "surrogatepass")))
+        if self.name_bytes > self.max_name_bytes:
+            raise PackageError(
+                "PACKAGE_UNREADABLE",
+                f"'{self.archive_name}' has more than {self.max_name_bytes:,} bytes of member "
+                f"names ({NAME_BYTES_PER_ENTRY:,} for each entry MAX_PACKAGE_MEMBERS allows), "
+                f"so nothing from it was imported.",
+                {"limit": self.max_name_bytes})
+
+
+class _HeaderReader:
+    """Stands in for a TarFile's file object while one member's header is read (#908).
+
+    Every read is checked against the budget before it is made, so a header
+    record over a bound is refused unread. The member's own header block is
+    the first BLOCKSIZE bytes; everything after it is header records.
+    """
+
+    def __init__(self, raw: Any, budget: _Budget):
+        self._raw = raw
+        self._budget = budget
+        self.taken = 0
+
+    def read(self, size: int | None = -1) -> bytes:
+        if size is None or size < 0:
+            self._budget.check_headers(None)
+        else:
+            self._budget.check_headers(max(0, self.taken + size - tarfile.BLOCKSIZE))
+        data = self._raw.read(size)
+        self.taken += len(data)
+        return data
+
+    def records(self) -> int:
+        return max(0, self.taken - tarfile.BLOCKSIZE)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._raw, name)
+
+
+def _bounded_tarinfo(budget: _Budget) -> type[tarfile.TarInfo]:
+    """A TarInfo class that reads each member's header through a _HeaderReader (#908).
+
+    Passed as `tarinfo=` to tarfile.open, whose TarFile calls its public
+    `fromtarfile` once for each member; no private tarfile method is replaced.
+    A global PAX header is refused: tarfile keeps its records for the rest of
+    the archive and copies them into every later member. Each member's parsed
+    PAX records are dropped once read: tarfile has applied them to the
+    member's fields, and import reads nothing else from them. Each member's
+    names are added to the budget's name total as it is read (#1050).
+    """
+
+    class BoundedTarInfo(tarfile.TarInfo):
+        @classmethod
+        def fromtarfile(cls, tar: tarfile.TarFile) -> tarfile.TarInfo:
+            if isinstance(tar.fileobj, _HeaderReader):
+                return super().fromtarfile(tar)
+            raw = tar.fileobj
+            reader = _HeaderReader(raw, budget)
+            tar.fileobj = reader
+            try:
+                member = super().fromtarfile(tar)
+            finally:
+                tar.fileobj = raw
+            budget.add_headers(reader.records())
+            if tar.pax_headers:
+                raise PackageError(
+                    "PACKAGE_UNREADABLE",
+                    "Package contains a global PAX header, which is not allowed.",
+                    {"member": member.name})
+            budget.add_names(member)
+            member.pax_headers = {}
+            return member
+
+    return BoundedTarInfo
+
 
 def _admit(member: tarfile.TarInfo, dest: Path, root: Path, budget: _Budget) -> None:
     """Count the member, check it, count its new folders, then add its size.
@@ -13368,7 +13507,7 @@ def _admit(member: tarfile.TarInfo, dest: Path, root: Path, budget: _Budget) -> 
     budget.add(member)
 
 
-def _safe_extract(tar: tarfile.TarFile, dest: Path, name: str) -> None:
+def _safe_extract(tar: tarfile.TarFile, dest: Path, budget: _Budget) -> None:
     """Extract, refusing a package over the caps or any member that would land outside dest.
 
     A package is a file someone was handed, so it is untrusted input. Python
@@ -13376,25 +13515,25 @@ def _safe_extract(tar: tarfile.TarFile, dest: Path, name: str) -> None:
     on 3.11 and makes the refusal auditable. Headers are read one at a time and
     each is checked as it is read, so a refusal stops reading there, holds at
     most twice the member cap's worth of headers, and leaves dest empty (#317,
-    #599).
+    #599). `tar` was opened with `_bounded_tarinfo(budget)`, so each header's
+    records were bounded as they were read (#908).
     """
     root = dest.resolve()
-    budget = _Budget(name)
     for member in tar:
         _admit(member, dest, root, budget)
     tar.extractall(dest)
 
 
-def _safe_extract_stream(tar: tarfile.TarFile, dest: Path, name: str) -> None:
+def _safe_extract_stream(tar: tarfile.TarFile, dest: Path, budget: _Budget) -> None:
     """The same checks for a tar read as a stream, one member at a time (#27).
 
     A stream can't be read twice, so each member is checked, and counted
     against the caps (#317), just before it is extracted. A refusal part-way
     leaves only the job's own work directory holding the members before it,
-    within the caps, and the job removes that directory.
+    within the caps, and the job removes that directory. As for `_safe_extract`,
+    the header records were bounded as they were read (#908).
     """
     root = dest.resolve()
-    budget = _Budget(name)
     for member in tar:
         _admit(member, dest, root, budget)
         tar.extract(member, dest)
@@ -13419,8 +13558,10 @@ def _extract_encrypted(archive: Path, dest: Path, passphrase: str | None,
                 decryptor = age_stream.open_decrypt(fh, identity=identity)
             else:
                 decryptor = age_stream.open_decrypt(fh, passphrase)
-            with tarfile.open(fileobj=decryptor, mode="r|gz") as tar:
-                _safe_extract_stream(tar, dest, archive.name)
+            budget = _Budget(archive.name)
+            with tarfile.open(fileobj=decryptor, mode="r|gz",
+                              tarinfo=_bounded_tarinfo(budget)) as tar:
+                _safe_extract_stream(tar, dest, budget)
             # tarfile stops at the end-of-archive blocks; the final chunk, and
             # anything after it, still has to be authenticated.
             decryptor.drain()
@@ -13456,8 +13597,9 @@ def open_package(archive: Path, dest: Path, passphrase: str | None = None,
             _extract_encrypted(archive, dest, None if identity is not None else passphrase or "",
                                identity)
         else:
-            with tarfile.open(archive, "r:gz") as tar:
-                _safe_extract(tar, dest, archive.name)
+            budget = _Budget(archive.name)
+            with tarfile.open(archive, "r:gz", tarinfo=_bounded_tarinfo(budget)) as tar:
+                _safe_extract(tar, dest, budget)
     except PackageError:
         raise
     # os.makedirs recurses once per missing folder, so a path that needs about
@@ -20606,7 +20748,9 @@ are kept; an export never replaces a file in `./exports`.
 
 **`manifest.json` is authoritative.** Import reads the collection name from there
 and never parses the filename. Renaming a package file changes nothing about what
-it contains.
+it contains. The Transfer page lists only files whose names start `ragpkg-` and end
+`.tar.gz` or `.tar.gz.age`, so keep that start and ending when you rename one, or
+it won't be listed.
 ````
 
 ### api/templates/partials/contents.md
@@ -25370,7 +25514,7 @@ CMD ["serve", "-s", "dist", "-l", "3000"]
 ```json
 {
   "name": "rag-ui",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -31701,7 +31845,8 @@ if that head moves, covers the skipped checks and the LLM checks CI skips. The t
 ## Continuous integration
 
 `.github/workflows/verify.yml` runs the suite on GitHub Actions for every pull
-request to `develop` or `main` (#24), on `ubuntu-latest`, with `RAG_SKIP_SLOW=1`.
+request to `develop` or `main` (#24) and every push to `develop` (#1036), on
+`ubuntu-latest`, with `RAG_SKIP_SLOW=1`.
 It uses the same verify project as a local run and never sets
 `RAG_VERIFY_LIVE`; nothing in it changes the refusals above. The badge at the
 top of the main `README.md` shows its result on `develop`. A second job,
@@ -31873,8 +32018,17 @@ recursion limit allows is refused `PACKAGE_UNREADABLE`, not `IMPORT_FAILED` (#59
 refusal extracts nothing and reads no header past the refusing entry, a `.tar.gz.age` refusal
 leaves at most the cap's bytes, and through `importer._run` each refusal, for both package kinds,
 fails the job with no collection created and no work directory left, a `.tar.gz.age` refused
-after members were extracted included. It also checks the code defaults (16 GiB, 100,000) and
-that a cap below 1 stops the settings (#599). The suite then
+after members were extracted included. It also checks (#908) that a GNU long-name or PAX
+record over 65,536 bytes, one declaring 1 GiB in a small archive, and an old GNU `S` or PAX 1.0
+sparse map over that bound are refused `PACKAGE_UNREADABLE` before they are read, with nothing
+extracted from a `.tar.gz`; that header records exactly at the bound, for a member and for the
+package, open, and that a package the writer writes at the member cap opens; that header records
+over 2,048 bytes for each entry the member cap allows (40,960 with 20 entries), and a global PAX
+header, are refused `PACKAGE_UNREADABLE`; and that a read with no size is refused and members
+keep their names but not their parsed PAX records. It also checks (#1050) that member names over
+1,024 bytes for each entry the member cap allows (20,480 with 20 entries) are refused
+`PACKAGE_UNREADABLE`, and that names exactly at that bound are read in full. It also checks the code defaults (16 GiB,
+100,000) and that a cap below 1 stops the settings (#599). The suite then
 checks that `docker-compose.yml`'s values (16 GiB, 100,000) reach the API.
 `scripts/tests/test_transfer_paths.py` (API container, through the app)
 checks that a missing, `null` or unknown `on_conflict` is 422 `INVALID_PARAMETER`, a second
@@ -32505,7 +32659,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_export_snapshot.py` | controlled export writer-guard regressions: a mid-export re-ingest can't change the package, busy and waiting writers, guard release (#509), a cancelled export's status (#521) and its slot and registration (#529), only its own collection blocked, a waiting replace-import and a query during an export (#520), registered by transfer |
 | `../tests/test_batch_recovery.py` | controlled writer, import and tuning recovery regressions, registered by transfer |
 | `../tests/test_batch_recovery_fixture.py` | controlled check that the import package `batch_recovery.py`'s `write_import_package` writes passes the importer's real digest and source checks; run in the API image with no network and the repository mounted read-only, registered by transfer |
-| `../tests/test_package_listing.py` | controlled package-listing regressions (#383): the listing reads each archive only up to its manifest, new archives put the manifest first, an oversized manifest and other unreadable files are listed `readable: false`, and so is a manifest with a wrongly typed listed value (#451); run in the API image with no network, registered by transfer |
+| `../tests/test_package_listing.py` | controlled package-listing regressions (#383): the listing reads each archive only up to its manifest, new archives put the manifest first, an oversized manifest and other unreadable files are listed `readable: false`, and so is a manifest with a wrongly typed listed value (#451); headers are read with import's bounds, so a 200 MiB long-name record is refused unread and it, an oversized PAX record and a global PAX header are listed `readable: false`, while a writer package lists, and member names over 1,024 bytes for each entry the member cap allows are listed `readable: false` (#1050); a package with more entries than the member cap, implied folders counted, is listed `readable: false` and one at the cap lists (#1053), and members read past are not kept (#1062); run in the API image with no network, registered by transfer |
 | `../tests/test_package_download.py` | controlled package download and expiry regressions (#677): the record of exported packages, `expires_at`, `GET /packages/{filename}` (deletion after a complete download only, HEAD, names, roles, access, busy), an interrupted download, the sweep and the audit records; registered by suite 05 |
 | `../tests/test_session_implementation.py` | exact embedded source checks, registered by transfer |
 | `../tests/test_batch_implementation.py` | host-side: exact embedded source checks for `api/main.py`, the Weaviate client, the batch-write, recovery, import and tuning services and their verify scripts, and the restart-recovery block of `05_transfer.sh` with stubbed commands (refused-prefix skip, `RAG_ALLOW_RESTART`, the #152 refusal), registered by transfer |
@@ -32555,7 +32709,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `model_integrity.py` | bundled-model byte checks with the pulled embedding model, using a temporary package/store; registered by transfer (#386) |
 | `validate_package.py` | one export package against `RAG_EXPORT_SPECIFICATIONS.md` §4 |
 | `09_sampling.sh` | called by suite04 (and thus all.sh), including slow-skip runs; owned synthetic UUID selection without model calls |
-| `../tests/test_goldstandard_api_paths.py` | controlled empty-collection session outcome, model reply parser, regenerate 409 `GENERATION_IN_PROGRESS` while generating and 502 `PAIR_GENERATION_FAILED` with the pair unchanged (#398), registered by `09_sampling.sh` |
+| `../tests/test_goldstandard_api_paths.py` | controlled empty-collection session outcome, the start response's `pairs_attempted` and `pairs_failed` (#1040), model reply parser, regenerate 409 `GENERATION_IN_PROGRESS` while generating and 502 `PAIR_GENERATION_FAILED` with the pair unchanged (#398), registered by `09_sampling.sh` |
 | `chunk_sampling.py` | standalone inside disposable API: `python - < scripts/verify/chunk_sampling.py`; real SDK seeded selection on owned synthetic UUIDs with supplied vectors, no model calls |
 
 `10_validity.sh` is called by suite05 (and thus all.sh). It runs
@@ -59704,10 +59858,12 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
 ### .github/workflows/verify.yml
 
 The CI run of the verification suite on every pull request to `develop` or
-`main` (#24); see "Continuous integration" in `scripts/verify/README.md`.
+`main` (#24) and on every push to `develop` (#1036); see "Continuous
+integration" in `scripts/verify/README.md`.
 
 ```yaml
-# Run the verification suite on every pull request to develop or main (#24).
+# Run the verification suite on every pull request to develop or main (#24)
+# and on every push to develop (#1036).
 #
 # The suite runs as it does locally: on the disposable verify project that
 # scripts/verify/stack.sh builds from this checkout (compose project
@@ -59722,6 +59878,8 @@ name: Verify
 on:
   pull_request:
     branches: [develop, main]
+  push:
+    branches: [develop]
 permissions:
   contents: read
 jobs:
@@ -60019,7 +60177,8 @@ Host-only check of the workflow's rules, the README badge and these embedded
 copies, run by `01_infrastructure.sh`.
 
 ```python
-"""Host-only check of the CI workflow that runs the verify suite on pull requests (#24).
+"""Host-only check of the CI workflow that runs the verify suite on pull requests
+and on pushes to develop (#24, #1036).
 
 Reads .github/workflows/verify.yml as text: its trigger, permissions and
 action pins, the stack.sh up / all.sh / stack.sh down sequence on the
@@ -60118,10 +60277,10 @@ def step_with(text, needle):
 
 
 class TriggerAndPermissionTests(unittest.TestCase):
-    def test_runs_on_every_pull_request_to_develop_and_main_only(self):
+    def test_runs_on_pull_requests_to_develop_and_main_and_pushes_to_develop(self):
         text = workflow()
         self.assertEqual(top_block(text, 'on'),
-                         ['on:', '  pull_request:', '    branches: [develop, main]'])
+                         ['on:', '  pull_request:', '    branches: [develop, main]', '  push:', '    branches: [develop]'])
         self.assertNotIn('pull_request_target', text)
 
     def test_two_jobs_on_ubuntu_latest_with_a_timeout(self):
@@ -60441,7 +60600,7 @@ re-downloads the models, so it needs internet.
 #
 # What it deliberately does NOT contain: Docker images, the Weaviate index, and
 # the Ollama model weights. Those are rebuilt or re-downloaded on the target
-# machine -- roughly 8-10 GB of network traffic on first run.
+# machine -- roughly 11-13 GB of network traffic on first run.
 #
 # THE TARGET MACHINE MUST HAVE INTERNET ACCESS for this package to work.
 # For an air-gapped install, use package-offline.sh instead: it ships the
@@ -60475,7 +60634,7 @@ echo "On the target Mac:"
 echo "  unzip $OUT -d rag-docker && cd rag-docker"
 echo "  docker compose up -d"
 echo
-echo "First run pulls base images, builds both services and downloads ~2.5 GB of"
+echo "First run pulls base images, builds both services and downloads ~5.2 GB of"
 echo "model weights, so the target machine needs internet access. Allow 20 GB of"
 echo "Docker disk (32 GB recommended) -- see README.md."
 echo
@@ -70290,7 +70449,7 @@ class Config:
     endpoint: str = field(default="", repr=False)
     headers: dict = field(default_factory=dict, repr=False)
     service: str = "rag-api"
-    version: str = "1.4.0"
+    version: str = "1.4.1"
     environment: str = "development"
     traces: bool = True
     logs: bool = True
@@ -70391,7 +70550,7 @@ class Config:
         if batch > queue:
             raise TelemetryConfigError("RAG_OTEL_BATCH_SIZE exceeds RAG_OTEL_QUEUE_SIZE")
         return cls(True, endpoint.rstrip("/"), headers,
-                   identifier("SERVICE_NAME", "rag-api"), identifier("SERVICE_VERSION", "1.4.0"),
+                   identifier("SERVICE_NAME", "rag-api"), identifier("SERVICE_VERSION", "1.4.1"),
                    identifier("ENVIRONMENT", "development"),
                    boolean("TRACES", True), boolean("LOGS", True), boolean("METRICS", True),
                    number("SAMPLE_RATIO", 1, 0, 1, False), queue, batch,
@@ -71661,7 +71820,7 @@ class TelemetryTests(unittest.TestCase):
                 self.assertNotIn(SECRET.encode(), body)
             traces = ExportTraceServiceRequest.FromString(by_path['/v1/traces'])
             resource = {a.key: a.value.string_value for a in traces.resource_spans[0].resource.attributes}
-            self.assertEqual(resource, {'service.name':'rag-api', 'service.version':'1.4.0', 'deployment.environment.name':'development'})
+            self.assertEqual(resource, {'service.name':'rag-api', 'service.version':'1.4.1', 'deployment.environment.name':'development'})
             span = traces.resource_spans[0].scope_spans[0].spans[0]
             self.assertEqual(span.name, 'rag.operation')
             self.assertFalse(span.events);self.assertFalse(span.links);self.assertFalse(span.status.message)
@@ -71751,7 +71910,7 @@ class TelemetryTests(unittest.TestCase):
                 processor = runtime._providers[0]._multi_log_record_processor._log_record_processors[0]._batch_processor
                 self.assertEqual(len(processor._queue), 2)
                 for queued in processor._queue:
-                    self.assertEqual(dict(queued.resource.attributes), {'service.name':'rag-api', 'service.version':'1.4.0', 'deployment.environment.name':'development'})
+                    self.assertEqual(dict(queued.resource.attributes), {'service.name':'rag-api', 'service.version':'1.4.1', 'deployment.environment.name':'development'})
                     self.assertFalse(queued.resource.schema_url)
                     self.assertEqual(queued.instrumentation_scope.name, 'rag.telemetry')
                     self.assertFalse(queued.instrumentation_scope.version)
@@ -75577,7 +75736,7 @@ services:
     environment:
       RAG_OTEL_ENABLED: "${RAG_VERIFY_OTEL_ENABLED:-true}"
       RAG_OTEL_PROTOCOL: http/protobuf
-      RAG_OTEL_SERVICE_VERSION: "1.4.0"
+      RAG_OTEL_SERVICE_VERSION: "1.4.1"
       RAG_OTEL_QUEUE_SIZE: "256"
       RAG_OTEL_BATCH_SIZE: "64"
       RAG_OTEL_ENDPOINT: http://otel-collector:4318

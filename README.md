@@ -4,6 +4,10 @@
 
 A self-contained, Dockerized Retrieval-Augmented Generation (RAG) platform. Upload documents, ask questions, and generate evaluation datasets — all running locally with no external API keys required.
 
+For a technical list of the release's features and limitations, checked against the code, see [FEATURES.md](FEATURES.md).
+
+For a plain-language overview for business readers, see [OVERVIEW.md](OVERVIEW.md). For what is planned next, see [ROADMAP.md](ROADMAP.md).
+
 ## What's included
 
 | Component | Technology | Purpose |
@@ -49,7 +53,7 @@ Three things scale with your corpus rather than with the stack:
 - the **Weaviate index** and its vectors,
 - **retained source documents** (`rag_sources`), which hold one copy of every ingested file so a collection can be exported at `with-sources` fidelity and re-chunked later,
 - the **preparation area** (`rag_preparation`, at most `MAX_PREPARATION_BYTES`, 20 GiB by default), which keeps raw documents and their prepared parts until you delete them,
-- **export packages** in `./exports`, which live on the *host* filesystem rather than Docker's virtual disk. A package is roughly the size of the corpus it came from, and about 2.3 GB larger if exported with `include_models: true`.
+- **export packages** in `./exports`, which live on the *host* filesystem rather than Docker's virtual disk. A package is roughly the size of the corpus it came from, and about 5.2 GB larger if exported with `include_models: true` (the embedding model and the answer LLM).
 
 So budget the figures above **plus the size of your document corpus** — counted twice if you keep exports of it alongside the live collections.
 
@@ -91,7 +95,7 @@ bandwidth-bound, so a slower link stretches them proportionally.
 | Time | What happens |
 |---|---|
 | 0s | Docker starts pulling base images (~3.8 GB on disk: ollama 3.2 GB, weaviate 200 MB, python 158 MB, node 136 MB, nginx 50 MB) and building api and ui in parallel |
-| ~1min | Weaviate starts — its image is only 120 MB, so it is ready well before the others |
+| ~1min | Weaviate starts — its image is only 200 MB, so it is ready well before the others |
 | ~4min | api image finishes building. That build measures **~3 min from scratch**: apt 32s, pip install 97s, sentence-transformers pre-cache 19s. The ui image finishes sooner |
 | ~5min | The 3.2 GB ollama image finishes pulling; the container starts and immediately begins downloading models |
 | ~13min | llama3.1:8b (4.9 GB) and nomic-embed-text (274 MB) finish; ollama passes its healthcheck and api, ui and nginx start |
@@ -112,7 +116,7 @@ can't use.
 |---|---|
 | **End User** | Q&A only |
 | **Developer** | Q&A, Import, Prepare, Chunking, Retrieval, Gold Standard, Transfer |
-| **AI Engineer** | All of the above + Collections management (deleting collections, and who may use each one) + Health dashboard + tuning + Users (account management) + Service keys (API keys for programs) + Audit (the audit log) |
+| **AI Engineer** | All of the above + Collections management (deleting collections, and who may use each one) + Health dashboard + tuning + Users (account management) + Service keys (API keys for programs) + Audit (the audit log) + Groups (groups of people and service principals, for collection access) |
 
 Endpoint by endpoint (paths under `/api`):
 
@@ -122,7 +126,7 @@ Endpoint by endpoint (paths under `/api`):
 | any logged-in user | `GET /auth/me`, `POST /auth/logout`, `POST /auth/password`; their own two-step verification (`GET /auth/mfa`, `POST /auth/mfa/enroll`, `/enroll/confirm`, `/recovery-codes`, `/disable`) |
 | End User | `GET /collections`, `POST /query`, `GET /retrieval/config/{collection}` |
 | Developer | creating a collection; ingest (upload, job status, settings); document preparation (`POST /prepare/upload`; `GET /prepare/documents`; `GET` and `DELETE /prepare/documents/{document_id}`; `GET /prepare/documents/{document_id}/raw`; `GET` and `DELETE /prepare/documents/{document_id}/prepared`; `POST` and `GET /prepare/jobs`; `GET /prepare/job/{job_id}`; `POST /prepare/job/{job_id}/cancel`; `POST /prepare/import`); saving retrieval settings; gold standard (generate, sessions, pairs, regenerate, save, download); export, import, their job status, `GET /packages`, downloading a package (`GET /packages/{filename}`), `GET /help/transfer`; `GET /tune/{collection}`; the full health report, `GET /health/details` |
-| AI Engineer | `DELETE /collections/{name}`; `POST /tune/rechunk`, `/tune/reembed`, `/tune/reindex` and `GET /tune/job/{id}`; `GET /metrics/latency`; `GET /goldstandard/diagnostics`; the API docs (`/docs`, `/redoc`, `/openapi.json`); account management (`GET` and `POST /auth/users`, `POST /auth/users/{username}/reset-password`, `/role`, `/disable`, `/enable`, `/reset-mfa`; `POST /auth/mfa/policy`); service keys (`GET` and `POST /auth/service-principals`, `POST /auth/service-principals/{name}/role`, `/disable`, `/enable`, `/keys`, `/keys/{key_id}/revoke`); the audit log (`GET /audit`, `GET /audit.csv`), in a browser session only; who may use a collection (`GET` and `PUT /collections/{name}/access`), in a browser session only |
+| AI Engineer | `DELETE /collections/{name}`; `POST /tune/rechunk`, `/tune/reembed`, `/tune/reindex` and `GET /tune/job/{id}`; `GET /metrics/latency`; `GET /goldstandard/diagnostics`; the API docs (`/docs`, `/docs/oauth2-redirect`, `/redoc`, `/openapi.json`); account management (`GET` and `POST /auth/users`, `POST /auth/users/{username}/reset-password`, `/role`, `/disable`, `/enable`, `/reset-mfa`; `POST /auth/mfa/policy`); service keys (`GET` and `POST /auth/service-principals`, `POST /auth/service-principals/{name}/role`, `/disable`, `/enable`, `/keys`, `/keys/{key_id}/revoke`); the audit log (`GET /audit`, `GET /audit.csv`), in a browser session only; who may use a collection (`GET` and `PUT /collections/{name}/access`), in a browser session only; groups (`GET` and `POST /auth/groups`, `POST /auth/groups/{name}/rename`, `PUT /auth/groups/{name}/members`, `POST /auth/groups/{name}/delete`), in a browser session only |
 
 Without a session the API answers `401 AUTH_REQUIRED`; with a role that is too
 low, `403 FORBIDDEN`. Programs use service API keys instead of a session
@@ -337,8 +341,10 @@ container. When it reaches `AUDIT_LOG_MAX_BYTES` (10 MiB) it is renamed
 `audit.jsonl.1`, older files move up by one, and the oldest beyond
 `AUDIT_LOG_KEEP` (10) is deleted; nothing else removes or edits a record.
 At a few hundred bytes a record that is tens of thousands of actions; copy the
-CSV, or the folder, to keep more. Whole-instance backup (#38) isn't built yet;
-when it is, it is to include this folder. To read the files directly:
+CSV, or the folder, to keep more. `scripts/backup.sh` backs up the
+`ingest_uploads` volume, this folder included
+([Backing up and restoring](#backing-up-and-restoring)). To read the files
+directly:
 
 ```bash
 docker compose exec api sh -c 'cat /app/uploads/audit/audit.jsonl'
@@ -1015,6 +1021,8 @@ Coming from 1.1.0? Follow [Upgrading from 1.1.0 to 1.2.0](#upgrading-from-110-to
 
 Coming from 1.2.0? Read [Upgrading to 1.2.1](#upgrading-to-121-the-new-answering-model) first: the first start downloads a new answering model.
 
+Coming from 1.2.1 or later? Read the upgrade section of each release after yours first: [1.3.1](#upgrading-to-131-exports-are-encrypted-by-default), [1.4.0](#upgrading-to-140-new-settings-optional-native-ollama), [1.4.1](#upgrading-to-141-stricter-package-checks).
+
 ### 1. Get the new code
 
 Pick one of the two.
@@ -1034,7 +1042,7 @@ git tag --sort=-v:refname | head -n 1
 git describe --tags
 ```
 
-When the last two print the same name, for example `v1.1.0`, you have the latest release.
+When the last two print the same name, for example `v1.4.1`, you have the latest release.
 
 **Testing new code (`develop`), for testing only**
 
@@ -1113,7 +1121,7 @@ Optional, to also remove old versions of the ollama, weaviate and nginx images: 
 docker image prune -a
 ```
 
-With the stack stopped (`docker compose down`), it deletes the stack's own images too: the next start downloads about 3.5 GB again and rebuilds api and ui. It also removes the images of any other project that has no container at the time.
+With the stack stopped (`docker compose down`), it deletes the stack's own images too: the next start downloads about 3.8 GB again and rebuilds api and ui. It also removes the images of any other project that has no container at the time.
 
 ### Don't run these
 
@@ -1229,7 +1237,7 @@ Follow these steps once, to move an instance from 1.1.0 to 1.2.0. The first star
    - Duplicate chunk sets from before the upgrade stay until that file is ingested again (#310).
    - Job records from before the upgrade have no owner and are shown only to AI Engineers, as "owner unknown" (#626).
    - Auto-schema is now off (#301), so an insert into a missing collection fails instead of recreating it.
-   - The new volumes `auth_data` and `rag_preparation` are created automatically on the first start. `rag_preparation` isn't in any backup yet.
+   - The new volumes `auth_data` and `rag_preparation` are created automatically on the first start. `rag_preparation` isn't in this upgrade's backup; `scripts/backup.sh` (from 1.3.1, #848) backs it up.
 
 **If the upgrade fails**
 
@@ -1360,6 +1368,40 @@ read as they are.
   or a `.jsonl.gz` that decompresses to more than 512 MB, can't be re-chunked on
   1.3.1.
 
+### Upgrading to 1.4.1: stricter package checks
+
+Update from 1.4.0 with the usual steps in [Updating to a newer
+version](#updating-to-a-newer-version). Your data is kept: there is no schema,
+migration, setting, model, dependency or volume change, and there are no other
+steps to take.
+
+The only change you may see is in reading packages (#1032, #1055, #1064):
+
+- **Oversized archive headers are refused.** Import refuses a package whose tar
+  header records (long names, PAX records or a sparse map) take more than 65,536
+  bytes for one entry, or more than 2,048 bytes for each entry
+  `MAX_PACKAGE_MEMBERS` allows, and a package with a global PAX header:
+  `PACKAGE_UNREADABLE`.
+- **Member names are bounded.** Import refuses a package whose member names add
+  up to more than 1,024 bytes for each entry `MAX_PACKAGE_MEMBERS` allows:
+  `PACKAGE_UNREADABLE`.
+- **The package list applies the same limits to unencrypted packages.** The
+  Transfer page's list (`GET /packages`) reads an unencrypted package's headers
+  with these limits and counts entries as import does, so one that breaks one of
+  them, or has more than `MAX_PACKAGE_MEMBERS` entries before its manifest, is
+  listed as unreadable (`readable: false`). An encrypted package
+  (`.tar.gz.age`) is listed from its encryption header only, since what is
+  inside can't be read without its passphrase or key, so the list can show it
+  as readable. Import decrypts it and then applies the same checks, so one that
+  breaks a limit is refused then.
+- **Packages rag-docker exports are not affected.** Its writer uses about 1 KiB
+  of header records per member, no global PAX header and names of at most 845
+  bytes, so they import and list as before. Only a package made or changed by
+  other tools can be refused.
+- **Going back to 1.4.0.** With no schema change, 1.4.0 opens the same data:
+  check out `v1.4.0` and rebuild as in [2. Rebuild and
+  restart](#2-rebuild-and-restart).
+
 ## GPU acceleration (optional)
 
 To use the GPU without containers, run Ollama natively: see
@@ -1380,7 +1422,7 @@ Requires the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud
 
 ## Configuration
 
-All API settings are environment variables in `docker-compose.yml`:
+The API's settings are environment variables. Most are set in the api service's `environment` in `docker-compose.yml`. The three LLM settings are set in the ollama service's `environment`, and the api reads them through the `llm-models` anchor (see below the table). `RAG_EXTERNAL_OLLAMA` and `RAG_LAN_MODE` are set only by their overlays, and `AUTH_DIR` isn't set, so its default applies:
 
 | Variable | Default | Description |
 |---|---|---|
@@ -1389,11 +1431,16 @@ All API settings are environment variables in `docker-compose.yml`:
 | `ANSWER_LLM_MODEL` | empty | The LLM that answers questions. Empty means `LLM_MODEL`. Export with `include_models` bundles this one, never the build model |
 | `EMBED_MODEL` | `nomic-embed-text` | Ollama model name for embeddings |
 | `WEAVIATE_HOST` | `weaviate` | Weaviate hostname (internal) |
+| `WEAVIATE_PORT` | `8080` | Weaviate port (internal) |
 | `OLLAMA_HOST` | `ollama` | Ollama hostname (internal). Stays `ollama` with an external Ollama too: the overlay points that name at the host (#673) |
+| `OLLAMA_PORT` | `11434` | Ollama port (internal) |
 | `OLLAMA_NUM_CTX` | `2048` | The context length sent as `num_ctx` with rag-docker's LLM chat requests, in both modes; embedding requests keep the model's own. 256 to 1048576; anything else stops the API. Never set on the Ollama server (#673) |
 | `OLLAMA_KEEP_ALIVE` | `5m` | How long Ollama keeps rag-docker's model loaded after a request, sent as `keep_alive` with every request, in both modes: a duration such as `5m`, `1h30m`, `300` or `-1` (whole seconds, sent to Ollama as a number; `-1` keeps it loaded); anything else stops the API. Never set on the Ollama server (#673) |
 | `RAG_EXTERNAL_OLLAMA` | `false` | External Ollama mode (#673), set `true` only by `docker-compose.external-ollama.yml`. Exactly `true` or `false`; anything else stops the API. See [External Ollama (native)](#external-ollama-native) |
 | `UPLOAD_DIR` | `/app/uploads` | Container path for uploads and session data |
+| `SOURCES_DIR` | `/app/sources` | Container path of the retained source documents, the `rag_sources` volume |
+| `EXPORTS_DIR` | `/app/exports` | Container path of export packages, the `./exports` bind mount |
+| `OLLAMA_MODELS_DIR` | `/ollama` | Container path of Ollama's model store, the `ollama_models` volume; used only when a package bundles models |
 | `RECOMMENDED_MEMORY_GB` | `12` | Memory recommendation reported by `/health/details`. Raise it if you allocate more to Docker; no rebuild needed |
 | `MAX_ZIP_EXPANDED_BYTES` | `2147483648` (2 GiB) | The most one upload's ZIPs may expand to in all, gzipped members' output included. Over it the upload is refused with `ARCHIVE_TOO_LARGE` |
 | `MAX_ZIP_MEMBERS` | `5000` | The most entries one ZIP may hold, folders included. Over it the upload is refused with `ARCHIVE_TOO_MANY_MEMBERS` |
@@ -1507,13 +1554,14 @@ age -d -i weaviate_data-20261120T153000Z.key weaviate_data-20261120T153000Z.tgz.
 ```
 rag-docker/
 ├── package.sh            # Builds a source-only zip (~1.3 MB; target needs internet)
-├── package-offline.sh    # Builds a self-contained offline bundle (~4.6 GB)
+├── package-offline.sh    # Builds a self-contained offline bundle (~7.7 GB)
 ├── install-offline.sh    # Installs from that bundle with no network access
 ├── scripts/
 │   ├── backup.sh         # Encrypted volume backup, a new age key per volume (#848)
 │   ├── restore.sh        # Restores it; checks every archive with its key first (#848)
 │   ├── backup-common.sh  # Shared by the two: volumes, prefix, the age image
 │   ├── check-external-ollama.sh # Checks an external Ollama's setup (#673)
+│   ├── verify/           # The verification suites, run by stack.sh (#152)
 │   └── age/Dockerfile    # The age image: pinned alpine plus a pinned age package
 ├── api/                  # FastAPI backend
 │   ├── Dockerfile
@@ -1535,10 +1583,14 @@ rag-docker/
 │   ├── src/
 │   │   ├── api/          # API client
 │   │   ├── components/   # Shared UI components
-│   │   ├── context/      # Role and query config state
+│   │   ├── context/      # Login session and query config state
 │   │   └── pages/        # One file per page
 ├── ollama/
-│   └── entrypoint.sh     # Pulls models on first start
+│   ├── entrypoint.sh     # Pulls models on first start
+│   ├── models.sh         # The models the settings resolve to; the healthcheck
+│   └── compose-models.sh # Prints those model names on the host
+├── mcp/                  # The parked MCP server (not wired in)
+├── telemetry/            # Optional OpenTelemetry Collector setup (#285)
 ├── proxy/
 │   ├── nginx.conf        # The default server: HTTP on port 80
 │   ├── nginx.lan.conf    # LAN mode's server: TLS on port 443 (#26)
@@ -1549,7 +1601,8 @@ rag-docker/
 ├── docker-compose.yml
 ├── docker-compose.lan.yml # LAN mode, opt-in (#26)
 ├── docker-compose.query-only.yml # Query-only mode, opt-in (#670)
-└── docker-compose.external-ollama.yml # External (native) Ollama, opt-in (#673)
+├── docker-compose.external-ollama.yml # External (native) Ollama, opt-in (#673)
+└── docker-compose.telemetry.yml # Optional telemetry Collector, opt-in (#285)
 ```
 
 ## Exporting and importing a RAG
@@ -1560,9 +1613,10 @@ rag-docker/
 > from what actually ships.
 
 
-A collection can be exported as a single portable `.tar.gz` — its chunks and
-vectors, the settings it was tuned with, a standalone query script, and (when
-the originals were retained) the source documents themselves.
+A collection can be exported as a single portable package, encrypted by default
+(`.tar.gz.age` with its key file) — its chunks and vectors, the settings it was
+tuned with, a standalone query script, and (when the originals were retained)
+the source documents themselves.
 
 ```bash
 # start an export (encrypted to a new key by default)
@@ -1878,9 +1932,9 @@ reads its model volume, to copy the models. That guards against accidents,
 not hostile code: a branch's scripts run on your host with full access to
 Docker. Exits non-zero if any check fails, so it can gate a commit.
 
-Every pull request to `develop` or `main` also runs it in GitHub Actions, with
-`RAG_SKIP_SLOW=1` (`.github/workflows/verify.yml`, the badge above). See
-"Continuous integration" in `scripts/verify/README.md`.
+Every pull request to `develop` or `main`, and every push to `develop`, also
+runs it in GitHub Actions, with `RAG_SKIP_SLOW=1` (`.github/workflows/verify.yml`,
+the badge above). See "Continuous integration" in `scripts/verify/README.md`.
 
 These are integration tests on purpose. Every defect this project has produced
 was invisible to a unit test of the same function: a parser dependency missing
@@ -1913,13 +1967,18 @@ An MCP server exposing the RAG lifecycle as tools is **built and tested but not
 wired in**. It has no compose service, is not in the offline bundle, and nothing
 in the stack depends on it.
 
-The source is preserved in `./mcp` (17 files, 15 tools, all 16 acceptance
+The source is preserved in `./mcp` (16 files, 15 tools, all 16 acceptance
 criteria passed) and the design in `MCP_ANALYSIS.md`, `MCP_SPECIFICATIONS.md` and
 `MCP_IMPLEMENTATION.md`.
 
 To bring it back: restore the compose service recorded in
 `MCP_IMPLEMENTATION.md` §7, add `rag-docker-mcp:latest` to the `IMAGES` array in
-`package-offline.sh`, then `docker compose build mcp`. No code changes needed.
+`package-offline.sh`, then `docker compose build mcp`. That alone is not
+enough: its API client (`mcp/ragclient.py`) sends no credentials, and since
+1.2.0 every API route except `/health`, `/auth/status` and the login routes
+needs a session or a service key, so its other calls would be refused
+`401 AUTH_REQUIRED`. Bringing it back also needs a code change so that the
+client authenticates ([Service keys](#service-keys)).
 
 `./ingest-inbox/` is kept for the same reason — it is the read-only mount the MCP
 server uses for file ingestion, and is otherwise unused.
@@ -1932,11 +1991,11 @@ internet access.
 
 | | `package.sh` | `package-offline.sh` |
 |---|---|---|
-| Archive size | ~1.3 MB | **~4.6 GB** |
+| Archive size | ~1.3 MB | **~7.7 GB** |
 | Contains | source only | source + all 5 images + the backup scripts' age image + model weights |
-| Target needs internet | **yes** (~8–10 GB downloaded) | **no** |
-| First-run time on target | 10–20 min (downloads + build) | a few min (decompress + load only) |
-| Docker disk on target | 20 GB | ~12 GB (no build cache needed) |
+| Target needs internet | **yes** (~11–13 GB downloaded) | **no** |
+| First-run time on target | 15–25 min (downloads + build) | a few min (decompress + load only) |
+| Docker disk on target | 20 GB | ~15 GB (no build cache needed) |
 
 Use the offline bundle for an air-gapped machine, a slow link, or to guarantee the
 target gets byte-identical images rather than rebuilding them.
@@ -1984,7 +2043,7 @@ docker compose up -d
 ```
 
 First run pulls the base images, builds the api and ui images, then downloads the
-two models — roughly 10–20 minutes on a fast connection, and almost entirely
+two models — roughly 15–25 minutes on a fast connection, and almost entirely
 network-bound. The model pull is the long pole and resumes if interrupted. Watch
 it with `docker compose logs -f ollama`, then open <http://localhost:8080>. See
 [First run timeline](#first-run-timeline) for the breakdown.
@@ -2121,7 +2180,7 @@ cd ui && npm install --package-lock-only
 
 Commit the resulting lockfile — it is what makes UI builds reproducible.
 
-**Weaviate exits immediately with `could not open cloud meta store: bootstrap: context deadline exceeded`** — Weaviate 1.25 stores Raft cluster state in the `weaviate_data` volume keyed by node identity. If that identity changes between runs, bootstrap fails and the container exits 1, which in turn aborts `docker compose up` with "dependency failed to start". `docker-compose.yml` pins `CLUSTER_HOSTNAME: 'node1'` to prevent this. If you have a volume created *before* that setting existed, its recorded identity no longer matches and you must reset it:
+**Weaviate exits immediately with `could not open cloud meta store: bootstrap: context deadline exceeded`** — Weaviate 1.25 and later (the pinned 1.40.2 too) store Raft cluster state in the `weaviate_data` volume keyed by node identity. If that identity changes between runs, bootstrap fails and the container exits 1, which in turn aborts `docker compose up` with "dependency failed to start". `docker-compose.yml` pins `CLUSTER_HOSTNAME: 'node1'` to prevent this. If you have a volume created *before* that setting existed, its recorded identity no longer matches and you must reset it:
 
 ```bash
 docker compose down
@@ -2152,7 +2211,7 @@ With an [external Ollama](#external-ollama-native) the LLM isn't in Docker: run 
 
 Raise it in **Docker Desktop → Settings → Resources → Memory**, then restart Docker. If the daemon does not come back, quit Docker fully (check no `com.docker.backend` process survives) before relaunching — a stale backend can leave the VM unreachable.
 
-**API returns 404 for a collection** — Weaviate **capitalises the first letter** of a collection name and leaves the rest untouched, so the name you create is not always the name you read back. Everything after the first character is case-sensitive. Measured against Weaviate 1.39.4:
+**API returns 404 for a collection** — Weaviate **capitalises the first letter** of a collection name and leaves the rest untouched, so the name you create is not always the name you read back. Everything after the first character is case-sensitive. Measured against Weaviate 1.39.4, an earlier version than the pinned 1.40.2:
 
 | You send | Result |
 |---|---|
@@ -2179,13 +2238,18 @@ Overlap uses exact character windows, including internal whitespace-only windows
 ## Optional backend telemetry
 
 The API includes a private OpenTelemetry SDK lifecycle (#282), disabled by
-default. This foundation does not yet instrument requests/jobs, bridge Python
-logging, or install a collector (#283–#285). Existing application logs retain
-their existing content and behavior; the policy below applies only to OTLP.
+default. Request and worker tracing (#283), operational metrics and correlated
+logs (#284) and an optional local Collector (#285) are described below.
+Existing application logs are not bridged to OTLP: they retain their existing
+content and behavior, and the policy below applies only to OTLP.
 
-To enable it, inject these variables into the **API container** using your own
+To enable it, set these variables in the **API container**: with the overlay
+`docker-compose.telemetry.yml`, which also adds a local Collector
+([Optional local Collector and offline acceptance
+(#285)](#optional-local-collector-and-offline-acceptance-285)), or with your own
 Compose override or deployment environment. Compose does not automatically pass
-host variables through. No destination or secret is supplied by this repository.
+host variables through. This repository supplies no external destination or
+secret.
 
 | Variable | Default / accepted values |
 |---|---|
@@ -2195,7 +2259,7 @@ host variables through. No destination or secret is supplied by this repository.
 | `RAG_OTEL_HEADERS_FILE` | Optional mounted UTF-8 JSON regular file containing `Authorization` and/or `X-Api-Key`; max 8 KiB, max 2 KiB per value |
 | `RAG_OTEL_CA_FILE` | Optional mounted PEM CA bundle (a regular file) for an HTTPS endpoint; max 1 MiB; replaces the bundled roots |
 | `RAG_OTEL_SERVICE_NAME` | `rag-api` |
-| `RAG_OTEL_SERVICE_VERSION` | `1.4.0` |
+| `RAG_OTEL_SERVICE_VERSION` | `1.4.1` |
 | `RAG_OTEL_ENVIRONMENT` | `development` |
 | `RAG_OTEL_TRACES`, `RAG_OTEL_LOGS`, `RAG_OTEL_METRICS` | Each `true`; exact booleans |
 | `RAG_OTEL_SAMPLE_RATIO` | `1.0`; finite 0–1, root-independent ratio sampling |
@@ -2287,7 +2351,8 @@ repeated calls reuse it. Requests timeouts cannot cancel OS DNS resolution or
 force-stop a stalled system call, so a timed-out export may finish later. There
 are no additional workers per record or per repeated lifecycle call. API cleanup
 runs on both startup failure and normal shutdown. Collector provisioning and
-deployed end-to-end acceptance remain separate work.
+end-to-end acceptance are in [Optional local Collector and offline acceptance
+(#285)](#optional-local-collector-and-offline-acceptance-285).
 
 
 ### Request and worker tracing (#283)
@@ -2319,8 +2384,9 @@ waiter does not stop a running thread; that thread's span ends when its actual
 work exits. Async cancellation and existing timeouts close their spans. The API
 does not gain a worker drain, new retry or new deadline. Forced process death or
 workers surviving telemetry shutdown can lose their final spans; traces are not
-a durable execution ledger. Collector provisioning and deployed acceptance remain
-a separate story.
+a durable execution ledger. Collector provisioning and end-to-end acceptance
+are in [Optional local Collector and offline acceptance
+(#285)](#optional-local-collector-and-offline-acceptance-285).
 
 
 ### Operational metrics and correlated logs (#284)

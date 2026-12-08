@@ -1,7 +1,8 @@
 """Gold-standard API paths with no other test (#398).
 
-The empty-collection session outcome, the model reply parser, regenerate's
-409 GENERATION_IN_PROGRESS while a generation runs, and regenerate's 502
+The empty-collection session outcome, the start response's pairs_attempted
+and pairs_failed (#1040), the model reply parser, regenerate's 409
+GENERATION_IN_PROGRESS while a generation runs, and regenerate's 502
 PAIR_GENERATION_FAILED when the model fails every attempt.
 
 Runs with the API's dependencies, inside the verify project's API container:
@@ -132,6 +133,32 @@ class EmptyCollectionTests(ApiCase):
         self.assertEqual(stored["status"], "completed")
         self.assertEqual(stored["pairs"], [])
         self.assertEqual(stored.get("errors", []), [])
+
+
+class StartResponseTests(ApiCase):
+    async def test_start_response_counts_nothing_attempted_or_failed_yet(self):
+        self.use_backend(chunk_objects(3))
+        release = asyncio.Event()
+
+        async def chat(system, user):
+            await release.wait()
+            return VALID_REPLY
+
+        self.use_model(chat)
+        try:
+            response = await self.client.post("/goldstandard/generate",
+                                              json={"collection": COLLECTION, "sample_size": 3})
+            self.assertEqual(response.status_code, 202, response.text)
+            body = response.json()
+            self.assertEqual(set(body), {"session_id", "status", "pairs_total", "pairs_attempted",
+                                         "pairs_completed", "pairs_failed"})
+            self.assertEqual(body["status"], "generating")
+            self.assertEqual(body["pairs_total"], 3)
+            for field in ("pairs_attempted", "pairs_completed", "pairs_failed"):
+                self.assertEqual(body[field], 0, field)
+        finally:
+            release.set()
+        await self.settle()
 
 
 class ParseReplyTests(unittest.TestCase):

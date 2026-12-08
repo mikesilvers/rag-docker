@@ -17,7 +17,7 @@
 #
 # What it deliberately does NOT contain: Docker images, the Weaviate index, and
 # the Ollama model weights. Those are rebuilt or re-downloaded on the target
-# machine -- roughly 8-10 GB of network traffic on first run.
+# machine -- roughly 11-13 GB of network traffic on first run.
 #
 # THE TARGET MACHINE MUST HAVE INTERNET ACCESS for this package to work.
 # For an air-gapped install, use package-offline.sh instead: it ships the
@@ -51,7 +51,7 @@ echo "On the target Mac:"
 echo "  unzip $OUT -d rag-docker && cd rag-docker"
 echo "  docker compose up -d"
 echo
-echo "First run pulls base images, builds both services and downloads ~2.5 GB of"
+echo "First run pulls base images, builds both services and downloads ~5.2 GB of"
 echo "model weights, so the target machine needs internet access. Allow 20 GB of"
 echo "Docker disk (32 GB recommended) -- see README.md."
 echo

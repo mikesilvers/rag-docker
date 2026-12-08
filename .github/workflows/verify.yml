@@ -1,4 +1,5 @@
-# Run the verification suite on every pull request to develop or main (#24).
+# Run the verification suite on every pull request to develop or main (#24)
+# and on every push to develop (#1036).
 #
 # The suite runs as it does locally: on the disposable verify project that
 # scripts/verify/stack.sh builds from this checkout (compose project
@@ -13,6 +14,8 @@ name: Verify
 on:
   pull_request:
     branches: [develop, main]
+  push:
+    branches: [develop]
 permissions:
   contents: read
 jobs:

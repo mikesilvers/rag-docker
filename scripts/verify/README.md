@@ -418,7 +418,8 @@ if that head moves, covers the skipped checks and the LLM checks CI skips. The t
 ## Continuous integration
 
 `.github/workflows/verify.yml` runs the suite on GitHub Actions for every pull
-request to `develop` or `main` (#24), on `ubuntu-latest`, with `RAG_SKIP_SLOW=1`.
+request to `develop` or `main` (#24) and every push to `develop` (#1036), on
+`ubuntu-latest`, with `RAG_SKIP_SLOW=1`.
 It uses the same verify project as a local run and never sets
 `RAG_VERIFY_LIVE`; nothing in it changes the refusals above. The badge at the
 top of the main `README.md` shows its result on `develop`. A second job,
@@ -590,8 +591,17 @@ recursion limit allows is refused `PACKAGE_UNREADABLE`, not `IMPORT_FAILED` (#59
 refusal extracts nothing and reads no header past the refusing entry, a `.tar.gz.age` refusal
 leaves at most the cap's bytes, and through `importer._run` each refusal, for both package kinds,
 fails the job with no collection created and no work directory left, a `.tar.gz.age` refused
-after members were extracted included. It also checks the code defaults (16 GiB, 100,000) and
-that a cap below 1 stops the settings (#599). The suite then
+after members were extracted included. It also checks (#908) that a GNU long-name or PAX
+record over 65,536 bytes, one declaring 1 GiB in a small archive, and an old GNU `S` or PAX 1.0
+sparse map over that bound are refused `PACKAGE_UNREADABLE` before they are read, with nothing
+extracted from a `.tar.gz`; that header records exactly at the bound, for a member and for the
+package, open, and that a package the writer writes at the member cap opens; that header records
+over 2,048 bytes for each entry the member cap allows (40,960 with 20 entries), and a global PAX
+header, are refused `PACKAGE_UNREADABLE`; and that a read with no size is refused and members
+keep their names but not their parsed PAX records. It also checks (#1050) that member names over
+1,024 bytes for each entry the member cap allows (20,480 with 20 entries) are refused
+`PACKAGE_UNREADABLE`, and that names exactly at that bound are read in full. It also checks the code defaults (16 GiB,
+100,000) and that a cap below 1 stops the settings (#599). The suite then
 checks that `docker-compose.yml`'s values (16 GiB, 100,000) reach the API.
 `scripts/tests/test_transfer_paths.py` (API container, through the app)
 checks that a missing, `null` or unknown `on_conflict` is 422 `INVALID_PARAMETER`, a second
@@ -1222,7 +1232,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_export_snapshot.py` | controlled export writer-guard regressions: a mid-export re-ingest can't change the package, busy and waiting writers, guard release (#509), a cancelled export's status (#521) and its slot and registration (#529), only its own collection blocked, a waiting replace-import and a query during an export (#520), registered by transfer |
 | `../tests/test_batch_recovery.py` | controlled writer, import and tuning recovery regressions, registered by transfer |
 | `../tests/test_batch_recovery_fixture.py` | controlled check that the import package `batch_recovery.py`'s `write_import_package` writes passes the importer's real digest and source checks; run in the API image with no network and the repository mounted read-only, registered by transfer |
-| `../tests/test_package_listing.py` | controlled package-listing regressions (#383): the listing reads each archive only up to its manifest, new archives put the manifest first, an oversized manifest and other unreadable files are listed `readable: false`, and so is a manifest with a wrongly typed listed value (#451); run in the API image with no network, registered by transfer |
+| `../tests/test_package_listing.py` | controlled package-listing regressions (#383): the listing reads each archive only up to its manifest, new archives put the manifest first, an oversized manifest and other unreadable files are listed `readable: false`, and so is a manifest with a wrongly typed listed value (#451); headers are read with import's bounds, so a 200 MiB long-name record is refused unread and it, an oversized PAX record and a global PAX header are listed `readable: false`, while a writer package lists, and member names over 1,024 bytes for each entry the member cap allows are listed `readable: false` (#1050); a package with more entries than the member cap, implied folders counted, is listed `readable: false` and one at the cap lists (#1053), and members read past are not kept (#1062); run in the API image with no network, registered by transfer |
 | `../tests/test_package_download.py` | controlled package download and expiry regressions (#677): the record of exported packages, `expires_at`, `GET /packages/{filename}` (deletion after a complete download only, HEAD, names, roles, access, busy), an interrupted download, the sweep and the audit records; registered by suite 05 |
 | `../tests/test_session_implementation.py` | exact embedded source checks, registered by transfer |
 | `../tests/test_batch_implementation.py` | host-side: exact embedded source checks for `api/main.py`, the Weaviate client, the batch-write, recovery, import and tuning services and their verify scripts, and the restart-recovery block of `05_transfer.sh` with stubbed commands (refused-prefix skip, `RAG_ALLOW_RESTART`, the #152 refusal), registered by transfer |
@@ -1272,7 +1282,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `model_integrity.py` | bundled-model byte checks with the pulled embedding model, using a temporary package/store; registered by transfer (#386) |
 | `validate_package.py` | one export package against `RAG_EXPORT_SPECIFICATIONS.md` §4 |
 | `09_sampling.sh` | called by suite04 (and thus all.sh), including slow-skip runs; owned synthetic UUID selection without model calls |
-| `../tests/test_goldstandard_api_paths.py` | controlled empty-collection session outcome, model reply parser, regenerate 409 `GENERATION_IN_PROGRESS` while generating and 502 `PAIR_GENERATION_FAILED` with the pair unchanged (#398), registered by `09_sampling.sh` |
+| `../tests/test_goldstandard_api_paths.py` | controlled empty-collection session outcome, the start response's `pairs_attempted` and `pairs_failed` (#1040), model reply parser, regenerate 409 `GENERATION_IN_PROGRESS` while generating and 502 `PAIR_GENERATION_FAILED` with the pair unchanged (#398), registered by `09_sampling.sh` |
 | `chunk_sampling.py` | standalone inside disposable API: `python - < scripts/verify/chunk_sampling.py`; real SDK seeded selection on owned synthetic UUIDs with supplied vectors, no model calls |
 
 `10_validity.sh` is called by suite05 (and thus all.sh). It runs
