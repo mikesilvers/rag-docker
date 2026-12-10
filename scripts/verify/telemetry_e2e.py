@@ -142,6 +142,21 @@ def cleanup(actions, primary=None):
             raise AssertionError(detail) from None
 
 
+def service_authorization():
+    if not isinstance(KEY, str) or not KEY:
+        raise AssertionError('telemetry requests require an issued service key')
+    return 'Bearer ' + KEY
+
+
+def identity_cleanup(admin, name, key_id, principal_created):
+    actions = []
+    if key_id:
+        actions.append(('key', lambda: admin_post(admin, name+'/keys/'+key_id+'/revoke')))
+    if principal_created:
+        actions.append(('principal', lambda: admin_post(admin, name+'/disable')))
+    return actions
+
+
 def sink(path, post=False):
     code = ('import urllib.request; print(urllib.request.urlopen(urllib.request.Request('
             + repr('http://127.0.0.1:4319' + path) + ',method=' + repr('POST' if post else 'GET')
@@ -151,6 +166,7 @@ def sink(path, post=False):
 
 
 def request(path, body=None, headers=None, method=None):
+    authorization = service_authorization()
     owner()
     data = json.dumps(body).encode() if body is not None else None
     session = auth_headers.headers()
@@ -158,7 +174,7 @@ def request(path, body=None, headers=None, method=None):
     # decides, #552); the sentinel cookie and the real session go beside it.
     # None of them may be exported.
     cookie = '; '.join(c for c in ('session='+SENTINELS[0], session.get('Cookie')) if c)
-    h = {'Content-Type': 'application/json', 'Authorization': 'Bearer '+KEY,
+    h = {'Content-Type': 'application/json', 'Authorization': authorization,
          **session, 'Cookie': cookie, **(headers or {})}
     with urllib.request.urlopen(urllib.request.Request(API+path, data=data, headers=h, method=method),
                                 timeout=600) as response:
@@ -171,6 +187,7 @@ def trace_headers():
 
 
 def upload(collection):
+    authorization = service_authorization()
     owner()
     h, remote = trace_headers()
     boundary = uuid.uuid4().hex
@@ -183,7 +200,7 @@ def upload(collection):
     data = ''.join(chunks).encode()
     with urllib.request.urlopen(urllib.request.Request(API+'/ingest/upload', data=data,
             headers={**h, **auth_headers.headers(), 'Content-Type': 'multipart/form-data; boundary='+boundary,
-                     'Authorization': 'Bearer '+KEY}), timeout=120) as r:
+                     'Authorization': authorization}), timeout=120) as r:
         job = json.load(r)['job_id']
     wait_job('/ingest/job/'+job)
     return remote
@@ -432,11 +449,17 @@ def main():
               'modes': {}}
     primary = None
     admin = name = key_id = None
+    principal_created = False
     try:
         owner()
         admin = auth_headers.session_token(os.environ.get('RAG_AUTH_JAR', ''))
         assert admin, 'no suite session to issue the service key with'
-        name, key_id, KEY = auth_stack.new_principal(admin, 'engineer')
+        name = 'vfy-s-' + uuid.uuid4().hex[:8]
+        status, raw, _ = auth_stack.code('POST', '/auth/service-principals',
+            {'name':name, 'role':'engineer'}, token=admin)
+        assert status == 201, 'creating telemetry service principal failed: ' + auth_stack.error_code(raw)
+        principal_created = True
+        key_id, KEY = auth_stack.issue(admin, name)
         for c in collections:
             request('/collections', {'name': c, 'index_type': 'hnsw', 'distance_metric': 'cosine',
                     'hnsw_config': {'efConstruction': 128, 'maxConnections': 64, 'ef': 64}})
@@ -499,8 +522,7 @@ def main():
                  ('api_mode', lambda: enabled(True)),
                  *([('collection', lambda c=c: request('/collections/'+c+'?confirm=true', method='DELETE'))
                     for c in collections] if KEY else []),
-                 *([('key', lambda: admin_post(admin, name+'/keys/'+key_id+'/revoke')),
-                    ('principal', lambda: admin_post(admin, name+'/disable'))] if KEY else [])], primary)
+                 *identity_cleanup(admin, name, key_id, principal_created)], primary)
 
 
 if __name__ == '__main__':

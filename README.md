@@ -2379,6 +2379,10 @@ jobs keep separate contexts, and thread context is restored after execution.
 Application job/session IDs are not exported. Caught and partial failures mark
 safe outcomes without changing existing responses or durable job accounting.
 
+For HTTP requests, `http.status_class` uses only an observed response start. A
+4xx still records `rag.outcome=error` but leaves the server span status unset;
+a 5xx records the error outcome and sets the server span status to `ERROR`.
+
 Tracing preserves existing shutdown and cancellation behavior. Cancelling a
 waiter does not stop a running thread; that thread's span ends when its actual
 work exits. Async cancellation and existing timeouts close their spans. The API
@@ -2419,11 +2423,21 @@ as errors. Dependency errors exclude cancellation; their error type is
 `timeout`, `connection`, `validation` or `internal`. Jobs cover ingest, export,
 import, tuning and evaluation generation. Dependency operations are the finite
 `ollama.*` and `weaviate.*` names in the same source registry. Iterator duration
-covers its entire consumption lifetime, including time between pulls; premature
-close is cancellation. Iterator construction captures the originating runtime,
-parent span and job token; factory execution and pulls remain lazy and rebind
-that context without leaking it across yields. An unconsumed iterator emits
+for `weaviate.iterate` is the sum of time spent inside the underlying `next()`
+pulls; it excludes caller processing between yields. One iterator contributes
+one call count, while its `weaviate.iterate` trace span may cover the entire
+consumption lifetime. Premature close is cancellation. Iterator construction
+captures the originating runtime, parent span and job token; factory execution
+and pulls remain lazy and rebind that context without leaking it across yields.
+An unconsumed iterator emits
 nothing. Model token usage is not available and is not invented.
+
+Request status classes reflect only an observed `http.response.start`. An
+exception before response start leaves the status class `unknown` while the
+outcome is `error`; an exception after a 2xx response start retains that observed
+2xx class and records the error outcome. A 4xx error leaves server-span status
+unset, while a 5xx response sets it to `ERROR`; exceptions are not inferred to
+be 5xx responses.
 
 Histograms use explicit boundaries in seconds: 0.005, 0.01, 0.025, 0.05, 0.1,
 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300 (plus the implicit overflow bucket).

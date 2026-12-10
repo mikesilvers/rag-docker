@@ -5044,6 +5044,13 @@ progress bar, always reaches the total), `pairs_completed` (pairs that exist) an
 - [x] Every pull request to `develop` or `main`, and every push to `develop` (#1036), runs the verification suite in CI (#24): `.github/workflows/verify.yml` on `ubuntu-latest`, with `RAG_SKIP_SLOW=1`, on the disposable verify project (`stack.sh up`, `all.sh`, `stack.sh down`, never `RAG_VERIFY_LIVE`). It always uploads the compose logs as an artifact and caches the Ollama models under a key built from the model names `ollama/entrypoint.sh` pulls. It runs with `contents: read` only and no secrets, and pins every action, all GitHub's own, to a full commit SHA. The README shows its status badge.
   *Evidence: `scripts/tests/test_ci_workflow.py`, run on the host by suite 01 as the check `the CI workflow runs the verify suite on every pull request (#24)`, checks the trigger, permissions, pins, step order, the always-run logs, upload and teardown, the cache key and save conditions, the badge and the embedded copies; it fails on the code before #24. The workflow's own run on the #24 pull request is its first execution.*
 
+- [ ] Request and dependency tracing classify Weaviate 4.23.1 timeouts as `timeout` and its connection, startup, gRPC-unavailable and closed-client failures as `connection`, including a connection error in `__cause__`; API 4xx responses retain `rag.outcome=error` with unset server-span status and 5xx responses set server-span status `ERROR` (#283, #507). Rollback deletion and listed-name iteration have dependency spans.
+  *Evidence pending: `scripts/tests/test_tracing.py` and `scripts/tests/test_tracing_review.py` in the built API image with `--network none` (suite 01), after Mike's clean security review and explicit go-ahead; these tests have not been run.*
+- [ ] API request status class reflects only an observed `http.response.start`: a pre-start exception retains `unknown` while recording `rag.outcome=error`, an exception after a 2xx start retains the observed 2xx class while recording the error, and cancellation counts once and releases active-request state. Iterator calls count once per iterator; `rag.dependency.duration` sums only underlying `next()` pull time and excludes caller work between yields, while its trace span may cover iterator lifetime. Active-health suppression locking applies only to `rag.api.active` and `rag.job.active`; malformed job tokens, unapproved log bodies and error dimensions are sanitized.
+  *Evidence pending: `scripts/tests/test_telemetry_operations.py` and `scripts/tests/test_telemetry.py` after Mike's clean security review and explicit go-ahead; these tests have not been run.*
+- [ ] Telemetry end-to-end verification refuses to make service-authenticated requests unless key issuance succeeded; if principal creation succeeded but key issuance failed, cleanup disables the principal without attempting collection deletion or key revocation. With a key, cleanup revokes it before disabling the principal.
+  *Evidence pending: `scripts/tests/test_telemetry_capture.py` after Mike's clean security review and explicit go-ahead; these tests have not been run.*
+
 ### 10.6 Authentication (#25)
 
 - [x] Every route but `GET /health`, `GET /auth/status` and `POST /auth/login` answers `401 AUTH_REQUIRED` without a session, downloads and job polling included, and each role gets `403 FORBIDDEN` exactly on the routes above it in the §3.1.8 matrix, whatever the UI shows.
@@ -5651,6 +5658,21 @@ scope exit and represent current process concurrency, not persisted history.
 Loading durable job records, including marking interrupted jobs after restart,
 does not create execution counts, durations or active work. Logical-name replacement
 backend calls use the existing finite dependency labels; source names remain excluded.
+
+Request status class is observation-based: only an observed
+`http.response.start` supplies the class. An exception before that point leaves
+`unknown` and records the error outcome; an exception after a 2xx response start
+keeps the observed 2xx class while recording the error. Cancellation contributes
+one request completion and releases its active gauge. For `weaviate.iterate`,
+one call is counted per iterator and duration sums time inside each `next()`
+pull only, excluding caller processing between yields; the trace span may cover
+the iterator's full lifetime.
+
+Only updates to `rag.api.active` and `rag.job.active` serialize through the
+active-health suppression lock. Updates to other counters and histograms do not
+wait on that lock. Malformed `rag.job_token` values and log bodies outside the
+fixed allowlist are dropped before queueing and at export; dependency error
+counts retain the approved `error.type` dimension.
 
 Finite dimensions are validated before aggregation, restricted per instrument
 by SDK views, and checked again during protobuf rebuilding. Valid multiple

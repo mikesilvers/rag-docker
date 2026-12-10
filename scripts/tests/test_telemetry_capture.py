@@ -172,6 +172,40 @@ class EvidenceTests(unittest.TestCase):
             m.inspect({'overflow': 1, 'batches': []}, [])
 
 
+class ServiceIdentityTests(unittest.TestCase):
+    def setUp(self):
+        self.m = load('e2e_identity', 'scripts/verify/telemetry_e2e.py')
+
+    def test_requests_refuse_to_build_a_bearer_header_without_a_key(self):
+        self.m.KEY = None
+        with patch.object(self.m, 'owner') as owner, \
+             patch.object(self.m.urllib.request, 'urlopen') as urlopen:
+            with self.assertRaisesRegex(AssertionError, 'require an issued service key'):
+                self.m.request('/health')
+            with self.assertRaisesRegex(AssertionError, 'require an issued service key'):
+                self.m.upload('Synthetic')
+        owner.assert_not_called()
+        urlopen.assert_not_called()
+
+    def test_failed_key_issuance_cleanup_disables_created_principal_only(self):
+        with patch.object(self.m, 'admin_post') as post:
+            actions = self.m.identity_cleanup('admin', 'vfy-s-test', None, True)
+            self.assertEqual([stage for stage, _ in actions], ['principal'])
+            for _, action in actions:
+                action()
+        post.assert_called_once_with('admin', 'vfy-s-test/disable')
+
+    def test_successful_identity_cleanup_revokes_key_then_disables_principal(self):
+        from unittest.mock import call
+        with patch.object(self.m, 'admin_post') as post:
+            actions = self.m.identity_cleanup('admin', 'vfy-s-test', 'key-123', True)
+            for _, action in actions:
+                action()
+        self.assertEqual(post.call_args_list, [
+            call('admin', 'vfy-s-test/keys/key-123/revoke'),
+            call('admin', 'vfy-s-test/disable')])
+
+
 class SamplingTests(unittest.TestCase):
     def setUp(self):
         self.m = load('e2e_sampling', 'scripts/verify/telemetry_e2e.py')

@@ -622,6 +622,28 @@ class TelemetryTests(unittest.TestCase):
             finally:
                 self.assertTrue(runtime.shutdown())
 
+    def test_malformed_job_tokens_and_unapproved_log_bodies_are_removed(self):
+        malformed_tokens = ('A' * 32, 'a' * 31, SECRET, None, 1)
+        with receiver() as (env, records):
+            runtime = bootstrap({**env, 'RAG_OTEL_TRACES':'false', 'RAG_OTEL_METRICS':'false',
+                                 'RAG_OTEL_INTERVAL_MS':'60000', 'RAG_OTEL_BATCH_SIZE':'128'})
+            try:
+                processor = runtime._providers[0]._multi_log_record_processor._log_record_processors[0]._batch_processor
+                for token in malformed_tokens:
+                    with self.subTest(token_type=type(token).__name__):
+                        runtime.logger.emit(body=SECRET, attributes={'rag.job_token':token})
+                        queued = processor._queue[-1].log_record
+                        self.assertEqual(dict(queued.attributes), {})
+                        self.assertEqual(queued.body, 'rag.operation')
+                self.assertTrue(runtime.force_flush())
+                payload = dict(records)['/v1/logs']
+                self.assertNotIn(SECRET.encode(), payload)
+                logs = ExportLogsServiceRequest.FromString(payload).resource_logs[0].scope_logs[0].log_records
+                self.assertEqual(len(logs), len(malformed_tokens))
+                self.assertTrue(all(log.body.string_value == 'rag.operation' and not log.attributes for log in logs))
+            finally:
+                self.assertTrue(runtime.shutdown())
+
     def test_adapter_preserves_body_for_processor_schema_extensions(self):
         from opentelemetry._logs import LogRecord
         from opentelemetry.sdk._logs import ReadWriteLogRecord

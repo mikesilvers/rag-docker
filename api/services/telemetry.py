@@ -280,17 +280,26 @@ class SafeInstrument:
                 return False
         except Exception:
             return False
+        # Only active gauges need serialization with their ambiguous-failure
+        # suppression state. Other metrics must not queue behind that lock.
+        if self.name in self._health.NAMES:
+            with self._health.lock:
+                if self.name in self._health.snapshot():
+                    return False
+                try:
+                    getattr(self.instrument, method)(value, clean)
+                    return True
+                except Exception:
+                    self._health.suppress(self.name)
+                    return False
         # Input rejection does not taint an instrument. Once the SDK is called,
         # a raised error cannot tell us whether it already changed aggregation.
-        with self._health.lock:
-            if self.name in self._health.snapshot():
-                return False
-            try:
-                getattr(self.instrument, method)(value, clean)
-                return True
-            except Exception:
-                self._health.suppress(self.name)
-                return False
+        try:
+            getattr(self.instrument, method)(value, clean)
+            return True
+        except Exception:
+            self._health.suppress(self.name)
+            return False
 
     def add(self, amount, attributes=None, context=None):
         return self._measure("add", amount, attributes)
@@ -743,6 +752,7 @@ class Operation:
         self.category = "api" if name == "rag.request" else ("job" if name in JOB_NAMES else ("dependency" if name in DEPENDENCIES else None))
         self.attributes = {"rag.outcome": "ok"}
         self.started = time.monotonic()
+        self.duration = None
         self.active = None
         self.closed = False
         if self.category == "job":
@@ -757,7 +767,8 @@ class Operation:
             if self.runtime.meter is not None:
                 kind = METRICS[name][0]
                 instrument = getattr(self.runtime.meter, kind)(name)
-                if name in self.runtime._active_health.snapshot():
+                if (name in self.runtime._active_health.NAMES
+                        and name in self.runtime._active_health.snapshot()):
                     return False
                 if (instrument.record if kind == "create_histogram" else instrument.add)(value, attributes) is not False:
                     return True
@@ -787,7 +798,10 @@ class Operation:
         attrs["rag.outcome"] = "error" if attrs["rag.outcome"] == "partial" else attrs["rag.outcome"]
         count = {"api": ".requests", "job": ".completed", "dependency": ".calls"}[self.category]
         self.measure(prefix + count, 1, attrs)
-        self.measure(prefix + ".duration", max(0, time.monotonic() - self.started), attrs)
+        duration = self.duration
+        if duration is None:
+            duration = max(0, time.monotonic() - self.started)
+        self.measure(prefix + ".duration", duration, attrs)
         if self.category == "dependency" and attrs["rag.outcome"] == "error":
             attrs.setdefault("error.type", "internal")
             self.measure(prefix + ".errors", 1, attrs)
@@ -881,9 +895,23 @@ def admitted(fn):
 
 def error_type(exc):
     import httpx
-    if isinstance(exc, (TimeoutError, httpx.TimeoutException)) or isinstance(exc.__cause__, (TimeoutError, httpx.TimeoutException)):
+    try:
+        from weaviate.exceptions import (WeaviateClosedClientError, WeaviateConnectionError,
+                                         WeaviateGRPCUnavailableError, WeaviateStartUpError,
+                                         WeaviateTimeoutError)
+    except Exception:
+        weaviate_timeout_errors = ()
+        weaviate_connection_errors = ()
+    else:
+        weaviate_timeout_errors = (WeaviateTimeoutError,)
+        weaviate_connection_errors = (WeaviateConnectionError, WeaviateGRPCUnavailableError,
+                                      WeaviateStartUpError, WeaviateClosedClientError)
+    cause = getattr(exc, "__cause__", None)
+    timeout_errors = (TimeoutError, httpx.TimeoutException) + weaviate_timeout_errors
+    connection_errors = (ConnectionError, httpx.TransportError) + weaviate_connection_errors
+    if isinstance(exc, timeout_errors) or isinstance(cause, timeout_errors):
         return "timeout"
-    if isinstance(exc, (ConnectionError, httpx.TransportError)):
+    if isinstance(exc, connection_errors) or isinstance(cause, connection_errors):
         return "connection"
     if isinstance(exc, ValueError):
         return "validation"
@@ -1012,6 +1040,10 @@ def _iterate(snapshot, job_token, fn, args, kwargs):
             except Exception:
                 pass
     state = Operation(runtime, "weaviate.iterate", current) if runtime is not None else None
+    if state is not None:
+        # The iterator is one call, but its duration excludes caller work
+        # between pulls and includes only time inside next().
+        state.duration = 0.0
 
     @contextmanager
     def activate():
@@ -1033,10 +1065,14 @@ def _iterate(snapshot, job_token, fn, args, kwargs):
             iterator = iter(fn(*args, **kwargs))
         while True:
             with activate():
+                started = time.monotonic()
                 try:
                     item = next(iterator)
                 except StopIteration:
                     return
+                finally:
+                    if state is not None:
+                        state.duration += max(0, time.monotonic() - started)
             # Neither tracing nor operational context may escape into caller.
             yield item
     except BaseException as exc:
@@ -1094,6 +1130,10 @@ class RequestTracing:
                             status = message["status"]
                             attribute("http.status_class", str(status // 100) + "xx", request_span)
                             if status >= 400:
+                                # Keep HTTP 4xx in the request outcome metric while
+                                # following OTel HTTP status semantics (no span error).
+                                attribute("rag.outcome", "error", request_span)
+                            if status >= 500:
                                 outcome("error", target=request_span)
                         finally:
                             _operation.reset(state_context)
