@@ -15,28 +15,36 @@ documentation improvements are all welcome.
 
 1. Fork the repository and create a branch from `develop`.
 2. Bring the stack up and make your change (see [Quick start](README.md#quick-start)).
-3. Run the verification suite. It runs on a disposable verify project, never
-   on your own stack: `stack.sh` builds your branch as compose project
-   `rag-verify` on port 8081, with its own empty volumes, runs the suite and
-   removes the project again.
+3. Before pushing, run the stack-free pre-push gate:
+   `bash scripts/verify/prepush.sh`. It runs repository-wide settings validation
+   in an isolated API image with no network and a read-only checkout, then runs
+   every embedded-copy check. The image is reused only for the exact API Docker
+   build context; a cold image build can take longer. The gate does not start or
+   stop either stack and does not touch Docker volumes. See
+   [scripts/verify/README.md](scripts/verify/README.md). It complements, but
+   does not replace, the verification suite below.
+4. Run the verification suite. It runs on a disposable verify project, never
+   on your own stack: stack.sh builds your branch as compose project rag-verify
+   on port 8081, with its own empty volumes, runs the suite and removes the
+   project again.
 
-   ```bash
+   ~~~bash
    bash scripts/verify/stack.sh run                  # everything, ~20 min plus start-up
    RAG_SKIP_SLOW=1 bash scripts/verify/stack.sh run  # skip LLM work, ~8 min, start-up included
-   ```
+   ~~~
 
    The suite exits non-zero if any check fails. See
    [scripts/verify/README.md](scripts/verify/README.md) for details.
-4. If you change dependencies, follow
+5. If you change dependencies, follow
    [Dependency management](README.md#dependency-management) and commit the
    regenerated lock files.
-5. Dependency bumps need companion edits, which Dependabot can't make: a bump
+6. Dependency bumps need companion edits, which Dependabot can't make: a bump
    of `ui/package.json` also updates its embedded copy in `IMPLEMENTATION.md`
    (`### ui/package.json`); a bump of the collector image in
    `docker-compose.telemetry.yml` also updates `telemetry/image.json` (the image
    and its per-architecture config IDs) and the version named in
    `telemetry/README.md`.
-6. Open a pull request against `develop` and fill in the template.
+7. Open a pull request against `develop` and fill in the template.
 
 ## Pull request expectations
 

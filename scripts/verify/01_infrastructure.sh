@@ -52,6 +52,10 @@ python3 "$REPO_ROOT/scripts/tests/test_version_agreement.py"
 check "the first-party version strings name the same release (#605)" $?
 python3 "$REPO_ROOT/scripts/tests/test_ci_workflow.py"
 check "the CI workflow runs the verify suite on every pull request (#24)" $?
+python3 "$REPO_ROOT/scripts/tests/test_prepush.py"
+check "the stack-free pre-push gate rejects stale images, skipped checks and empty discovery (#506)" $?
+python3 "$REPO_ROOT/scripts/tests/test_prepush_implementation.py"
+check "pre-push and workflow implementation copies match the checkout" $?
 # Through the app with Weaviate and Ollama mocked, in the same isolated container (#373).
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_error_envelope.py)
 check "API errors answer in the JSON envelope, dependency failures 503 (#373)" $?

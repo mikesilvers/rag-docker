@@ -16,6 +16,12 @@ on:
     branches: [develop, main]
   push:
     branches: [develop]
+
+# Superseded runs waste minutes; use the PR number for pull requests and the branch ref for develop pushes.
+concurrency:
+  group: verify-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 jobs:

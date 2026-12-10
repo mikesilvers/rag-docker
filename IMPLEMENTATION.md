@@ -31444,6 +31444,32 @@ RAG_VERIFY_OLLAMA_PORT=11435 bash scripts/verify/stack.sh run --external-ollama 
 
 Exits non-zero if any check fails.
 
+## Stack-free pre-push gate (#506)
+
+Before pushing, run the repository-wide settings and embedded-copy checks without
+starting the live or verify stack:
+
+~~~bash
+bash scripts/verify/prepush.sh
+~~~
+
+The script hashes the complete api/ Docker build context and uses the digest to
+name and label its own rag-prepush-api image. It rebuilds when any file or
+symlink in that context changes and reuses the image only when its label matches
+the checkout. The repository-wide settings test runs in that image with
+--network none, the checkout mounted read-only at /repo, and
+RAG_TEST_API_DIR=/repo/api. The runner treats skipped tests and empty test
+discovery as failures. It then discovers and runs every
+test_*_implementation.py file on the host, so newly added embedded-copy checks
+are included automatically. Every check reports PASS or FAIL, and any failure
+makes the command exit non-zero.
+
+The gate uses only its content-addressed image and short-lived --rm container;
+it makes no Compose calls and does not create, start, stop or remove any other
+container, network or volume. A warm image avoids rebuilding the API dependency
+layers. A cold build may take longer. This gate complements the full stack-based
+verification suite above; it does not replace it.
+
 ## Test accounts (#25)
 
 Every API route but `/health` and the login needs a session, so the suites log in.
@@ -32602,7 +32628,9 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `settings_validation.py` | standalone, on the verify project after `stack.sh up`: `RAG_API=http://localhost:8081/api python3 scripts/verify/settings_validation.py`; invalid settings, valid defaults and saved round trips on a unique disposable collection; no LLM work |
 | `lock.sh` | one verify run at a time: a second `all.sh` or suite exits 3 while another is running, because runs share collection names, scratch files and fixtures. An inherited lock is trusted only while its holder is an ancestor, so a suite orphaned by a dead run exits 3 instead of acting on a later run's project (#184). Tested by `scripts/tests/test_verify_lock.sh` |
 | `fixtures.py` | the test corpus — six file types plus edge cases, stdlib only; `ui_ingest/` holds the files and `manifest.json` of suite 22 (#641) |
-| `01_infrastructure.sh` | §10.5 — ports, health, config lifecycle, startup sweeps; the proxy answers `Host` localhost and 127.0.0.1 and refuses another with 421 (#664) |
+| `01_infrastructure.sh` | §10.5 — ports, health, config lifecycle, startup sweeps; the proxy answers `Host` localhost and 127.0.0.1 and refuses another with 421 (#664); registers the pre-push helper regressions and embedded-copy synchronization check (#506) |
+| `prepush.sh` | stack-free pre-push settings validation in a content-addressed API image plus automatic discovery of every embedded-copy check; no Compose or volume operations (#506) |
+| `prepush_cache.py` / `prepush_runner.py` | API context digest and fail-closed unittest execution helpers for the pre-push gate (#506) |
 | `../tests/test_error_envelope.py` | controlled JSON error envelope and dependency-failure 503 regressions through the app (#373), registered by suite 01 |
 | `../tests/test_package_archives.py` | host-side: `package.sh` and `package-offline.sh` in a scratch git repository with `docker` stubbed hold exactly the tracked files of `HEAD`, and refuse outside a git top level (#384), run in a checkout reached through a symlink, and ignore the user's system and global git config (#447); embedded copies; registered by suite 01 |
 | `../tests/test_health.py` | controlled `/health/details` 503 body for a missing model and an unreachable Ollama or Weaviate, alone or together (#375, #415), and advisory memory (#415); the public `/health`'s status-only body and who may read the details (#750), registered by suite 01 |
@@ -32688,7 +32716,9 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `25_weaviate_upgrade.sh` | the Weaviate upgrade path (#805), full runs only: the previous Weaviate (`RAG_WEAVIATE_FROM`, else `origin/main`'s pin) writes data on a throwaway volume, the checkout's reads it back, and again after a Raft snapshot and a restart; only on the verify project |
 | `weaviate_upgrade.py` | helper for suite 25, on the host with the docker CLI: the throwaway container, volume and internal network of the verify project, the steps and their checks; its client part runs in one-off api-image containers (#805) |
 | `../tests/test_suite_registration.py` | host-only: the suites above run the files #386 registered and `check` their status, registered by infrastructure |
-| `../tests/test_ci_workflow.py` | host-only: the CI workflow's trigger, permissions, action pins, verify-project sequence, logs artifact and model cache, the README badge and the embedded copies (#24), registered by infrastructure |
+| `../tests/test_ci_workflow.py` | host-only: the CI workflow's trigger, permissions, action pins, verify-project sequence, logs artifact, model cache, per-PR/push concurrency, the README badge and embedded copies (#24, #538), registered by infrastructure |
+| `../tests/test_prepush.py` | host-only: content-addressed API context cache, skipped/empty unittest rejection, and isolation/discovery guardrails (#506), registered by infrastructure |
+| `../tests/test_prepush_implementation.py` | host-only: exact `IMPLEMENTATION.md` copies of the pre-push gate, contributing guidance, infrastructure runner and workflow checks; registered by infrastructure and auto-discovered by the pre-push gate |
 | `../tests/test_weaviate_pin.py` | host-only: the Weaviate image is a plain release tag, stated the same in the offline packaging list, README, SPECIFICATIONS.md and the embedded copies, and Dependabot ignores its updates (#530); the nginx tag in SPECIFICATIONS.md's compose copy and 11.3 image list matches docker-compose.yml (#665), registered by infrastructure |
 | `../tests/test_weaviate_upgrade.py` | host-only: suite 25's helper with a fake `docker`: the tags it upgrades between and its refusals, the read-back comparison, the labels, no published port, the internal network, the snapshot settings, the step order, stopping at a failure, removal after a pass and a failure, never an image; the embedded copies (#805), registered by infrastructure |
 | `../tests/test_upgrade_backup.py` | host-only: the README's 1.1.0 → 1.2.0 upgrade blocks, run as written under bash, `zsh -c` and interactive zsh with comments off, against stub `docker`, `git` and `curl`; the stub docker accepts only mounts inside its temp directory and only the README's two container commands: no block holds a `#` comment line; the backup skips a missing volume (a wrong prefix) and counts only existing volumes' archives, and writes each copy to a `.tmp` file that replaces the archive only once `gzip -t` passes, so a failed or corrupt copy prints `backup FAILED` and keeps an earlier archive; the rollback is gated on `git checkout v1.1.0` and checks every archive (`gzip -t`, `tar tzf`) and volume before it empties any, and a failed restore stops before `compose up`; alpine is pinned by version and digest; git ignores `backups/` (#679, #693), registered by infrastructure |
@@ -50704,6 +50734,10 @@ python3 "$REPO_ROOT/scripts/tests/test_version_agreement.py"
 check "the first-party version strings name the same release (#605)" $?
 python3 "$REPO_ROOT/scripts/tests/test_ci_workflow.py"
 check "the CI workflow runs the verify suite on every pull request (#24)" $?
+python3 "$REPO_ROOT/scripts/tests/test_prepush.py"
+check "the stack-free pre-push gate rejects stale images, skipped checks and empty discovery (#506)" $?
+python3 "$REPO_ROOT/scripts/tests/test_prepush_implementation.py"
+check "pre-push and workflow implementation copies match the checkout" $?
 # Through the app with Weaviate and Ollama mocked, in the same isolated container (#373).
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_error_envelope.py)
 check "API errors answer in the JSON envelope, dependency failures 503 (#373)" $?
@@ -59855,10 +59889,505 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
 })().catch(e => { console.log('  HARNESS FAILURE: ' + e.message); process.exit(2); });
 ```
 
+### CONTRIBUTING.md
+
+Contributor guidance for the stack-free pre-push gate and the full verify suite.
+
+~~~~markdown
+# Contributing
+
+Thanks for your interest in improving the RAG Platform. Bug reports, fixes, and
+documentation improvements are all welcome.
+
+## Before you start
+
+- **Found a bug or want a feature?** Open an issue using one of the templates
+  before starting significant work, so we can agree on the approach first.
+- **Found a security problem?** Don't open a public issue. See
+  [SECURITY.md](SECURITY.md).
+- By participating you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## Making a change
+
+1. Fork the repository and create a branch from `develop`.
+2. Bring the stack up and make your change (see [Quick start](README.md#quick-start)).
+3. Before pushing, run the stack-free pre-push gate:
+   `bash scripts/verify/prepush.sh`. It runs repository-wide settings validation
+   in an isolated API image with no network and a read-only checkout, then runs
+   every embedded-copy check. The image is reused only for the exact API Docker
+   build context; a cold image build can take longer. The gate does not start or
+   stop either stack and does not touch Docker volumes. See
+   [scripts/verify/README.md](scripts/verify/README.md). It complements, but
+   does not replace, the verification suite below.
+4. Run the verification suite. It runs on a disposable verify project, never
+   on your own stack: stack.sh builds your branch as compose project rag-verify
+   on port 8081, with its own empty volumes, runs the suite and removes the
+   project again.
+
+   ~~~bash
+   bash scripts/verify/stack.sh run                  # everything, ~20 min plus start-up
+   RAG_SKIP_SLOW=1 bash scripts/verify/stack.sh run  # skip LLM work, ~8 min, start-up included
+   ~~~
+
+   The suite exits non-zero if any check fails. See
+   [scripts/verify/README.md](scripts/verify/README.md) for details.
+5. If you change dependencies, follow
+   [Dependency management](README.md#dependency-management) and commit the
+   regenerated lock files.
+6. Dependency bumps need companion edits, which Dependabot can't make: a bump
+   of `ui/package.json` also updates its embedded copy in `IMPLEMENTATION.md`
+   (`### ui/package.json`); a bump of the collector image in
+   `docker-compose.telemetry.yml` also updates `telemetry/image.json` (the image
+   and its per-architecture config IDs) and the version named in
+   `telemetry/README.md`.
+7. Open a pull request against `develop` and fill in the template.
+
+## Pull request expectations
+
+- Keep each pull request focused on one change.
+- Describe what changed and why, and link the related issue.
+- Update `README.md` or the relevant spec when behaviour changes.
+- Say which verification run you did (full or `RAG_SKIP_SLOW=1`) and whether it
+  passed.
+
+The maintainer merges pull requests. When the maintainer's own agents may merge a
+PR is in [CLAUDE.md](CLAUDE.md#merging-into-develop).
+Workflows on pull requests from forks run after the maintainer approves them.
+
+## How releases are worked
+
+[docs/WORKFLOW.md](docs/WORKFLOW.md) describes how the maintainer's release work
+runs: intake into Jira, release planning and lanes, how each step is marked, and
+evaluation and merge. It names the file that holds each rule.
+
+## License
+
+By contributing, you agree that your contributions are licensed under the
+[MIT License](LICENSE).
+
+First-party UI and MCP versions track the repository release. When preparing a release, update `ui/package.json`, the root package versions in `ui/package-lock.json`, `mcp/mcpapp.py`, and the `service.version` default in `api/services/telemetry.py` together with their embedded documentation.
+
+## Release checklist
+
+- Before publishing a release, confirm that `SECURITY.md` names the supported
+  release policy accurately and links to the latest published release.
+~~~~
+
+### scripts/verify/prepush_cache.py
+
+Content-addressed identity for the isolated API image used by the pre-push gate.
+
+```python
+#!/usr/bin/env python3
+"""Content identity for the stack-free pre-push API image."""
+import hashlib
+import os
+import stat
+import sys
+from pathlib import Path
+
+
+def input_digest(api_context):
+    """Hash every file-like input in the API Docker build context."""
+    root = Path(api_context).resolve()
+    if not root.is_dir():
+        raise ValueError('API build context is not a directory: {}'.format(root))
+    dockerfile = root / 'Dockerfile'
+    requirements = root / 'requirements.txt'
+    if not dockerfile.is_file() or not requirements.is_file():
+        raise ValueError('API build context needs Dockerfile and requirements.txt')
+
+    digest = hashlib.sha256()
+    entries = []
+
+    def fail_walk(error):
+        raise error
+
+    for current, directories, files in os.walk(root, topdown=True, onerror=fail_walk, followlinks=False):
+        current_path = Path(current)
+        for name in directories + files:
+            path = current_path / name
+            entries.append(path)
+    for path in sorted(entries, key=lambda item: item.relative_to(root).as_posix()):
+        relative = path.relative_to(root).as_posix().encode('utf-8')
+        mode = stat.S_IMODE(path.lstat().st_mode)
+        digest.update(relative + b'\0' + oct(mode).encode('ascii') + b'\0')
+        if path.is_symlink():
+            target = os.readlink(path).encode('utf-8')
+            digest.update(b'link\0' + str(len(target)).encode('ascii') + b'\0' + target)
+        elif path.is_dir():
+            digest.update(b'dir\0')
+        elif path.is_file():
+            size = path.stat().st_size
+            digest.update(b'file\0' + str(size).encode('ascii') + b'\0')
+            with path.open('rb') as source:
+                for chunk in iter(lambda: source.read(1024 * 1024), b''):
+                    digest.update(chunk)
+        else:
+            raise ValueError('unsupported API build-context entry: {}'.format(path))
+        digest.update(b'\0entry\0')
+    return digest.hexdigest()
+
+
+def image_tag(digest):
+    if len(digest) != 64 or any(char not in '0123456789abcdef' for char in digest):
+        raise ValueError('expected a lowercase SHA-256 digest')
+    return 'rag-prepush-api:{}'.format(digest[:24])
+
+
+def main(argv):
+    if len(argv) != 2:
+        print('usage: prepush_cache.py API_BUILD_CONTEXT', file=sys.stderr)
+        return 2
+    try:
+        value = input_digest(argv[1])
+    except (OSError, ValueError) as error:
+        print('prepush image inputs: {}'.format(error), file=sys.stderr)
+        return 2
+    print(value)
+    print(image_tag(value))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main(sys.argv))
+```
+
+### scripts/verify/prepush_runner.py
+
+Fail-closed unittest runner: import errors, skipped tests and empty discovery fail.
+
+```python
+#!/usr/bin/env python3
+"""Run one unittest file and fail closed on skips or empty discovery."""
+import importlib.util
+import io
+import sys
+import unittest
+from pathlib import Path
+
+
+def run_test_file(test_file):
+    path = Path(test_file).resolve()
+    if not path.is_file():
+        return False, 'test file does not exist: {}'.format(path)
+    sys.path.insert(0, str(path.parent))
+    module_name = 'prepush_test_{}'.format(abs(hash(str(path))))
+    try:
+        spec = importlib.util.spec_from_file_location(module_name, path)
+        if spec is None or spec.loader is None:
+            return False, 'could not load test module: {}'.format(path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        suite = unittest.defaultTestLoader.loadTestsFromModule(module)
+    except Exception as error:
+        return False, 'could not discover {}: {!r}'.format(path, error)
+
+    count = suite.countTestCases()
+    if count == 0:
+        return False, 'no tests discovered in {}'.format(path)
+    output = io.StringIO()
+    result = unittest.TextTestRunner(stream=output, verbosity=2).run(suite)
+    details = output.getvalue()
+    if result.skipped:
+        skips = '; '.join('{}: {}'.format(test.id(), reason) for test, reason in result.skipped)
+        details += 'Skipped tests are not accepted: {}\n'.format(skips)
+    if not result.wasSuccessful() or result.skipped:
+        return False, details or 'test run failed'
+    return True, '{} tests passed'.format(count)
+
+
+def main(argv):
+    if len(argv) != 2:
+        print('usage: prepush_runner.py TEST_FILE', file=sys.stderr)
+        return 2
+    ok, details = run_test_file(argv[1])
+    if ok:
+        print('PASS: {}'.format(Path(argv[1]).name))
+        return 0
+    print('FAIL: {}'.format(Path(argv[1]).name), file=sys.stderr)
+    print(details, file=sys.stderr, end='' if details.endswith('\n') else '\n')
+    return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main(sys.argv))
+```
+
+### scripts/verify/prepush.sh
+
+Stack-free pre-push settings and embedded-copy checks (#506).
+
+```bash
+#!/usr/bin/env bash
+# Stack-free settings and embedded-copy checks before pushing.
+set -uo pipefail
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+API_DIR="$REPO_ROOT/api"
+SETTINGS_TEST="$REPO_ROOT/scripts/tests/test_settings_validation.py"
+RUNNER="$REPO_ROOT/scripts/verify/prepush_runner.py"
+FAILURES=0
+
+fail_check() {
+  printf 'FAIL: %s\n' "$1" >&2
+  FAILURES=$((FAILURES + 1))
+}
+
+run_check() {
+  label="$1"
+  shift
+  if output=$("$@" 2>&1); then
+    printf 'PASS: %s\n' "$label"
+  else
+    status=$?
+    printf 'FAIL: %s (exit %s)\n' "$label" "$status" >&2
+    [ -z "$output" ] || printf '%s\n' "$output" >&2
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
+if [ ! -f "$API_DIR/Dockerfile" ] || [ ! -f "$API_DIR/requirements.txt" ] \
+  || [ ! -f "$SETTINGS_TEST" ] || [ ! -f "$RUNNER" ] || [ ! -f "$REPO_ROOT/IMPLEMENTATION.md" ]; then
+  fail_check 'pre-push prerequisites (API build inputs, settings test, runner and repository mount)'
+  exit 1
+fi
+
+if cache_info=$(python3 "$SCRIPT_DIR/prepush_cache.py" "$API_DIR" 2>&1); then
+  INPUT_DIGEST="$(printf '%s\n' "$cache_info" | sed -n '1p')"
+  IMAGE="$(printf '%s\n' "$cache_info" | sed -n '2p')"
+  cached_digest=$(docker image inspect --format '{{ index .Config.Labels "org.rag.prepush.input-sha256" }}' "$IMAGE" 2>/dev/null || true)
+  if [ "$cached_digest" = "$INPUT_DIGEST" ]; then
+    IMAGE_READY=1
+    printf 'PASS: API image cache matches this checkout (%s)\n' "$IMAGE"
+  elif build_output=$(docker build --file "$API_DIR/Dockerfile" --tag "$IMAGE" \
+      --label "org.rag.prepush.input-sha256=$INPUT_DIGEST" "$API_DIR" 2>&1); then
+    cached_digest=$(docker image inspect --format '{{ index .Config.Labels "org.rag.prepush.input-sha256" }}' "$IMAGE" 2>/dev/null || true)
+    if [ "$cached_digest" = "$INPUT_DIGEST" ]; then
+      IMAGE_READY=1
+      printf 'PASS: API image built for this checkout (%s)\n' "$IMAGE"
+    else
+      IMAGE_READY=0
+      fail_check 'API image has no matching build-context digest label'
+      [ -z "$build_output" ] || printf '%s\n' "$build_output" >&2
+    fi
+  else
+    IMAGE_READY=0
+    fail_check 'API image build'
+    [ -z "$build_output" ] || printf '%s\n' "$build_output" >&2
+  fi
+else
+  IMAGE_READY=0
+  fail_check 'API image input digest'
+  printf '%s\n' "$cache_info" >&2
+fi
+
+if [ "$IMAGE_READY" = 1 ]; then
+  run_check 'repository-wide settings validation (isolated API image, no network, read-only checkout)' \
+    docker run --rm --network none \
+      --mount "type=bind,source=$REPO_ROOT,target=/repo,readonly" \
+      --workdir /repo --env RAG_TEST_API_DIR=/repo/api \
+      "$IMAGE" python3 /repo/scripts/verify/prepush_runner.py \
+      /repo/scripts/tests/test_settings_validation.py
+else
+  fail_check 'settings validation not run because the isolated API image is unavailable'
+fi
+
+if [ ! -d "$REPO_ROOT/scripts/tests" ]; then
+  fail_check 'embedded-copy test directory is missing'
+else
+  if implementation_files=$(find "$REPO_ROOT/scripts/tests" -maxdepth 1 -type f \
+      -name 'test_*_implementation.py' -print | LC_ALL=C sort); then
+    test_count=0
+    if [ -n "$implementation_files" ]; then
+      while IFS= read -r test_file; do
+        [ -n "$test_file" ] || continue
+        test_count=$((test_count + 1))
+        run_check "embedded-copy check $(basename "$test_file")" \
+          env -u RAG_TEST_API_DIR python3 "$RUNNER" "$test_file"
+      done <<< "$implementation_files"
+    fi
+    if [ "$test_count" -eq 0 ]; then
+      fail_check 'no test_*_implementation.py files were discovered'
+    fi
+  else
+    fail_check 'embedded-copy test discovery failed'
+  fi
+fi
+
+if [ "$FAILURES" -eq 0 ]; then
+  printf 'Pre-push gate passed: all checks ran and passed.\n'
+  exit 0
+fi
+printf 'Pre-push gate failed: %s check(s) failed or were not run.\n' "$FAILURES" >&2
+exit 1
+```
+
+### scripts/tests/test_prepush.py
+
+Host-only regressions for the pre-push gate helpers and isolation rules (#506).
+
+```python
+"""Host-only regressions for the stack-free pre-push gate (#506).
+
+Run: python3 scripts/tests/test_prepush.py
+"""
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+VERIFY = ROOT / 'scripts/verify'
+sys.path.insert(0, str(VERIFY))
+import prepush_cache  # noqa: E402
+import prepush_runner  # noqa: E402
+
+
+class ImageIdentityTests(unittest.TestCase):
+    def test_unreadable_context_traversal_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            context = Path(temp)
+            (context / 'Dockerfile').write_text('FROM python:3.11-slim\n')
+            (context / 'requirements.txt').write_text('fastapi==1.0\n')
+            with patch.object(prepush_cache.os, 'walk', side_effect=OSError('unreadable context')):
+                with self.assertRaisesRegex(OSError, 'unreadable context'):
+                    prepush_cache.input_digest(context)
+
+    def test_api_build_context_changes_get_a_new_image_identity(self):
+        with tempfile.TemporaryDirectory() as temp:
+            context = Path(temp)
+            dockerfile = context / 'Dockerfile'
+            requirements = context / 'requirements.txt'
+            source = context / 'main.py'
+            dockerfile.write_text('FROM python:3.11-slim\n')
+            requirements.write_text('fastapi==1.0\n')
+            source.write_text('value = 1\n')
+            first = prepush_cache.input_digest(context)
+            self.assertEqual(len(first), 64)
+            self.assertRegex(prepush_cache.image_tag(first), r'^rag-prepush-api:[0-9a-f]{24}$')
+            dockerfile.write_text('FROM python:3.11\n')
+            changed_dockerfile = prepush_cache.input_digest(context)
+            self.assertNotEqual(changed_dockerfile, first)
+            self.assertNotEqual(prepush_cache.image_tag(changed_dockerfile), prepush_cache.image_tag(first))
+            dockerfile.write_text('FROM python:3.11-slim\n')
+            requirements.write_text('fastapi==2.0\n')
+            self.assertNotEqual(prepush_cache.input_digest(context), first)
+            requirements.write_text('fastapi==1.0\n')
+            source.write_text('value = 2\n')
+            self.assertNotEqual(prepush_cache.input_digest(context), first)
+
+
+class RunnerTests(unittest.TestCase):
+    def test_runner_rejects_empty_discovery(self):
+        with tempfile.TemporaryDirectory() as temp:
+            test_file = Path(temp) / 'empty.py'
+            test_file.write_text('# intentionally empty\n')
+            ok, details = prepush_runner.run_test_file(test_file)
+            self.assertFalse(ok)
+            self.assertIn('no tests discovered', details)
+
+    def test_runner_rejects_skipped_repository_checks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            test_file = Path(temp) / 'skipped.py'
+            test_file.write_text(
+                'import unittest\n'
+                'class Checks(unittest.TestCase):\n'
+                ' def test_repository(self): self.skipTest("repository mount missing")\n')
+            ok, details = prepush_runner.run_test_file(test_file)
+            self.assertFalse(ok)
+            self.assertIn('repository mount missing', details)
+
+    def test_runner_preserves_normal_success(self):
+        with tempfile.TemporaryDirectory() as temp:
+            test_file = Path(temp) / 'passing.py'
+            test_file.write_text(
+                'import unittest\n'
+                'class Checks(unittest.TestCase):\n'
+                ' def test_ok(self): self.assertTrue(True)\n')
+            ok, details = prepush_runner.run_test_file(test_file)
+            self.assertTrue(ok, details)
+
+
+class GateIsolationTests(unittest.TestCase):
+    def test_script_uses_only_its_content_addressed_image_and_isolated_container(self):
+        text = (VERIFY / 'prepush.sh').read_text()
+        cache = (VERIFY / 'prepush_cache.py').read_text()
+        self.assertIn('rag-prepush-api:', cache)
+        self.assertIn('docker image inspect', text)
+        self.assertIn('org.rag.prepush.input-sha256', text)
+        self.assertIn('--network none', text)
+        self.assertIn('--mount "type=bind,source=$REPO_ROOT,target=/repo,readonly"', text)
+        self.assertIn('--env RAG_TEST_API_DIR=/repo/api', text)
+        self.assertNotRegex(text, r'\bdocker\s+compose\b')
+        self.assertNotRegex(text, r'\bdocker\s+volume\b')
+        self.assertNotRegex(text, r'--(?:tag|-t)(?:=|\s+)(?:rag-docker|rag-verify)')
+
+    def test_script_discovers_implementation_checks_and_fails_closed(self):
+        text = (VERIFY / 'prepush.sh').read_text()
+        self.assertIn("-name 'test_*_implementation.py'", text)
+        self.assertIn('no test_*_implementation.py files were discovered', text)
+        self.assertIn('FAILURES=$((FAILURES + 1))', text)
+        self.assertIn('exit 1', text)
+
+
+if __name__ == '__main__':
+    unittest.main()
+```
+
+### scripts/tests/test_prepush_implementation.py
+
+Host-only exact-copy checks for the pre-push gate and workflow guidance.
+
+```python
+"""Keep the pre-push gate, workflow and contributor instructions copyable."""
+from pathlib import Path
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+FILES = (
+    ('.github/workflows/verify.yml', 'yaml'),
+    ('CONTRIBUTING.md', 'markdown'),
+    ('scripts/verify/01_infrastructure.sh', 'bash'),
+    ('scripts/verify/README.md', 'markdown'),
+    ('scripts/verify/prepush.sh', 'bash'),
+    ('scripts/verify/prepush_cache.py', 'python'),
+    ('scripts/verify/prepush_runner.py', 'python'),
+    ('scripts/tests/test_ci_workflow.py', 'python'),
+    ('scripts/tests/test_prepush.py', 'python'),
+    ('scripts/tests/test_prepush_implementation.py', 'python'),
+)
+
+
+def embedded_copy(document, name, language):
+    header = '### {}\n\n'.format(name)
+    start = document.index(header) + len(header)
+    fence = '````' if language == 'markdown' else '```'
+    opening = fence + language + '\n'
+    opening_at = document.index(opening, start)
+    content_start = opening_at + len(opening)
+    content_end = document.index('\n' + fence + '\n', content_start)
+    return document[content_start:content_end]
+
+
+class EmbeddedPrepushTests(unittest.TestCase):
+    def test_implementation_copies_match_the_checkout(self):
+        document = (ROOT / 'IMPLEMENTATION.md').read_text()
+        for name, language in FILES:
+            with self.subTest(file=name):
+                self.assertEqual(embedded_copy(document, name, language),
+                                 (ROOT / name).read_text().rstrip('\n'))
+
+
+if __name__ == '__main__':
+    unittest.main()
+```
+
 ### .github/workflows/verify.yml
 
 The CI run of the verification suite on every pull request to `develop` or
-`main` (#24) and on every push to `develop` (#1036); see "Continuous
+`main` (#24) and on every push to `develop` (#1036); superseded runs are cancelled per PR or push ref (#538); see "Continuous
 integration" in `scripts/verify/README.md`.
 
 ```yaml
@@ -59880,6 +60409,12 @@ on:
     branches: [develop, main]
   push:
     branches: [develop]
+
+# Superseded runs waste minutes; use the PR number for pull requests and the branch ref for develop pushes.
+concurrency:
+  group: verify-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 jobs:
@@ -60178,7 +60713,7 @@ copies, run by `01_infrastructure.sh`.
 
 ```python
 """Host-only check of the CI workflow that runs the verify suite on pull requests
-and on pushes to develop (#24, #1036).
+and on pushes to develop (#24, #1036, #538).
 
 Reads .github/workflows/verify.yml as text: its trigger, permissions and
 action pins, the stack.sh up / all.sh / stack.sh down sequence on the
@@ -60277,6 +60812,13 @@ def step_with(text, needle):
 
 
 class TriggerAndPermissionTests(unittest.TestCase):
+    def test_superseded_runs_cancel_per_pr_or_push_ref(self):
+        self.assertEqual(top_block(workflow(), 'concurrency'), [
+            'concurrency:',
+            '  group: verify-${{ github.event.pull_request.number || github.ref }}',
+            '  cancel-in-progress: true',
+        ])
+
     def test_runs_on_pull_requests_to_develop_and_main_and_pushes_to_develop(self):
         text = workflow()
         self.assertEqual(top_block(text, 'on'),
@@ -60336,6 +60878,51 @@ class SuiteTests(unittest.TestCase):
                        'bash scripts/verify/stack.sh down'):
             with self.subTest(step=needle):
                 self.assertIn('if: always()', step_with(text, needle)[1])
+
+
+class WorkflowRegressionCoverageTests(unittest.TestCase):
+    def test_only_cache_exports_may_fail_softly_in_either_job(self):
+        text = workflow()
+        soft_steps = []
+        for name in ('verify', 'external-ollama'):
+            job_text = job(text, name)
+            for step in steps(job_text):
+                if re.search(r'(?m)^\s*continue-on-error:', code(step)):
+                    soft_steps.append((name, step))
+            for needle in ('bash scripts/verify/stack.sh up', 'bash scripts/verify/all.sh'):
+                with self.subTest(job=name, step=needle):
+                    self.assertNotRegex(code(step_with(job_text, needle)[1]), r'(?m)^\s*continue-on-error:')
+            export = step_with(job_text, 'id: export')[1]
+            self.assertIn('continue-on-error: true', code(export))
+        self.assertEqual(len(soft_steps), 2)
+        for name, step in soft_steps:
+            with self.subTest(job=name):
+                self.assertIn('id: export', step)
+
+    def test_cache_hydration_is_conditional_for_both_jobs(self):
+        verify_load = step_with(verify_job(), 'name: Load the cached models')[1]
+        self.assertIn("if: steps.cache.outputs.cache-hit == 'true'", code(verify_load))
+        external_pull = step_with(external_job(), 'name: Pull the models into the native Ollama')[1]
+        self.assertIn('HIT: ${{ steps.cache.outputs.cache-hit }}', external_pull)
+        self.assertIn('[ "$HIT" = true ]', external_pull)
+        self.assertIn('sudo cp -a "$RUNNER_TEMP/native-models/." "$store/"', external_pull)
+
+    def test_verify_model_copy_containers_keep_their_isolation_and_mount_flags(self):
+        load = code(step_with(verify_job(), 'name: Load the cached models')[1])
+        self.assertIn('docker run --rm --network none', load)
+        self.assertIn('/cache:ro', load)
+        export = code(step_with(verify_job(), 'id: export')[1])
+        self.assertIn('docker run --rm --network none --user "$(id -u):$(id -g)"', export)
+        self.assertIn('rag-verify-ollama-models:/copy:ro', export)
+
+    def test_both_jobs_publish_stack_environment_and_timestamped_logs(self):
+        for name, job_text in (('verify', verify_job()), ('external-ollama', external_job())):
+            with self.subTest(job=name):
+                start = code(step_with(job_text, 'bash scripts/verify/stack.sh up')[1])
+                self.assertIn('>> "$GITHUB_ENV"', start)
+                self.assertNotIn('GITHUB_OUTPUT', start)
+                logs = code(step_with(job_text, 'docker compose -p rag-verify logs')[1])
+                self.assertIn('--timestamps', logs)
 
 
 class ModelCacheTests(unittest.TestCase):

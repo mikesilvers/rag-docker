@@ -17,6 +17,32 @@ RAG_VERIFY_OLLAMA_PORT=11435 bash scripts/verify/stack.sh run --external-ollama 
 
 Exits non-zero if any check fails.
 
+## Stack-free pre-push gate (#506)
+
+Before pushing, run the repository-wide settings and embedded-copy checks without
+starting the live or verify stack:
+
+~~~bash
+bash scripts/verify/prepush.sh
+~~~
+
+The script hashes the complete api/ Docker build context and uses the digest to
+name and label its own rag-prepush-api image. It rebuilds when any file or
+symlink in that context changes and reuses the image only when its label matches
+the checkout. The repository-wide settings test runs in that image with
+--network none, the checkout mounted read-only at /repo, and
+RAG_TEST_API_DIR=/repo/api. The runner treats skipped tests and empty test
+discovery as failures. It then discovers and runs every
+test_*_implementation.py file on the host, so newly added embedded-copy checks
+are included automatically. Every check reports PASS or FAIL, and any failure
+makes the command exit non-zero.
+
+The gate uses only its content-addressed image and short-lived --rm container;
+it makes no Compose calls and does not create, start, stop or remove any other
+container, network or volume. A warm image avoids rebuilding the API dependency
+layers. A cold build may take longer. This gate complements the full stack-based
+verification suite above; it does not replace it.
+
 ## Test accounts (#25)
 
 Every API route but `/health` and the login needs a session, so the suites log in.
