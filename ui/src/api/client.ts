@@ -427,7 +427,9 @@ export interface HealthResult {
     ollama: {
       // `llm` answers questions; `build_llm` prepares documents and writes gold
       // standard pairs; `same_model` says they are one model (#671).
-      llm: { status: string; latency_ms: number; model: string }
+      // `provider` is there only when a hosted model answers (#1105): it isn't
+      // checked, so it has no latency.
+      llm: { status: string; latency_ms: number | null; model: string; provider?: string }
       build_llm: { status: string; latency_ms: number; model: string }
       embed: { status: string; latency_ms: number; model: string }
       same_model: boolean

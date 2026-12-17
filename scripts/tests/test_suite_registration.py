@@ -21,6 +21,7 @@ VERIFY = ROOT / 'scripts/verify'
 # (file, suite that runs it, run in the isolated container with the checkout mounted)
 REGISTERED = (
     ('scripts/tests/test_settings_validation.py', '07_settings.sh', True),
+    ('scripts/tests/test_anthropic_answer.py', '07_settings.sh', True),
     ('scripts/tests/test_answer_config.py', '07_settings.sh', True),
     ('scripts/tests/test_model_bundle.py', '05_transfer.sh', True),
     ('scripts/verify/model_integrity.py', '05_transfer.sh', False),

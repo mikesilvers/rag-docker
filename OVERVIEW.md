@@ -46,7 +46,8 @@ rag-docker keeps the documents, the search and the AI on a machine the organizat
 5. **The language model answers.** It writes an answer from those passages and lists them as
    its sources.
 
-All of this runs on your own computer. Documents are kept in **collections**: named groups of
+All of this runs on your own computer. (One option, off by default, has a hosted Claude model write
+the answers. It sends each question, the passages found for it and the collection's answer rules to Anthropic.) Documents are kept in **collections**: named groups of
 documents, for example one per department or per project. Each question is asked of one
 collection.
 

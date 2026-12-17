@@ -200,6 +200,7 @@
         "IMPLEMENTATION.md",
         "SPECIFICATIONS.md",
         "scripts/tests/test_answer_config.py",
+        "scripts/tests/test_anthropic_answer.py",
         "scripts/tests/test_batch_recovery.py",
         "scripts/tests/test_chunk_sampling.py",
         "scripts/tests/test_collection_writes.py",

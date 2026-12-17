@@ -2,7 +2,7 @@
 
 [![Verify](https://github.com/mikesilvers/rag-docker/actions/workflows/verify.yml/badge.svg?branch=develop)](https://github.com/mikesilvers/rag-docker/actions/workflows/verify.yml)
 
-A self-contained, Dockerized Retrieval-Augmented Generation (RAG) platform. Upload documents, ask questions, and generate evaluation datasets — all running locally with no external API keys required.
+A self-contained, Dockerized Retrieval-Augmented Generation (RAG) platform. Upload documents, ask questions, and generate evaluation datasets — all running locally with no external API keys required. (One option, off by default, [answers questions with a hosted Claude model](#hosted-claude-anthropic-api); it needs a key and sends data out.)
 
 For a technical list of the release's features and limitations, checked against the code, see [FEATURES.md](FEATURES.md).
 
@@ -28,7 +28,7 @@ For a plain-language overview for business readers, see [OVERVIEW.md](OVERVIEW.m
 
 Check the daemon version with `docker version --format '{{.Server.Version}}'`. Docker documents that engines older than 28.0.0 allow same-network hosts to reach localhost-published ports; upgrade the engine before using this local workbench. Nothing in the stack or in `install-offline.sh` checks the version for you (only the verify suite, `scripts/verify/01_infrastructure.sh`, does), so check it yourself. See [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/#publishing-ports). This default assumes Docker's standard bridge/NAT configuration; custom direct-routing settings are outside this local profile.
 
-No API keys, no cloud accounts, no Python or Node installs required on your machine.
+No API keys, no cloud accounts, no Python or Node installs required on your machine. (Only the optional [Hosted Claude](#hosted-claude-anthropic-api) needs an Anthropic account and key.)
 
 ### Storage requirements
 
@@ -937,6 +937,87 @@ the overlay.
   `ollama_models` volume on its first start (about 5.2 GB). Your collections
   keep working: both modes reach Ollama as `http://ollama:11434`.
 
+## Hosted Claude (Anthropic API)
+
+By default the answer model runs on your machine. You can have a Claude model
+answer questions through the Anthropic API instead (#1105). It is opt-in:
+without the overlay below, nothing changes and nothing is sent.
+
+> **Your questions and passages leave this machine.** With this option, each
+> question, the passages retrieved from your documents to answer it (with
+> their file names, in the `engineer` format), and the collection's
+> [answer instructions](#rules-for-a-collections-answers), if it has any, are
+> sent to Anthropic. Anthropic bills your account for each question. How long Anthropic keeps the data, and what
+> it may do with it, is set by its terms, not by this platform: read
+> [API and data retention](https://platform.claude.com/docs/en/manage-claude/api-and-data-retention)
+> and [how long data is stored](https://privacy.claude.com/en/articles/7996866-how-long-do-you-store-my-organization-s-data)
+> first, and tell the people who ask questions here.
+
+What stays here: your document files, embeddings, the vector store, retrieval,
+document preparation and gold standard pairs. So you still need Ollama, with the
+embedding model and the build model.
+
+**Turn it on.** You need an Anthropic API key, and the machine needs outbound
+HTTPS to `api.anthropic.com`.
+
+1. Put the key, and nothing else, in a file outside this folder that only you
+   can read. Typing it at the prompt keeps it out of your shell history:
+
+   ```bash
+   mkdir -p ~/.config/rag-docker
+   (umask 077; read -rs KEY && printf '%s\n' "$KEY" > ~/.config/rag-docker/anthropic_api_key)
+   ```
+
+2. Start the stack with the overlay. In `.env`, write the file's full path, not `~`:
+
+   ```bash
+   export ANTHROPIC_API_KEY_FILE=~/.config/rag-docker/anthropic_api_key
+   docker compose -f docker-compose.yml -f docker-compose.anthropic.yml up -d
+   ```
+
+   Use the same `-f` files, and the same variable, with every later
+   `docker compose` command. With LAN mode, query-only mode or an external
+   Ollama, add this overlay to their `-f` list.
+
+3. Check it: `docker compose ... logs api` has a line starting `Questions are
+   answered by the Anthropic API`, and the Health page shows the answer LLM as
+   hosted. Then ask a question: nothing else tests the key.
+
+`ANTHROPIC_MODEL` picks another Claude model, by its exact ID, such as
+`claude-sonnet-5-5`. The default is `claude-opus-5-5`.
+
+**Change the key:** write the new one to the file, then run the same `up -d`
+with `--force-recreate api`. The API reads the key only when it starts.
+
+**Turn it off:** run `docker compose up -d` without the overlay. Collections
+aren't affected, in either direction.
+
+Good to know:
+
+- **The key** is mounted in the api container as a Compose secret. The API keeps
+  it in memory and sends it only to Anthropic. It isn't in logs, the audit log,
+  telemetry, backups, packages or any API response. You can set
+  `ANTHROPIC_API_KEY` itself on the api service instead, with
+  `ANSWER_LLM_PROVIDER: anthropic`, in your own `docker-compose.override.yml`
+  and without the overlay, but then `docker inspect` and `docker compose config`
+  show the key.
+- **A missing or malformed key stops the API** with a `Settings refused:` line in
+  its log, which never shows the key.
+- **If Anthropic can't answer, the question fails** with a message that says why
+  (rate limit, refused key, billing, an unknown model, no connection). It never
+  falls back to the local model, so you always know which model answered. Each
+  call is tried at most three times, within 140 seconds.
+- **The health check never calls Anthropic,** since each call costs money. The
+  Health page shows the model as "Hosted (Anthropic API), not checked".
+- **Only the answer model is hosted.** It rewrites the question and writes the
+  answer. The local answer model isn't used, though the contained Ollama still
+  downloads it. Packages still name and bundle the local one.
+- **A collection's [answer settings](#rules-for-a-collections-answers) apply to
+  Claude too,** except `temperature`: current Claude models refuse one, so it
+  isn't sent. It stays saved, and applies again when the local model answers.
+- **An air-gapped machine can't use it:** the API starts, and each question
+  answers `503 SERVICE_UNAVAILABLE`. The offline bundle needs nothing extra.
+
 ## Workflow
 
 ### 1. Create a collection
@@ -1015,13 +1096,14 @@ curl -b ~/.rag-session http://localhost:8080/api/answer/config/Policies
 | `scope`, `out_of_scope_reply` | what may be answered, and the reply to anything else. The reply needs a scope | 500 characters each |
 | `no_answer_reply` | the reply when the documents don't hold the answer | 500 characters |
 | `handoff_topics`, `handoff_reply` | topics not to answer, and the reply to them. Each needs the other | 10 topics of 100 characters; 500 characters |
-| `temperature` | how much answers may vary; leave it out for the model's own | 0 to 0.2 |
+| `temperature` | how much answers may vary; leave it out for the model's own. Not sent to [hosted Claude](#hosted-claude-anthropic-api), which refuses one | 0 to 0.2 |
 
 Every setting is optional. A save replaces the whole set, so send all the settings you want to keep; one you leave out is off.
 
 - **The model follows them, not the code.** They are instructions to the answer LLM, which can miss one or word a set reply differently, a small model more often. Ask some test questions after each change, and don't rely on them alone where a wrong answer does harm.
 - **No secrets in them.** An answer can repeat any of the text to whoever asks.
-- **Long text takes room from the passages.** Both share the model's context, 2048 tokens by default. With long rules, raise `OLLAMA_NUM_CTX` ([Configuration](#configuration)).
+- **Long text takes room from the passages.** Both share the model's context, 2048 tokens by default. With long rules, raise `OLLAMA_NUM_CTX` ([Configuration](#configuration)). It is the local model's setting: hosted Claude doesn't use it.
+- **Hosted Claude gets them.** With [hosted Claude](#hosted-claude-anthropic-api) turned on, all but the temperature are sent to Anthropic with each question to the collection.
 - **Where they are kept.** In the `ingest_uploads` volume, so a [backup](#backing-up-and-restoring) has them. An export carries them, unencrypted in a package made without encryption; an import, a re-chunk, re-embed or re-index keeps them; deleting the collection deletes them.
 - **Damaged settings stop the answers.** If the saved file can't be used, questions to that collection get `409 ANSWER_SETTINGS_INVALID` rather than an answer without its rules. Save the settings again.
 
@@ -1609,6 +1691,10 @@ The API's settings are environment variables. Most are set in the api service's 
 | `LLM_MODEL` | `llama3.1:8b` | Ollama model name for the LLM: the default for both `BUILD_LLM_MODEL` and `ANSWER_LLM_MODEL` |
 | `BUILD_LLM_MODEL` | empty | The LLM that prepares documents and writes gold standard pairs. Empty means `LLM_MODEL` |
 | `ANSWER_LLM_MODEL` | empty | The LLM that answers questions. Empty means `LLM_MODEL`. Export with `include_models` bundles this one, never the build model |
+| `ANSWER_LLM_PROVIDER` | `ollama` | Who answers questions: `ollama`, or `anthropic` for a hosted Claude model, which **sends questions and passages to Anthropic**. Anything else stops the API. See [Hosted Claude (Anthropic API)](#hosted-claude-anthropic-api) |
+| `ANTHROPIC_MODEL` | `claude-opus-5-5` | The Claude model's ID. Used only with `anthropic` |
+| `ANTHROPIC_API_KEY_FILE` | empty | The file that holds the Anthropic API key. With `docker-compose.anthropic.yml`, its path on the host; in the api container, the mounted secret's. Used only with `anthropic`, which needs this or `ANTHROPIC_API_KEY`, not both |
+| `ANTHROPIC_API_KEY` | empty | The key itself, instead of a file. `docker inspect` shows it, so prefer the file |
 | `EMBED_MODEL` | `nomic-embed-text` | Ollama model name for embeddings |
 | `WEAVIATE_HOST` | `weaviate` | Weaviate hostname (internal) |
 | `WEAVIATE_PORT` | `8080` | Weaviate port (internal) |
@@ -1821,6 +1907,7 @@ rag-docker/
 ├── docker-compose.lan.yml # LAN mode, opt-in (#26)
 ├── docker-compose.query-only.yml # Query-only mode, opt-in (#670)
 ├── docker-compose.external-ollama.yml # External (native) Ollama, opt-in (#673)
+├── docker-compose.anthropic.yml # Hosted Claude as the answer model, opt-in (#1105)
 └── docker-compose.telemetry.yml # Optional telemetry Collector, opt-in (#285)
 ```
 

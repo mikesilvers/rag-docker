@@ -647,6 +647,10 @@ def _ensure_models_external(pkg: Path, manifest: dict) -> list[str]:
             f"then import again.",
             {"model": embed_ref, "package_model": pkg_model, "bundled": bundled})
     notes.append(f"model '{embed_ref}' reported by the external Ollama")
+    if settings.hosted_answers:
+        notes.append(f"the Anthropic API ({settings.anthropic_model}) answers questions here, so "
+                     "no local answer model was checked")
+        return notes
     answer_ref = ollama_client.tagged(settings.answer_model)
     answer = _ollama_reports(settings.answer_model)
     if answer is None:

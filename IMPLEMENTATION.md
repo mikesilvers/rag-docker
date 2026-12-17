@@ -497,6 +497,47 @@ services:
       - ./exports:/app/exports
 ```
 
+### docker-compose.anthropic.yml
+
+```yaml
+# Hosted answer model (#1105): questions are answered by Claude through the
+# Anthropic API instead of the local answer model. Opt-in, and only together
+# with the base file:
+#
+#   ANTHROPIC_API_KEY_FILE=~/.config/rag-docker/anthropic_api_key \
+#     docker compose -f docker-compose.yml -f docker-compose.anthropic.yml up -d
+#
+# and after any of the other mode files, when you use one of them too.
+#
+# DATA LEAVES THIS HOST: each question, the passages retrieved for it (with their
+# file names, in the engineer format) and the collection's answer instructions
+# (its saved rules, scope, set replies and hand-off topics) are sent to Anthropic,
+# and Anthropic bills your account for them. A saved temperature isn't sent.
+# Embeddings, retrieval, document preparation and gold standard pairs stay on
+# this host.
+#
+# What this changes: only the api service. It gets the provider, the model and
+# the key file, mounted as a Compose secret at /run/secrets/anthropic_api_key.
+# On the host, in the shell or in .env:
+# - ANTHROPIC_API_KEY_FILE: the path of a file that holds only the key. Keep it
+#   outside this folder, readable only by you (chmod 600);
+# - ANTHROPIC_MODEL: a Claude model ID. Default: claude-opus-5-5.
+# The key is read when the API starts: after changing it, add --force-recreate api.
+#
+# See README "Hosted Claude (Anthropic API)".
+services:
+  api:
+    environment:
+      ANSWER_LLM_PROVIDER: anthropic
+      ANTHROPIC_MODEL: "${ANTHROPIC_MODEL:-}"
+      ANTHROPIC_API_KEY_FILE: /run/secrets/anthropic_api_key
+    secrets:
+      - anthropic_api_key
+secrets:
+  anthropic_api_key:
+    file: "${ANTHROPIC_API_KEY_FILE:?set it to the path of the file that holds your Anthropic API key}"
+```
+
 ### docker-compose.lan.verify.yml
 
 ```yaml
@@ -1126,6 +1167,7 @@ accelerate==1.15.0
 aiofiles==25.1.0
 annotated-doc==0.0.5
 annotated-types==0.8.0
+anthropic==2.22.0
 anyio==4.15.1
 beautifulsoup4==4.15.0
 blis==1.3.3
@@ -1142,6 +1184,7 @@ cryptography==50.0.1
 cycler==0.12.1
 cymem==2.0.13
 distro==1.9.0
+docstring_parser==0.18.0
 emoji==2.15.0
 fastapi==0.141.1
 filelock==3.32.3
@@ -1166,6 +1209,7 @@ httpx==0.28.1
 huggingface_hub==1.31.0
 idna==3.19
 installer==0.7.0
+jiter==0.19.0
 joblib==1.6.0
 joserfc==1.7.6
 jsonpatch==1.33
@@ -1347,6 +1391,11 @@ opentelemetry-exporter-otlp-proto-http==1.45.2
 # the lock as a transitive dependency; listed here because the API now imports
 # it directly. Pinned at the locked version, so the lock does not move.
 cryptography==50.0.1
+
+# The official client for the optional hosted answer model (#1105), imported only
+# with ANSWER_LLM_PROVIDER=anthropic. Pinned, because the lock adds it and two
+# packages of its own: docstring_parser and jiter.
+anthropic==2.22.0
 ```
 
 ### api/utils.py
@@ -1416,11 +1465,13 @@ async def usable_collection(request, name: str, outcome: str) -> JSONResponse | 
 import re
 import sys
 
-from pydantic import ValidationError, field_validator
+from pydantic import SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 # The LLM when LLM_MODEL isn't set (#647).
 DEFAULT_LLM_MODEL = "llama3.1:8b"
+# The Claude model when ANTHROPIC_MODEL isn't set (#1105).
+DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
 
 
 class Settings(BaseSettings):
@@ -1448,6 +1499,16 @@ class Settings(BaseSettings):
     llm_model: str = DEFAULT_LLM_MODEL
     build_llm_model: str = ""
     answer_llm_model: str = ""
+    # Who answers questions (#1105): `ollama`, the local answer model above, or
+    # `anthropic`, a hosted Claude model. With `anthropic`, each question, the
+    # passages retrieved for it (with their source file names in the engineer
+    # format) and the collection's answer instructions leave this host. The three settings below are used, and
+    # checked, only then. The key comes from exactly one of the last two and is
+    # read once, at start; code reads `hosted_answers` below, never the provider.
+    answer_llm_provider: str = "ollama"
+    anthropic_model: str = DEFAULT_ANTHROPIC_MODEL
+    anthropic_api_key: SecretStr = SecretStr("")
+    anthropic_api_key_file: str = ""
     embed_model: str = "nomic-embed-text"
     upload_dir: str = "/app/uploads"
     # Retained original documents, content-addressed per collection. Kept in
@@ -1587,6 +1648,49 @@ class Settings(BaseSettings):
             raise ValueError("AUDIT_LOG_KEEP must be 1 to 1000")
         return value
 
+    @field_validator("answer_llm_provider", mode="before")
+    @classmethod
+    def _provider(cls, value):
+        # A typo must not quietly choose where questions are sent (#1105).
+        if value in ("", "ollama", "anthropic"):
+            return value or "ollama"
+        raise ValueError("ANSWER_LLM_PROVIDER must be exactly ollama or anthropic")
+
+    @model_validator(mode="after")
+    def _hosted_model(self):
+        # No message here may hold the key or the file's content (#1105).
+        if not self.hosted_answers:
+            return self
+        self.anthropic_model = self.anthropic_model or DEFAULT_ANTHROPIC_MODEL
+        if not re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", self.anthropic_model):
+            raise ValueError("ANTHROPIC_MODEL must be a Claude model ID: 1 to 100 letters, digits "
+                             "and . _ : -")
+        given, path = self.anthropic_api_key.get_secret_value(), self.anthropic_api_key_file
+        if bool(given) == bool(path):
+            raise ValueError("ANSWER_LLM_PROVIDER=anthropic needs exactly one of ANTHROPIC_API_KEY_FILE "
+                             f"and ANTHROPIC_API_KEY; {'both are' if given else 'neither is'} set")
+        source, key = "ANTHROPIC_API_KEY", given.encode("utf-8", "replace")
+        if path:
+            source = "ANTHROPIC_API_KEY_FILE"
+            try:
+                with open(path, "rb") as file:
+                    key = file.read(4096)
+            except (OSError, ValueError) as error:
+                raise ValueError(f"{source} can't be read ({type(error).__name__})") from None
+        key = key.strip()
+        if not key:
+            raise ValueError(f"{source} holds no key: it is empty")
+        if not re.fullmatch(rb"[\x21-\x7e]{1,1000}", key):
+            raise ValueError(f"{source} doesn't hold a key: it must be one line of at most 1000 "
+                             "printable ASCII characters, without spaces")
+        self.anthropic_api_key = SecretStr(key.decode("ascii"))
+        return self
+
+    @property
+    def hosted_answers(self) -> bool:
+        """Whether the Anthropic API answers questions, not the local answer model (#1105)."""
+        return self.answer_llm_provider == "anthropic"
+
     @property
     def build_model(self) -> str:
         """The LLM for preparation and gold standard generation (#671)."""
@@ -1599,6 +1703,9 @@ class Settings(BaseSettings):
 
     class Config:
         env_file = ".env"
+        # A ValidationError's text would otherwise show the values given, the
+        # Anthropic key included (#1105).
+        hide_input_in_errors = True
 
 
 def refusal_lines(error: ValidationError) -> list[str]:
@@ -5799,9 +5906,11 @@ def same_model(a: str, b: str) -> bool:
 
 
 def required_models() -> list[str]:
-    """The embedding, answer and build models, `name:tag`, each once, in that order."""
+    """The embedding, answer and build models, `name:tag`, each once, in that order.
+    The answer model isn't needed when the Anthropic API answers (#1105)."""
     seen: list[str] = []
-    for model in (settings.embed_model, settings.answer_model, settings.build_model):
+    answer = () if settings.hosted_answers else (settings.answer_model,)
+    for model in (settings.embed_model, *answer, settings.build_model):
         if tagged(model) not in seen:
             seen.append(tagged(model))
     return seen
@@ -5856,9 +5965,13 @@ async def loaded_models() -> list[dict]:
 async def check_health(with_version: bool = True) -> dict:
     """`llm` is the answer model, `build_llm` the build model (#671). A model is
     present only when Ollama lists its exact `name:tag` (#673). `with_version`
-    adds `version` (`GET /api/version`), for /health/details."""
+    adds `version` (`GET /api/version`), for /health/details. With hosted answers
+    (#1105) `llm` names the Claude model and is never checked: a call costs money,
+    and an outage there must not mark this stack unhealthy."""
     answer, build = settings.answer_model, settings.build_model
-    same = same_model(answer, build)
+    hosted = ({"status": "ok", "latency_ms": None, "model": settings.anthropic_model,
+               "provider": "anthropic"} if settings.hosted_answers else None)
+    same = hosted is None and same_model(answer, build)
     start = time.monotonic()
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
@@ -5871,7 +5984,7 @@ async def check_health(with_version: bool = True) -> dict:
                 ok = tagged(model) in models
                 return {"status": "ok" if ok else "error", "latency_ms": latency_ms, "model": model}
 
-            result = {"llm": entry(answer), "build_llm": entry(build),
+            result = {"llm": hosted or entry(answer), "build_llm": entry(build),
                       "embed": entry(settings.embed_model), "same_model": same}
             if any(result[k]["status"] != "ok" for k in ("llm", "build_llm", "embed")):
                 telemetry.outcome("error")
@@ -5879,7 +5992,7 @@ async def check_health(with_version: bool = True) -> dict:
         telemetry.outcome("error", exc)
         latency_ms = int((time.monotonic() - start) * 1000)
         return {
-            "llm": {"status": "error", "latency_ms": latency_ms, "model": answer},
+            "llm": hosted or {"status": "error", "latency_ms": latency_ms, "model": answer},
             "build_llm": {"status": "error", "latency_ms": latency_ms, "model": build},
             "embed": {"status": "error", "latency_ms": latency_ms, "model": settings.embed_model},
             "same_model": same,
@@ -5889,6 +6002,144 @@ async def check_health(with_version: bool = True) -> dict:
     if with_version:
         result["version"] = await version()
     return result
+```
+
+### api/services/anthropic_client.py
+
+```python
+"""The optional hosted answer model (#1105): Claude through the Anthropic API.
+
+Used only with ANSWER_LLM_PROVIDER=anthropic, for the two calls of a question
+(its rewrite and its answer). Each question, the passages retrieved for it
+(with their source file names in the engineer format) and the collection's
+answer instructions (#1106) leave this host; embeddings and every other model call stay with Ollama.
+
+Nothing here may log, or pass on, the API key, a request's text or Anthropic's
+response body: an exception from the SDK holds the body, so none leaves here.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+
+from config import settings
+from services import telemetry
+
+_log = logging.getLogger(__name__)
+
+# Fixed, so no ANTHROPIC_BASE_URL in the environment can send the key and the
+# passages elsewhere.
+BASE_URL = "https://api.anthropic.com"
+# The model's thinking counts towards it, so it is far above an answer's length.
+MAX_TOKENS = 16000
+ATTEMPT_SECONDS = 120.0
+CONNECT_SECONDS = 5.0
+MAX_RETRIES = 2
+# One call, its retries and waits included: a question makes two, and the proxy
+# gives it 300 s.
+CALL_SECONDS = 140.0
+
+# AnswerModelError.reason by HTTP status. 408, 409 and 5xx are `unavailable`,
+# and any other status is `request_refused`.
+_REASONS = {401: "key_refused", 403: "key_refused", 402: "billing", 404: "model_not_found",
+            429: "rate_limited", 408: "unavailable", 409: "unavailable"}
+
+# The stop reasons a log line may name; anything else is logged without its text.
+_STOPS = {"end_turn", "max_tokens", "stop_sequence", "tool_use", "pause_turn",
+          "model_context_window_exceeded"}
+
+
+class AnswerModelError(Exception):
+    """The hosted model gave no usable answer. `reason` is one of `unavailable`,
+    `rate_limited`, `key_refused`, `billing`, `model_not_found`,
+    `request_refused`, `declined` and `incomplete`."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _sdk():
+    """The SDK, imported on first use so that an instance answering with Ollama never loads it."""
+    import anthropic
+    # At DEBUG these log whole requests, and ANTHROPIC_LOG or a root logger set
+    # to DEBUG would turn that on.
+    for name in ("anthropic", "httpx2", "httpcore2"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+    return anthropic
+
+
+def _http_client(sdk):
+    # The SDK's own client follows redirects, which could carry the key to another host.
+    return sdk.DefaultAsyncHttpxClient(follow_redirects=False)
+
+
+async def _send(sdk, system: str, user: str):
+    async with sdk.AsyncAnthropic(
+        api_key=settings.anthropic_api_key.get_secret_value(),
+        base_url=BASE_URL,
+        timeout=sdk.Timeout(ATTEMPT_SECONDS, connect=CONNECT_SECONDS),
+        max_retries=MAX_RETRIES,
+        http_client=_http_client(sdk),
+        # Its own spans, and this stack's trace IDs sent to Anthropic, stay off.
+        open_telemetry={"traces": False, "propagation": False},
+    ) as client:
+        return await client.messages.create(
+            model=settings.anthropic_model,
+            max_tokens=MAX_TOKENS,
+            system=system,
+            messages=[{"role": "user", "content": user}],
+        )
+
+
+def _failure(reason: str, kind: str, status=None, request_id=None,
+             cause: Exception | None = None) -> AnswerModelError:
+    """The error to raise, after its one log line. `cause` is a blank exception
+    that only tells telemetry a timeout from a connection failure."""
+    if not (isinstance(request_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", request_id)):
+        request_id = None
+    _log.warning("The Anthropic API gave no answer: %s (%s, HTTP status %s, request ID %s)",
+                 reason, kind, status or "none", request_id or "none")
+    error = AnswerModelError(reason)
+    error.__cause__ = cause
+    return error
+
+
+def _failed_call(sdk, exc: Exception) -> AnswerModelError:
+    kind = type(exc).__name__
+    if isinstance(exc, (TimeoutError, sdk.APITimeoutError)):
+        return _failure("unavailable", kind, cause=TimeoutError())
+    if isinstance(exc, sdk.APIConnectionError):
+        return _failure("unavailable", kind, cause=ConnectionError())
+    if isinstance(exc, sdk.APIStatusError):
+        status = exc.status_code
+        reason = "unavailable" if status >= 500 else _REASONS.get(status, "request_refused")
+        return _failure(reason, kind, status, exc.request_id)
+    return _failure("unavailable", kind)      # a reply that can't be read
+
+
+@telemetry.traced("anthropic.chat")
+async def chat(system: str, user: str) -> str:
+    """The hosted model's reply to one system and one user text, or AnswerModelError."""
+    sdk = await asyncio.to_thread(_sdk)
+    failure = None
+    try:
+        message = await asyncio.wait_for(_send(sdk, system, user), CALL_SECONDS)
+        if not isinstance(message, sdk.types.Message) or getattr(message, "type", None) != "message":
+            raise TypeError("not a message")
+        stop, request_id = message.stop_reason, message._request_id
+        # Only text: a thinking block is never returned, logged or stored.
+        text = "".join(block.text for block in message.content if block.type == "text")
+    except Exception as exc:                          # noqa: BLE001
+        failure = _failed_call(sdk, exc)
+    if failure is not None:
+        raise failure           # outside the handler, so it doesn't carry the SDK's exception
+    if stop == "refusal":
+        raise _failure("declined", "refusal", 200, request_id)
+    if stop != "end_turn" or not text.strip():
+        raise _failure("incomplete", f"stop reason {stop if stop in _STOPS else 'unknown'}", 200, request_id)
+    return text
 ```
 
 ### api/services/ollama_startup.py
@@ -11089,8 +11340,9 @@ import time
 
 import httpx
 
+from config import settings
 from models.schemas import QueryRequest
-from services import answer_config
+from services import answer_config, anthropic_client
 from services import ollama_client as ollama
 from services import weaviate_client as wc
 
@@ -11143,6 +11395,15 @@ async def _from_ollama(call):
         return await call
     except httpx.HTTPError as exc:
         raise ServiceUnavailable("Ollama") from exc
+
+
+async def _answer_llm(system: str, user: str, **options) -> str:
+    """The answer model's reply: the local one's, or with ANSWER_LLM_PROVIDER=anthropic
+    the Anthropic API's (#1105). `options` are Ollama's only: every current Claude
+    model refuses a temperature."""
+    if settings.hosted_answers:
+        return await anthropic_client.chat(system, user)
+    return await _from_ollama(ollama.chat(system, user, **options))
 
 
 async def _from_weaviate(call, embedder: str | None = None):
@@ -11214,8 +11475,8 @@ async def run_query(
     temperature = (answer_settings or {}).get("temperature")
     answer_options = {} if temperature is None else {"temperature": temperature}
     with telemetry.span("rag.reformulate"):
-        reformulated = await _from_ollama(
-            ollama.chat(REFORMULATE_SYSTEM, f"Original question: {question}"))
+        reformulated = await _answer_llm(
+            REFORMULATE_SYSTEM, f"Original question: {question}")
         reformulated = reformulated.strip()
 
     t0 = time.monotonic()
@@ -11235,14 +11496,14 @@ async def run_query(
     with telemetry.span("rag.synthesis"):
         if response_format == "engineer":
             context = _build_context_engineer(chunks)
-            answer = await _from_ollama(ollama.chat(
+            answer = await _answer_llm(
                 _answer_system(SYNTHESIS_ENGINEER_SYSTEM, answer_settings),
-                f"Context:\n{context}\n\nQuestion: {question}", **answer_options))
+                f"Context:\n{context}\n\nQuestion: {question}", **answer_options)
         else:
             context = _build_context_end_user(chunks)
-            answer = await _from_ollama(ollama.chat(
+            answer = await _answer_llm(
                 _answer_system(SYNTHESIS_END_USER_SYSTEM, answer_settings),
-                f"Context:\n{context}\n\nQuestion: {question}", **answer_options))
+                f"Context:\n{context}\n\nQuestion: {question}", **answer_options)
     llm_ms = int((time.monotonic() - t1) * 1000)
 
     citations = None
@@ -16708,6 +16969,10 @@ def _ensure_models_external(pkg: Path, manifest: dict) -> list[str]:
             f"then import again.",
             {"model": embed_ref, "package_model": pkg_model, "bundled": bundled})
     notes.append(f"model '{embed_ref}' reported by the external Ollama")
+    if settings.hosted_answers:
+        notes.append(f"the Anthropic API ({settings.anthropic_model}) answers questions here, so "
+                     "no local answer model was checked")
+        return notes
     answer_ref = ollama_client.tagged(settings.answer_model)
     answer = _ollama_reports(settings.answer_model)
     if answer is None:
@@ -19969,6 +20234,7 @@ from services import audit, metrics
 from services.answer_config import InvalidAnswerSettings
 from services import rag_pipeline
 from services import weaviate_client as wc
+from services.anthropic_client import AnswerModelError
 from utils import answer_settings_invalid, api_error, collection_check_unavailable
 
 router = APIRouter(prefix="/query")
@@ -19989,6 +20255,38 @@ def _unavailable(collection: str, exc: rag_pipeline.ServiceUnavailable) -> JSONR
                    f"timed out or returned an error, or {embedder} could not embed the "
                    f"question for it. Try again when {service} and {embedder} are available.")
     return api_error(503, "SERVICE_UNAVAILABLE", message, detail={"collection": collection})
+
+
+# A failure of the hosted answer model (#1105): status, code and what went wrong,
+# by AnswerModelError.reason. Never 401 or 403, which mean the caller's own login.
+_HOSTED_FAILURES = {
+    "unavailable": (503, "SERVICE_UNAVAILABLE",
+                    "the Anthropic API could not be reached, timed out or returned an error. "
+                    "Try again when the Anthropic API is available."),
+    "rate_limited": (503, "ANSWER_MODEL_ERROR",
+                     "the Anthropic API's rate limit for this instance's key is reached. Try again later."),
+    "key_refused": (502, "ANSWER_MODEL_ERROR",
+                    "the Anthropic API refused this instance's API key. Its operator has to check the key."),
+    "billing": (502, "ANSWER_MODEL_ERROR",
+                "the Anthropic API reported a billing problem. This instance's operator has to check "
+                "its Anthropic account."),
+    "model_not_found": (502, "ANSWER_MODEL_ERROR",
+                        "the Anthropic API doesn't offer the configured model to this instance's key. "
+                        "Its operator has to check ANTHROPIC_MODEL."),
+    "request_refused": (502, "ANSWER_MODEL_ERROR",
+                        "the Anthropic API refused the request. The API log has its status and request ID."),
+    "declined": (502, "ANSWER_MODEL_ERROR", "the hosted model declined to answer it."),
+    "incomplete": (502, "ANSWER_MODEL_ERROR", "the hosted model's answer was cut off or empty. Try again."),
+}
+
+
+def _hosted_failure(collection: str, exc: AnswerModelError) -> JSONResponse:
+    """The error for a failed hosted call; services/anthropic_client.py logged its cause."""
+    status, code, message = _HOSTED_FAILURES[exc.reason]
+    detail = {"collection": collection}
+    if exc.reason != "unavailable":
+        detail["reason"] = exc.reason
+    return api_error(status, code, f"The question was not answered: {message}", detail=detail)
 
 
 @router.post("", response_model=QueryResponse)
@@ -20023,6 +20321,8 @@ async def run_query(body: QueryRequest, request: Request = None):
     except rag_pipeline.ServiceUnavailable as exc:
         # The cause is logged, not sent (#373).
         return _unavailable(body.collection, exc)
+    except AnswerModelError as exc:
+        return _hosted_failure(body.collection, exc)
     except InvalidAnswerSettings:
         # Logged where it was read; an answer without the rules would be wrong (#1106).
         return answer_settings_invalid(body.collection, "The question was not answered")
@@ -25875,6 +26175,11 @@ async def lifespan(app: FastAPI):
         # Writes the count records of repeated failed logins as their windows
         # close; the open ones are written at shutdown, below (#577).
         flusher = asyncio.create_task(audit.login_flusher())
+        if settings.hosted_answers:
+            # A warning, so the default log level shows it (#1105).
+            log.warning("Questions are answered by the Anthropic API (%s): each question, the passages "
+                        "retrieved for it and the collection's answer instructions leave this host.",
+                        settings.anthropic_model)
         # One line per model Ollama doesn't have, with the exact pull command
         # (#673); in the background, so an unreachable Ollama doesn't delay start.
         from services import ollama_startup
@@ -27019,7 +27324,9 @@ export interface HealthResult {
     ollama: {
       // `llm` answers questions; `build_llm` prepares documents and writes gold
       // standard pairs; `same_model` says they are one model (#671).
-      llm: { status: string; latency_ms: number; model: string }
+      // `provider` is there only when a hosted model answers (#1105): it isn't
+      // checked, so it has no latency.
+      llm: { status: string; latency_ms: number | null; model: string; provider?: string }
       build_llm: { status: string; latency_ms: number; model: string }
       embed: { status: string; latency_ms: number; model: string }
       same_model: boolean
@@ -30796,7 +31103,11 @@ export default function HealthPage() {
                   <StatusBadge status={health.services.ollama.llm.status} />
                   Answer LLM ({health.services.ollama.llm.model})
                 </div>
-                <div className="text-xs text-gray-500">{health.services.ollama.llm.latency_ms}ms</div>
+                <div className="text-xs text-gray-500">
+                  {health.services.ollama.llm.provider === 'anthropic'
+                    ? 'Hosted (Anthropic API), not checked'
+                    : `${health.services.ollama.llm.latency_ms}ms`}
+                </div>
               </div>
               <div className="bg-white border rounded p-4">
                 <div className="flex items-center text-sm font-medium mb-1">
@@ -33249,6 +33560,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_scanned_pdf_ocr.py` | an image-only (scanned) PDF is read by OCR through the ingest pipeline's own parser, and the installed Pillow is the version `api/requirements.txt` pins (#522, #524); run in the built API image with no network, registered by suite 02 |
 | `../tests/test_model_bundle.py` | controlled bundled-model install safety, E21 and E22 with a temporary store, registered by transfer in the API image with the repository mounted (#386) |
 | `../tests/test_settings_validation.py` | controlled settings refusals before work, registered by settings in the API image with the repository mounted (#386) |
+| `../tests/test_anthropic_answer.py` | controlled: the optional hosted answer model (#1105): its settings and refusals, the exact request, each failure, the key and question kept out of logs, a collection's answer settings (#1106) giving both providers the same prompt, the health and model checks, and the overlay; the Anthropic API mocked at the HTTP transport; registered by settings in the API image with the repository mounted |
 | `../tests/test_answer_config.py` | controlled: a collection's answer settings (#1106): validation, the exact request sent to Ollama with and without them, isolation between collections, roles and access, damaged files, and delete, create, export, import and rebuild; Weaviate and Ollama faked; registered by settings in the API image with the repository mounted |
 | `../tests/test_retrieval_controls.py` | controlled collection list rows and retrieval-mode dispatch, registered by retrieval (suite 11) in the API image with the repository mounted (#386) |
 | `20_offline_model.sh` | the Hugging Face libraries run offline in the api container (#618): the pre-cached sentence-transformers model loads with no Hugging Face call; `DO_NOT_TRACK` is `1` in the running api container (#695); registers `../tests/test_offline_ingest.py` (#695, #640) |
@@ -63757,6 +64069,9 @@ check "settings embedded implementation copies match runtime" $?
 section "Settings refused before work, backends mocked (#386)"
 (cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_settings_validation.py)
 check "test_settings_validation.py registered regression checks" $?
+section "Hosted answer model, the API mocked (#1105)"
+(cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_anthropic_answer.py)
+check "test_anthropic_answer.py registered regression checks" $?
 section "Per-collection answer settings, backends mocked (#1106)"
 (cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_answer_config.py)
 check "test_answer_config.py registered regression checks" $?
@@ -72598,14 +72913,14 @@ SPAN_NAMES |= ROUTES | frozenset(("rag.request", "rag.reformulate", "rag.retriev
     "rag.parse", "rag.chunk", "rag.store", "rag.retain", "rag.package", "rag.validate",
     "rag.rebuild", "rag.pair", "rag.regenerate", "rag.failure_report",
     "ollama.chat", "ollama.embed", "ollama.models", "ollama.health",
-    "ollama.version", "ollama.ps",
+    "ollama.version", "ollama.ps", "anthropic.chat",
     "weaviate.connect", "weaviate.health", "weaviate.create", "weaviate.delete",
     "weaviate.exists", "weaviate.list", "weaviate.meta", "weaviate.config",
     "weaviate.aggregate", "weaviate.query", "weaviate.iterate", "weaviate.batch"))
 
 # Separate finite metric schemas: correlation never enters SDK aggregation.
 JOB_NAMES = frozenset("rag." + v for v in ("ingest", "export", "import", "tuning", "evaluation"))
-DEPENDENCIES = frozenset(n for n in SPAN_NAMES if n.startswith(("ollama.", "weaviate.")))
+DEPENDENCIES = frozenset(n for n in SPAN_NAMES if n.startswith(("anthropic.", "ollama.", "weaviate.")))
 ENUMS.update({"http.method": frozenset(("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT", "unknown")),
               "rag.dependency": DEPENDENCIES})
 ENUMS["http.status_class"] |= {"unknown"}
@@ -80431,6 +80746,653 @@ class IngestRecordTests(TempUploadCase):
         self.assertEqual(record["files"], ["notes.txt", "skip.exe"])
         self.assertEqual(record["owner"], owner())
         self.assertIsNotNone(record["created_at"])
+
+
+if __name__ == "__main__":
+    unittest.main()
+```
+
+### scripts/tests/test_anthropic_answer.py
+
+```python
+"""The optional hosted answer model (#1105): its settings, the request sent to
+the Anthropic API, every failure, where the key must not appear, a collection's
+answer settings with each provider, the health and model checks, and the overlay.
+
+The Anthropic API is mocked at the HTTP transport, under the real SDK: no
+network, no key. Runs with the API's dependencies: in the built API image with
+no network, as `07_settings.sh` does,
+
+    docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api \\
+      "$(docker compose images -q api)" python scripts/tests/test_anthropic_answer.py
+
+or on the host with them installed.
+"""
+import asyncio
+import io
+import json
+import logging
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+API_DIR = os.environ.get("RAG_TEST_API_DIR") or str(Path(__file__).resolve().parents[2] / "api")
+sys.path.insert(0, API_DIR)
+ROOT = Path(API_DIR).parent
+
+import httpx
+import httpx2
+from pydantic import SecretStr, ValidationError
+
+import test_answer_config as rules  # the script's own directory: collections with answer settings (#1106)
+import config
+from config import settings
+from models.schemas import QueryRequest
+from routers import query
+from services import anthropic_client, importer, ollama_client, rag_pipeline, telemetry
+from services.anthropic_client import AnswerModelError
+
+KEY = "made-up-key-0123456789"
+QUESTION = "What does the zebra clause say?"
+PASSAGE = "The zebra clause says seven days."
+NAMES = ("ANSWER_LLM_PROVIDER", "ANTHROPIC_MODEL", "ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY_FILE")
+
+
+def load(**env):
+    """config.Settings() with only these four settings set."""
+    with patch.dict(os.environ, env):
+        for name in NAMES:
+            if name not in env:
+                os.environ.pop(name, None)
+        return config.Settings(_env_file=None)
+
+
+def message(*content, stop="end_turn"):
+    content = content or ({"type": "thinking", "thinking": "private thoughts", "signature": "s"},
+                          {"type": "text", "text": "Seven "}, {"type": "text", "text": "days."})
+    return {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+            "content": list(content), "stop_reason": stop, "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1}}
+
+
+def reply(status=200, body=None, **headers):
+    return lambda request: httpx2.Response(
+        status, json=message() if body is None else body,
+        headers={"request-id": "req_test1", **{k.replace("_", "-"): v for k, v in headers.items()}})
+
+
+def error(status, **headers):
+    """An error whose body repeats the question, as a real one may."""
+    return reply(status, {"type": "error", "error": {"type": "x", "message": f"bad: {QUESTION}"}}, **headers)
+
+
+@contextmanager
+def hosted(handler=None, key=KEY, model="claude-opus-5-5"):
+    """The hosted mode, with the requests that reach `handler` collected. The
+    SDK's waits between retries are recorded, not waited."""
+    requests, waits = [], []
+    handler = handler or reply()
+
+    async def transport(request):
+        requests.append(request)
+        result = handler(request)
+        return await result if asyncio.iscoroutine(result) else result
+
+    async def no_wait(seconds):
+        waits.append(seconds)
+
+    def client(sdk):
+        return sdk.DefaultAsyncHttpxClient(follow_redirects=False,
+                                           transport=httpx2.MockTransport(transport))
+
+    with patch.object(settings, "answer_llm_provider", "anthropic"), \
+            patch.object(settings, "anthropic_model", model), \
+            patch.object(settings, "anthropic_api_key", SecretStr(key)), \
+            patch.object(anthropic_client, "_http_client", client), \
+            patch("anyio.sleep", no_wait):
+        yield SimpleNamespace(requests=requests, waits=waits)
+
+
+@contextmanager
+def all_logs():
+    """Everything logged at DEBUG by any logger, as text."""
+    out, root = io.StringIO(), logging.getLogger()
+    handler, level = logging.StreamHandler(out), root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    try:
+        yield out
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(level)
+
+
+def ask(system="System text", user=QUESTION):
+    return asyncio.run(anthropic_client.chat(system, user))
+
+
+# ── Settings ─────────────────────────────────────────────────────────────────
+
+class SettingsTests(unittest.TestCase):
+    def refused(self, **env):
+        with self.assertRaises(ValidationError) as caught:
+            load(**env)
+        lines = config.refusal_lines(caught.exception)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("Settings refused: "), lines)
+        for text in (lines[0], str(caught.exception)):
+            self.assertNotIn("made-up-key", text)
+        return lines[0]
+
+    def test_the_default_is_the_local_model(self):
+        for env in ({}, {"ANSWER_LLM_PROVIDER": ""}, {"ANSWER_LLM_PROVIDER": "ollama"}):
+            with self.subTest(env=env):
+                self.assertFalse(load(**env).hosted_answers)
+
+    def test_with_ollama_the_other_three_cannot_stop_the_api(self):
+        found = load(ANTHROPIC_MODEL="not a model!", ANTHROPIC_API_KEY="made-up-key x",
+                     ANTHROPIC_API_KEY_FILE="/nonexistent/key")
+        self.assertFalse(found.hosted_answers)
+
+    def test_key_from_the_variable(self):
+        found = load(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY=f" {KEY}\n", ANTHROPIC_API_KEY_FILE="",
+                     ANTHROPIC_MODEL="")
+        self.assertTrue(found.hosted_answers)
+        self.assertEqual(found.anthropic_model, "claude-opus-5-5")
+        self.assertEqual(found.anthropic_api_key.get_secret_value(), KEY)
+        self.assertNotIn(KEY, repr(found) + str(found) + found.model_dump_json())
+
+    def test_key_from_the_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "key"
+            path.write_text(KEY + "\n")
+            found = load(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY_FILE=str(path),
+                         ANTHROPIC_MODEL="claude-haiku-5-5")
+        self.assertEqual(found.anthropic_model, "claude-haiku-5-5")
+        self.assertEqual(found.anthropic_api_key.get_secret_value(), KEY)
+        self.assertNotIn(KEY, repr(found))
+
+    def test_unknown_provider(self):
+        for value in ("Anthropic", "claude", "openai", " ollama"):
+            with self.subTest(value=value):
+                self.assertEqual(self.refused(ANSWER_LLM_PROVIDER=value),
+                                 "Settings refused: ANSWER_LLM_PROVIDER must be exactly ollama or anthropic")
+
+    def test_exactly_one_key_setting(self):
+        self.assertIn("neither is set", self.refused(ANSWER_LLM_PROVIDER="anthropic"))
+        self.assertIn("both are set", self.refused(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY=KEY,
+                                                   ANTHROPIC_API_KEY_FILE="/nonexistent/key"))
+
+    def test_malformed_keys(self):
+        for value in ("made-up-key with-space", "made-up-key\nsecond", "made-up-key-\u00e9", "made-up-key" * 100):
+            with self.subTest(value=value[:30]):
+                self.assertIn("ANTHROPIC_API_KEY doesn't hold a key",
+                              self.refused(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY=value))
+        self.assertIn("ANTHROPIC_API_KEY holds no key",
+                      self.refused(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY="  "))
+
+    def test_bad_key_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "key"
+            cases = ((b"", "holds no key"), (b"\n \n", "holds no key"), (b"made-up-key\nmade-up-key", "doesn't hold"),
+                     (b"made-up-key\xff", "doesn't hold"), (b"made-up-key" * 5000, "doesn't hold"))
+            for content, problem in cases:
+                with self.subTest(content=content[:20]):
+                    path.write_bytes(content)
+                    line = self.refused(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY_FILE=str(path))
+                    self.assertIn(f"ANTHROPIC_API_KEY_FILE {problem}", line)
+            for missing, kind in ((str(path) + "2", "FileNotFoundError"), (folder, "IsADirectoryError")):
+                line = self.refused(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY_FILE=missing)
+                self.assertTrue(line.endswith(f"ANTHROPIC_API_KEY_FILE can't be read ({kind})"), line)
+
+    def test_bad_model_ids(self):
+        for value in ("claude opus", "claude/opus", "x" * 101, "claude\n"):
+            with self.subTest(value=value[:20]):
+                self.assertIn("ANTHROPIC_MODEL must be", self.refused(
+                    ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY=KEY, ANTHROPIC_MODEL=value))
+
+    def test_the_api_stops_with_one_line(self):
+        env = {k: v for k, v in os.environ.items() if k not in NAMES}
+        env.update(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY="made-up-key second")
+        run = subprocess.run([sys.executable, "-c", "import config"], cwd=API_DIR, env=env,
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 1)
+        self.assertEqual(len(run.stderr.splitlines()), 1, run.stderr)
+        self.assertNotIn("made-up-key", run.stdout + run.stderr)
+
+
+# ── The request ──────────────────────────────────────────────────────────────
+
+class RequestTests(unittest.TestCase):
+    def test_what_is_sent_and_returned(self):
+        with hosted(model="claude-sonnet-5-5") as calls:
+            self.assertEqual(ask(), "Seven days.")        # the text blocks, without the thinking
+        (request,) = calls.requests
+        self.assertEqual((request.method, str(request.url)), ("POST", "https://api.anthropic.com/v1/messages"))
+        self.assertEqual(request.headers["authorization"], f"Bearer {KEY}")     # how this SDK sends the key
+        self.assertNotIn(KEY, str(request.url) + request.content.decode())
+        self.assertNotIn("traceparent", request.headers)
+        # The whole body: no temperature, no streaming, no metadata about the caller.
+        self.assertEqual(json.loads(request.content), {
+            "model": "claude-sonnet-5-5", "max_tokens": 16000, "system": "System text",
+            "messages": [{"role": "user", "content": QUESTION}]})
+
+    def test_the_environment_cannot_redirect_it(self):
+        with patch.dict(os.environ, {"ANTHROPIC_BASE_URL": "http://elsewhere.test", "ANTHROPIC_API_KEY": "other",
+                                     "ANTHROPIC_AUTH_TOKEN": "other"}), hosted() as calls:
+            ask()
+        self.assertEqual(calls.requests[0].url.host, "api.anthropic.com")
+        self.assertEqual(calls.requests[0].headers["authorization"], f"Bearer {KEY}")
+
+    def test_a_redirect_is_not_followed(self):
+        with hosted(reply(307, {}, location="http://elsewhere.test/")) as calls:
+            with self.assertRaises(AnswerModelError) as caught:
+                ask()
+        self.assertEqual(caught.exception.reason, "request_refused")
+        self.assertEqual({r.url.host for r in calls.requests}, {"api.anthropic.com"})
+
+    def test_the_real_client_does_not_follow_redirects(self):
+        self.assertFalse(anthropic_client._http_client(anthropic_client._sdk()).follow_redirects)
+
+    def test_with_ollama_the_sdk_is_not_imported(self):
+        env = {k: v for k, v in os.environ.items() if k not in NAMES}
+        code = "import sys; import routers.query; sys.exit('anthropic' in sys.modules)"
+        run = subprocess.run([sys.executable, "-c", code], cwd=API_DIR, env=env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr[-500:])
+
+
+# ── Failures ─────────────────────────────────────────────────────────────────
+
+class FailureTests(unittest.TestCase):
+    def fails(self, handler, reason, requests=1):
+        with hosted(handler) as calls, all_logs() as logs:
+            with self.assertRaises(AnswerModelError) as caught:
+                ask()
+        exc = caught.exception
+        self.assertEqual((exc.reason, str(exc)), (reason, reason))
+        self.assertEqual(len(calls.requests), requests)
+        ours = [line for line in logs.getvalue().splitlines() if "gave no answer" in line]
+        self.assertEqual(len(ours), 1, logs.getvalue())
+        for text in (KEY, QUESTION, "zebra", "private thoughts"):
+            self.assertNotIn(text, logs.getvalue())
+        # Nothing of the SDK's exception, whose text holds the response body.
+        self.assertIsNone(exc.__context__)
+        self.assertEqual(str(exc.__cause__ or ""), "")
+        return exc, ours[0]
+
+    def test_by_status(self):
+        cases = {400: "request_refused", 401: "key_refused", 402: "billing", 403: "key_refused",
+                 404: "model_not_found", 413: "request_refused", 418: "request_refused", 422: "request_refused"}
+        for status, reason in cases.items():
+            with self.subTest(status=status):
+                _, line = self.fails(error(status), reason)
+                self.assertIn(f"HTTP status {status}, request ID req_test1", line)
+
+    def test_retried_statuses(self):
+        cases = {408: "unavailable", 409: "unavailable", 429: "rate_limited", 500: "unavailable",
+                 503: "unavailable", 529: "unavailable"}
+        for status, reason in cases.items():
+            with self.subTest(status=status):
+                self.fails(error(status), reason, requests=3)
+
+    def test_a_retry_can_answer(self):
+        replies = [error(529), error(429, retry_after="7"), reply()]
+        with hosted(lambda request: replies.pop(0)(request)) as calls:
+            self.assertEqual(ask(), "Seven days.")
+        self.assertEqual(len(calls.waits), 2)
+        self.assertEqual(calls.waits[1], 7)
+
+    def test_connection_and_timeout(self):
+        def raising(exc):
+            def handler(request):
+                raise exc
+            return handler
+        exc, _ = self.fails(raising(httpx2.ConnectError("zebra")), "unavailable", requests=3)
+        self.assertEqual(telemetry.error_type(exc), "connection")
+        exc, _ = self.fails(raising(httpx2.ReadTimeout("zebra")), "unavailable", requests=3)
+        self.assertEqual(telemetry.error_type(exc), "timeout")
+
+    def test_the_overall_limit(self):
+        async def slow(request):
+            await asyncio.Event().wait()
+        with patch.object(anthropic_client, "CALL_SECONDS", 0.05):
+            exc, _ = self.fails(slow, "unavailable")
+        self.assertEqual(telemetry.error_type(exc), "timeout")
+        # A question's two calls fit in the proxy's 300 s.
+        self.assertLess(2 * anthropic_client.CALL_SECONDS, 300)
+
+    def test_a_long_retry_after_ends_at_the_overall_limit(self):
+        async def forever(seconds):
+            await asyncio.Event().wait()
+        with patch.object(anthropic_client, "CALL_SECONDS", 0.2), hosted(error(429, retry_after="50")) as calls, \
+                patch("anyio.sleep", forever), self.assertRaises(AnswerModelError) as caught:
+            ask()
+        self.assertEqual((caught.exception.reason, len(calls.requests)), ("unavailable", 1))
+
+    def test_unreadable_replies(self):
+        for name, response in (
+                ("text", httpx2.Response(200, text="zebra", headers={"content-type": "text/plain"})),
+                ("broken JSON", httpx2.Response(200, text="{zebra", headers={"content-type": "application/json"})),
+                ("another object", httpx2.Response(200, json={"zebra": 1})),
+                ("a list", httpx2.Response(200, json=["zebra"]))):
+            with self.subTest(name):
+                self.fails(lambda request, response=response: response, "unavailable")
+
+    def test_unusable_answers(self):
+        text = {"type": "text", "text": "Half an answ"}
+        self.fails(reply(body=message(text, stop="refusal")), "declined")
+        for stop in ("max_tokens", "pause_turn", "model_context_window_exceeded", "zebra"):
+            with self.subTest(stop=stop):
+                self.fails(reply(body=message(text, stop=stop)), "incomplete")
+        self.fails(reply(body=message({"type": "thinking", "thinking": "private thoughts", "signature": "s"})),
+                   "incomplete")
+        self.fails(reply(body=message({"type": "text", "text": " \n"})), "incomplete")
+
+    def test_a_strange_request_id_is_not_logged(self):
+        _, line = self.fails(error(400, request_id="zebra zebra"), "request_refused")
+        self.assertIn("request ID none", line)
+
+    def test_cancellation_passes_through(self):
+        async def slow(request):
+            await asyncio.Event().wait()
+
+        async def run():
+            task = asyncio.create_task(anthropic_client.chat("s", "u"))
+            await asyncio.sleep(0.05)
+            task.cancel()
+            await task
+        # asyncio's own sleep here: hosted() replaces only anyio's.
+        with hosted(slow), self.assertRaises(asyncio.CancelledError):
+            asyncio.run(run())
+
+
+class SecrecyTests(unittest.TestCase):
+    def test_nothing_private_is_logged_after_a_success(self):
+        # A subprocess, so that the SDK is imported with its debug logging asked for.
+        code = (
+            "import asyncio, logging, sys\n"
+            "logging.basicConfig(level=logging.DEBUG)\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import test_anthropic_answer as t\n"
+            "with t.hosted():\n"
+            "    assert t.ask() == 'Seven days.'\n")
+        env = {**os.environ, "ANTHROPIC_LOG": "debug", "RAG_TEST_API_DIR": API_DIR}
+        run = subprocess.run([sys.executable, "-c", code, str(Path(__file__).resolve().parent)],
+                             cwd=API_DIR, env=env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr[-1000:])
+        self.assertIn("DEBUG", run.stderr)         # debug logging was on
+        for text in (KEY, "zebra", "System text", "Seven", "private thoughts"):
+            self.assertNotIn(text, run.stdout + run.stderr)
+
+    def test_telemetry_gets_only_the_name(self):
+        self.assertIn("anthropic.chat", telemetry.SPAN_NAMES)
+        self.assertIn("anthropic.chat", telemetry.DEPENDENCIES)
+        seen = []
+        real = telemetry.span
+
+        def span(name, *args, **kwargs):
+            seen.append((name, args, kwargs))
+            return real(name, *args, **kwargs)
+        with patch.object(telemetry, "span", span), hosted():
+            ask()
+        self.assertEqual(seen, [("anthropic.chat", (), {})])
+
+
+# ── A question, with each provider ───────────────────────────────────────────
+
+class QueryTests(unittest.TestCase):
+    def ask(self, response_format="end_user", chat=None):
+        chunks = [{"content": PASSAGE, "source_file": "a.txt", "chunk_index": 0, "score": 0.9}]
+        self.embed = AsyncMock(return_value=[0.1])
+        self.chat = chat or AsyncMock(side_effect=["Rewritten", "Local answer"])
+        body = QueryRequest(question=QUESTION, collection="Docs", retrieval_mode="hnsw",
+                            response_format=response_format)
+        with patch.object(ollama_client, "chat", self.chat), patch.object(ollama_client, "embed", self.embed), \
+                patch.object(rag_pipeline.wc, "near_vector_query", AsyncMock(return_value=chunks)), \
+                patch.object(query.access, "check", AsyncMock(return_value=True)), \
+                patch.object(query.wc, "collection_exists", AsyncMock(return_value=True)), \
+                patch.object(query.metrics, "record", AsyncMock()):
+            return asyncio.run(query.run_query(body))
+
+    def test_ollama_answers_by_default(self):
+        with patch.object(anthropic_client, "chat", AsyncMock()) as claude:
+            result = self.ask()
+        self.assertEqual(result.answer, "Local answer")
+        self.assertEqual(self.chat.await_count, 2)
+        self.embed.assert_awaited_once_with("Rewritten")
+        claude.assert_not_called()
+
+    def test_claude_rewrites_and_answers(self):
+        for response_format in ("end_user", "engineer"):
+            with self.subTest(response_format), hosted() as calls:
+                result = self.ask(response_format)
+                self.assertEqual(len(calls.requests), 2)
+                self.chat.assert_not_called()           # no local answer
+                self.embed.assert_awaited_once()        # the embedding stays local
+                rewrite, answer = (json.loads(r.content) for r in calls.requests)
+                self.assertEqual(rewrite["system"], rag_pipeline.REFORMULATE_SYSTEM)
+                self.assertNotIn(PASSAGE, json.dumps(rewrite))
+                self.assertIn(PASSAGE, answer["messages"][0]["content"])
+                self.assertIn("Seven days.", result.model_dump_json())
+                self.assertNotIn("private thoughts", result.model_dump_json())
+
+    def test_a_temperature_is_not_sent(self):
+        with hosted() as calls:
+            asyncio.run(rag_pipeline._answer_llm("s", "u", temperature=0.2))
+        self.assertNotIn("temperature", json.loads(calls.requests[0].content))
+        chat = AsyncMock(return_value="x")
+        with patch.object(ollama_client, "chat", chat):
+            asyncio.run(rag_pipeline._answer_llm("s", "u", temperature=0.2))
+        chat.assert_called_once_with("s", "u", temperature=0.2)
+
+    def test_the_error_answers(self):
+        cases = ((error(401), 502, "ANSWER_MODEL_ERROR", "key_refused"),
+                 (error(402), 502, "ANSWER_MODEL_ERROR", "billing"),
+                 (error(404), 502, "ANSWER_MODEL_ERROR", "model_not_found"),
+                 (error(400), 502, "ANSWER_MODEL_ERROR", "request_refused"),
+                 (error(429), 503, "ANSWER_MODEL_ERROR", "rate_limited"),
+                 (error(529), 503, "SERVICE_UNAVAILABLE", None),
+                 (reply(body=message(stop="refusal")), 502, "ANSWER_MODEL_ERROR", "declined"),
+                 (reply(body=message(stop="max_tokens")), 502, "ANSWER_MODEL_ERROR", "incomplete"))
+        for handler, status, code, reason in cases:
+            with self.subTest(reason=reason), hosted(handler):
+                response = self.ask()
+                body = json.loads(response.body)["error"]
+                self.assertEqual((response.status_code, body["code"]), (status, code))
+                self.assertEqual(body["detail"], {"collection": "Docs", **({"reason": reason} if reason else {})})
+                self.assertNotIn("zebra", response.body.decode())
+                self.assertNotIn(KEY, response.body.decode())
+                self.chat.assert_not_called()           # never falls back to the local model
+                if reason is None:
+                    self.assertIn("the Anthropic API could not be reached", body["message"])
+
+    def test_every_reason_has_an_answer(self):
+        reasons = {*anthropic_client._REASONS.values(), "request_refused", "declined", "incomplete"}
+        self.assertEqual(set(query._HOSTED_FAILURES), reasons)
+
+    def test_a_local_failure_still_names_the_local_model(self):
+        response = self.ask(chat=AsyncMock(side_effect=httpx.ConnectError("x")))
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("Ollama", json.loads(response.body)["error"]["message"])
+
+
+# ── A collection's answer settings (#1106), with each provider ───────────────
+
+class CollectionRulesTests(rules.RouteCase):
+    """The same settings give both providers the same prompt; `test_answer_config.py`
+    has what that prompt must be."""
+
+    def claude(self, collection="Corpus", response_format="end_user"):
+        """The (rewrite, answer) requests Claude gets for one question."""
+        rules.Ollama.bodies = []
+        with hosted() as calls:
+            asyncio.run(self.query(collection, response_format))
+        self.assertEqual(rules.Ollama.bodies, [])       # none went to the local model
+        self.assertEqual(len(calls.requests), 2)
+        return [json.loads(request.content) for request in calls.requests]
+
+    def test_every_setting_reaches_both_providers_alike(self):
+        cases = (None, {}, {"temperature": 0}, {"temperature": 0.2}, {"rules": "R1"}, {"scope": "S1"},
+                 {"scope": "S1", "out_of_scope_reply": "O1"}, {"no_answer_reply": "N1"},
+                 {"handoff_topics": ["T1"], "handoff_reply": "H1"}, rules.FULL)
+        for fields in cases:
+            if fields is not None:
+                self.put("Corpus", **fields)
+            texts = [text for name, value in (fields or {}).items() if name != "temperature"
+                     for text in (value if isinstance(value, list) else [value])]
+            for response_format, base in rules.BASES.items():
+                with self.subTest(fields=fields, response_format=response_format):
+                    local = self.ask(response_format=response_format)
+                    claude = self.claude(response_format=response_format)
+                    for ours, theirs in zip(local, claude):
+                        system, user = (m["content"] for m in ours["messages"])
+                        # The whole request, so no temperature or other option is in it.
+                        self.assertEqual(theirs, {"model": "claude-opus-5-5", "max_tokens": 16000, "system": system,
+                                                  "messages": [{"role": "user", "content": user}]})
+                    self.assertEqual(claude[0]["system"], rag_pipeline.REFORMULATE_SYSTEM)
+                    if texts:
+                        self.assertTrue(claude[1]["system"].startswith(base + "\n\n"))
+                        self.assertTrue(claude[1]["system"].endswith("\n\n" + rag_pipeline.ANSWER_SETTINGS_END))
+                        for text in texts:
+                            self.assertIn(text, claude[1]["system"])
+                    else:
+                        self.assertEqual(claude[1]["system"], base)
+                    # The local model still gets the temperature, with the answer only.
+                    self.assertNotIn("temperature", local[0]["options"])
+                    self.assertEqual(local[1]["options"].get("temperature"), (fields or {}).get("temperature"))
+
+    def test_claude_gets_only_the_named_collections_settings(self):
+        self.cols.create("Plain")
+        self.put("Corpus", rules="corpus-rule", temperature=0)
+        self.put("Other", rules="other-rule")
+        names = ("Corpus", "Other", "Plain")
+
+        async def slow(request):
+            await asyncio.sleep(0)                      # lets questions asked together interleave
+            return reply()(request)
+
+        async def together():
+            await asyncio.gather(*(self.query(name) for name in names * 5))
+        with hosted(slow) as calls:
+            asyncio.run(together())
+        bodies = [json.loads(request.content) for request in calls.requests]
+        answers = [body for body in bodies if "a passage of " in body["messages"][0]["content"]]
+        self.assertEqual((len(bodies), len(answers)), (30, 15))
+        answers += [self.claude(name)[1] for name in names]     # and one after the other
+        for body in answers:
+            name = next(n for n in names if f"a passage of {n}" in body["messages"][0]["content"])
+            for owner, text in (("Corpus", "corpus-rule"), ("Other", "other-rule")):
+                self.assertEqual(text in body["system"], name == owner, (name, body["system"]))
+            if name == "Plain":
+                self.assertEqual(body["system"], rag_pipeline.SYNTHESIS_END_USER_SYSTEM)
+
+    def test_damaged_settings_send_nothing_to_claude(self):
+        self.put("Corpus", rules="Be brief.")
+        self.path("Corpus").write_text("{")
+        with hosted() as calls, self.assertLogs("services.answer_config", "WARNING"):
+            self.code(self.question(), 409, "ANSWER_SETTINGS_INVALID")
+            self.assertEqual(calls.requests, [])
+            self.assertEqual(self.save(rules="repaired").status_code, 201)
+            self.assertEqual(self.question().status_code, 200)
+            self.assertIn("repaired", json.loads(calls.requests[1].content)["system"])
+        self.assertEqual(rules.Ollama.bodies, [])
+
+    def test_a_failed_call_does_not_repeat_the_settings(self):
+        self.put("Corpus", rules=rules.MARK)
+        refused = reply(400, {"type": "error", "error": {"type": "x", "message": rules.MARK}})
+
+        def handler(request):
+            return (refused if rules.MARK in request.content.decode() else reply())(request)
+        with hosted(handler) as calls, all_logs() as logs:
+            answer = self.question()
+        self.assertEqual(len(calls.requests), 2)        # the answer's call carried them, and failed
+        self.code(answer, 502, "ANSWER_MODEL_ERROR")
+        self.assertNotIn("Zebra", answer.text + logs.getvalue())
+
+
+# ── Health and model checks ──────────────────────────────────────────────────
+
+class ModelCheckTests(unittest.TestCase):
+    MODELS = {"embed_model": "embed:1", "answer_llm_model": "answer:1", "build_llm_model": "build:1"}
+
+    def setUp(self):
+        for name, value in self.MODELS.items():
+            patcher = patch.object(settings, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def health(self, up=True):
+        def tags(request):
+            if not up:
+                raise httpx.ConnectError("down")
+            return httpx.Response(200, json={"models": [{"name": "embed:1"}, {"name": "build:1"}]})
+        real = httpx.AsyncClient
+        with patch.object(ollama_client.httpx, "AsyncClient",
+                          lambda **kw: real(**{**kw, "transport": httpx.MockTransport(tags)})):
+            return asyncio.run(ollama_client.check_health())
+
+    def test_required_models(self):
+        self.assertEqual(ollama_client.required_models(), ["embed:1", "answer:1", "build:1"])
+        with hosted():
+            self.assertEqual(ollama_client.required_models(), ["embed:1", "build:1"])
+            with patch.object(settings, "build_llm_model", "answer:1"):
+                self.assertEqual(ollama_client.required_models(), ["embed:1", "answer:1"])
+
+    def test_health(self):
+        entry = {"status": "ok", "latency_ms": None, "model": "claude-opus-5-5", "provider": "anthropic"}
+        for up in (True, False):
+            with self.subTest(up=up), hosted() as calls:
+                found = self.health(up)
+                self.assertEqual(found["llm"], entry)
+                self.assertFalse(found["same_model"])
+                self.assertEqual(found["build_llm"]["status"], "ok" if up else "error")
+                self.assertEqual(calls.requests, [])            # never calls Anthropic
+        self.assertNotIn("provider", self.health()["llm"])
+        self.assertNotEqual(self.health()["llm"]["status"], "ok")   # answer:1 is missing, as today
+
+    def test_the_import_note(self):
+        def notes(asked):
+            with tempfile.TemporaryDirectory() as folder, \
+                    patch.object(importer.model_bundle, "bundled_models", return_value=[]), \
+                    patch.object(importer, "_ollama_reports", lambda model: asked.append(model) or model == "embed:1"):
+                return importer._ensure_models_external(Path(folder), {})
+        asked = []
+        self.assertIn("ollama pull answer:1", notes(asked)[-1])
+        self.assertEqual(asked, ["embed:1", "answer:1"])
+        asked = []
+        with hosted():
+            self.assertEqual(notes(asked), [
+                "model 'embed:1' reported by the external Ollama",
+                "the Anthropic API (claude-opus-5-5) answers questions here, so no local answer model was checked"])
+        self.assertEqual(asked, ["embed:1"])
+
+
+# ── The overlay and the files around it ──────────────────────────────────────
+
+class OverlayTests(unittest.TestCase):
+    def test_it_changes_only_the_api(self):
+        text = (ROOT / "docker-compose.anthropic.yml").read_text()
+        body = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(body, [
+            "services:", "  api:", "    environment:",
+            "      ANSWER_LLM_PROVIDER: anthropic",
+            '      ANTHROPIC_MODEL: "${ANTHROPIC_MODEL:-}"',
+            "      ANTHROPIC_API_KEY_FILE: /run/secrets/anthropic_api_key",
+            "    secrets:", "      - anthropic_api_key",
+            "secrets:", "  anthropic_api_key:",
+            '    file: "${ANTHROPIC_API_KEY_FILE:?set it to the path of the file that holds your Anthropic API key}"'])
+        self.assertIn("DATA LEAVES THIS HOST", text)
+
+    def test_the_base_file_says_nothing_about_it(self):
+        base = (ROOT / "docker-compose.yml").read_text()
+        self.assertNotIn("ANTHROPIC", base)
+        self.assertNotIn("ANSWER_LLM_PROVIDER", base)
 
 
 if __name__ == "__main__":

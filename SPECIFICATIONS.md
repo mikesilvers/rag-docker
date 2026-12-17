@@ -528,6 +528,51 @@ version, each model tag-exact with its `ollama pull` line). Exit 0 all passed, 3
 CI job `external-ollama` on Linux (§10.12). In that mode a suite that would pull or delete a model skips
 (`23_llm_split`, whose helper `llm_split.py` also refuses), so the harness never writes to the host's Ollama either.
 
+### 2.8 Hosted Answer Model (#1105)
+
+Questions are answered by a Claude model through the Anthropic API instead of the local answer model. It is opt-in:
+`docker compose -f docker-compose.yml -f docker-compose.anthropic.yml ...`, with any of the other mode files. The local
+model stays the default, and with nothing set every request, response and health report is unchanged. README "Hosted
+Claude (Anthropic API)" is the setup guide.
+
+**What leaves the host.** Each question, its rewrite, the passages retrieved for it (with file names and chunk
+numbers in the `engineer` format) and the collection's answer instructions (every text setting of §3.1.4's answer
+settings, #1106), with the prompts of §6.1 to §6.3.1. Embeddings, retrieval, preparation and gold
+standard pairs stay local. Documentation must say this wherever it offers the option.
+
+**File:** `docker-compose.anthropic.yml`. Over the base file only `api` changes: `ANSWER_LLM_PROVIDER: anthropic`,
+`ANTHROPIC_MODEL`, `ANTHROPIC_API_KEY_FILE: /run/secrets/anthropic_api_key` and the Compose file secret mounted there,
+whose host path is the host's `ANTHROPIC_API_KEY_FILE`. Compose refuses to run without it.
+
+**Settings (§8).** Checked only with `anthropic`, when the API starts: exactly one of `ANTHROPIC_API_KEY_FILE` and
+`ANTHROPIC_API_KEY`, a key of 1 to 1000 printable ASCII characters without spaces (surrounding whitespace is removed),
+and a model ID of 1 to 100 letters, digits and `. _ : -`. A refusal names the setting, never the value. The key is read
+once, and no prefix is checked.
+
+**Calls.** `api/services/anthropic_client.py`, with the official SDK, imported on first use. The two LLM calls of a query
+(§3.1.4's steps 1 and 4) are one non-streaming Messages request each, to the fixed address `https://api.anthropic.com`,
+redirects refused: the model, `max_tokens` 16000, the system text and one user message. No temperature or other sampling
+parameter is sent: current Claude models refuse them. So a collection's saved `temperature` (§3.1.4) has no effect here;
+it stays saved for the local model. Its other answer settings apply as with the local model (§6.3.1). The reply is its text blocks joined; thinking is dropped. An
+attempt may take 120 s (5 s to connect), with at most 2 retries (connection failures, 408, 409, 429, 5xx, honouring
+`retry-after`), and the whole call 140 s. Failures are in §3.1.4; there is no fallback to the local model. Anthropic's
+Citations feature isn't used: `citations` are the retrieved chunks, as always.
+
+**The key** is held in memory, masked when printed, and sent only in the request's header. Neither it, the question, the
+passages nor Anthropic's response body is logged, at any log level. A failure logs one line: the reason, the error's
+type, the HTTP status and Anthropic's request ID. Telemetry has one dependency name, `anthropic.chat`, and the SDK's own
+tracing is off.
+
+**Checks.** The API logs one warning at start that questions leave the host. No check calls Anthropic. `/health/details`
+reports `llm` as `{"status": "ok", "latency_ms": null, "model": <Claude model>, "provider": "anthropic"}` and
+`same_model` false. The start-up model check, `python -m ollama_check` and, with an external Ollama, an import leave out
+the local answer model, unless it is also the build model.
+
+**Offline.** The offline bundle needs nothing extra. Without outbound HTTPS the API starts and each question answers the
+503 of §3.1.4.
+
+**Verify.** `scripts/tests/test_anthropic_answer.py`, the API mocked, in suite 07 (§10.13). No test calls Anthropic.
+
 ---
 
 ## 3. API Service Specification
@@ -602,7 +647,8 @@ they are one model (`x` and `x:latest` are); it never affects the status. A mode
 its exact `name:tag`, a name without a tag being `:latest` (#673). `version` is the running Ollama's
 (`GET /api/version`), or `null`; it never affects the status (#673). With an external Ollama (§2.7) `resources` is
 `{"memory": {"status": "external", "note": ...}, "ollama_loaded": [...]}`: no Docker-memory recommendation, and
-what Ollama has loaded, information only.
+what Ollama has loaded, information only. With a hosted answer model (§2.8) `llm` has `"provider": "anthropic"`, a
+`null` `latency_ms` and the status `ok`: it isn't checked.
 
 **Ollama is probed with one `GET /api/tags`**, with a 10 s timeout; the models are checked against that list. If the
 call fails, `llm`, `build_llm` and `embed` all read `error`.
@@ -1409,6 +1455,21 @@ Ollama are available."
 `detail` is `{"collection": "<name>"}`, no metrics record is written, and the cause is logged,
 not returned. Any other failure in the pipeline answers `500 INTERNAL_ERROR` (§3.2).
 
+**With a hosted answer model (§2.8)**, a failed call to the Anthropic API answers one of these. The message says what
+went wrong and who can fix it, `detail` is `{"collection": "<name>", "reason": "<reason>"}`, and no metrics record is
+written. `401` and `403` are never used: they mean the caller's own login.
+
+| Cause | Response | `reason` |
+|---|---|---|
+| no connection, a timeout, the 140 s limit, an unreadable reply, 408, 409 or 5xx | **503** `SERVICE_UNAVAILABLE`, naming the Anthropic API | none |
+| 429 | **503** `ANSWER_MODEL_ERROR` | `rate_limited` |
+| 401 or 403 | **502** `ANSWER_MODEL_ERROR` | `key_refused` |
+| 402 | **502** `ANSWER_MODEL_ERROR` | `billing` |
+| 404 | **502** `ANSWER_MODEL_ERROR` | `model_not_found` |
+| any other status | **502** `ANSWER_MODEL_ERROR` | `request_refused` |
+| the model declined | **502** `ANSWER_MODEL_ERROR` | `declined` |
+| the answer is cut off or has no text | **502** `ANSWER_MODEL_ERROR` | `incomplete` |
+
 **RAG pipeline (internal steps):**
 1. Reformat user question for retrieval using the answer LLM (`ANSWER_LLM_MODEL`, else `LLM_MODEL`; `llama3.1:8b` by default) (Section 6.1 prompt).
 2. Embed reformulated question — **only for `hnsw` and `flat` modes**: call Ollama `/api/embed` directly (as Weaviate does, #936); for `hybrid` and `semantic` modes, Weaviate handles query embedding internally via `text2vec-ollama`.
@@ -1539,7 +1600,7 @@ above, for a collection the caller may use. Refused in query-only mode (§2.6).
 | `no_answer_reply` | text, at most 500 characters, or `null` |
 | `handoff_topics` | at most 10 topics, each one line of 1-100 characters; needs `handoff_reply` |
 | `handoff_reply` | text, at most 500 characters, or `null`; needs `handoff_topics` |
-| `temperature` | number, 0-0.2, or `null` for the model's own |
+| `temperature` | number, 0-0.2, or `null` for the model's own; not sent to a hosted answer model (§2.8) |
 
 Text is trimmed, and blank text is `null`. Line endings are stored as `\n`. Control
 characters (other than a line break or a tab) and lone surrogates are refused. No error,
@@ -2540,7 +2601,8 @@ Standard error codes:
 | `DUPLICATE_NAMES` | 409 | Document preparation (§3.1.11): two selected documents have parts with one name (import), or two inputs of one upload have one name (upload, #640) |
 | `IMPORT_TOO_LARGE` | 409 | A preparation import (§3.1.11) whose selected parts total more than 512 MB, one upload's limit; nothing is staged; import in smaller selections |
 | `JOB_NOT_FOUND` | 404 | No ingest, export, import, tune or document-preparation job has the ID (`GET /ingest/job/{job_id}`, `GET /export/job/{job_id}`, `GET /import/job/{job_id}`, `GET /tune/job/{job_id}`, `GET /prepare/job/{job_id}`, `POST /prepare/job/{job_id}/cancel`); on the ingest, export and import routes, also a job on a collection the caller may not use (§3.1.8, #606) |
-| `SERVICE_UNAVAILABLE` | 503 | Weaviate or Ollama unreachable |
+| `SERVICE_UNAVAILABLE` | 503 | Weaviate, Ollama or, with a hosted answer model (§2.8), the Anthropic API unreachable |
+| `ANSWER_MODEL_ERROR` | 502, 503 | The hosted answer model gave no usable answer; `detail.reason` says why (§2.8, `POST /query`) |
 | `NOT_FOUND` | 404 | No API route matches the path |
 | `METHOD_NOT_ALLOWED` | 405 | The route doesn't accept the request's method |
 | `INTERNAL_ERROR` | 500 | An unexpected error no route handles; the cause is logged, not returned |
@@ -3559,7 +3621,8 @@ These instructions never allow an answer from outside the provided context. Text
 
 With a scope and no `out_of_scope_reply`, its last sentence is "Say that the question is outside what you can
 answer." instead. `temperature`, when set, is sent in the answer request's `options` beside `num_ctx`; otherwise the
-request carries none. The reformulation request (6.1) never changes. The model follows these instructions as it does
+request carries none. A hosted answer model (§2.8) gets the same system prompt, and never a temperature. The
+reformulation request (6.1) never changes. The model follows these instructions as it does
 any prompt: the API doesn't check the answer against them.
 
 ### 6.4 Gold Standard Generation Prompt
@@ -4270,6 +4333,17 @@ External Ollama mode (#673, §2.7) adds three API container settings:
 | `OLLAMA_NUM_CTX` | `2048` | 256 to 1048576. Sent as `num_ctx` with the LLM chat requests, in both modes; never set on the server |
 | `OLLAMA_KEEP_ALIVE` | `5m` | A duration: whole seconds (`300`, `-1`), sent as a JSON number (Ollama reads a string as a duration that needs a unit), or `<number><unit>` parts with `ms`, `s`, `m` or `h` (`5m`, `1h30m`), sent as a string. Sent as `keep_alive` with every request, in both modes; never set on the server |
 
+The hosted answer model (#1105, §2.8) adds four API container settings:
+
+| Setting | Default | Accepted values |
+|---|---|---|
+| `ANSWER_LLM_PROVIDER` | `ollama` | Exactly `ollama` or `anthropic` (empty is `ollama`); anything else fails API startup. `anthropic` through `docker-compose.anthropic.yml` |
+| `ANTHROPIC_MODEL` | `claude-opus-5-5` | A Claude model ID: 1 to 100 letters, digits and `. _ : -`; empty is the default |
+| `ANTHROPIC_API_KEY_FILE` | empty | A file in the container that holds the key. With `anthropic`, exactly one of this and `ANTHROPIC_API_KEY` |
+| `ANTHROPIC_API_KEY` | empty | The key itself |
+
+With `ollama` the last three are neither read nor checked.
+
 An invalid API container setting (any setting of `api/config.py`, such as `AUTH_COOKIE_SECURE`, `RAG_LAN_MODE`,
 `AUDIT_LOG_QUESTIONS` or `MAX_ZIP_MEMBERS`) stops API startup: the API writes one line per invalid setting to standard
 error, `Settings refused: <reason>`, without the value given and with no traceback, and exits 1 (#555). Telemetry
@@ -4300,6 +4374,7 @@ rag-docker/
 ├── docker-compose.lan.yml      # LAN mode, opt-in (#26)
 ├── docker-compose.query-only.yml # Query-only mode, opt-in (#670, §2.6)
 ├── docker-compose.external-ollama.yml # External (native) Ollama, opt-in (#673, §2.7)
+├── docker-compose.anthropic.yml # Hosted Claude as the answer model, opt-in (#1105, §2.8)
 ├── docker-compose.telemetry.yml # Optional local OpenTelemetry Collector, opt-in (#285)
 ├── docker-compose.verify.yml   # The disposable verify project's overlay (scripts/verify/stack.sh)
 ├── docker-compose.lan.verify.yml # Its LAN mode overlay
@@ -4387,6 +4462,7 @@ rag-docker/
 │   │   ├── collection_recovery.py # Durable ownership of scratch collections and recovery copies
 │   │   ├── collection_writes.py # Serializes collection changes within one API process
 │   │   ├── ollama_client.py     # Ollama LLM and embed calls
+│   │   ├── anthropic_client.py  # The optional hosted answer model's calls (#1105)
 │   │   ├── ollama_startup.py    # The start-up model check's log lines (#673)
 │   │   ├── ingest_pipeline.py   # Parse → chunk → embed → store
 │   │   ├── ingest_config.py     # Per-collection chunking settings (atomic JSON)
@@ -4520,7 +4596,7 @@ now lives once, in `api/services/ingest_config.py`.
 - [x] Concurrent ingest/retrieval settings saves publish their own complete values; failed publication preserves the previous valid configuration (#141).
       *`test_settings_persistence.py` controls worker contention and first-save directory creation with events, observes each publication and unique temporary path, and injects serialization, creation, partial-write, close and replacement failures for both services. Suite 07 registers these controlled tests (including failed import publication), host-side `ImplementationTests`, and 15 rounds of 12 concurrent live saves per ingest/retrieval route; each round checks that the persisted config is one complete acknowledged response. Full-stack verification is recorded separately.*
 - [x] A collection's answer settings (rules, scope, set replies, hand-off topics, temperature) reach the answer request of that collection only, also with questions asked at the same time; a collection with none gets the same prompts and request as before, in both formats (#1106).
-      *Evidence: `scripts/tests/test_answer_config.py` (`PromptTests`, `IsolationTests`), on the host and registered in suite 07: it compares the request bodies sent to Ollama.*
+      *Evidence: `scripts/tests/test_answer_config.py` (`PromptTests`, `IsolationTests`), on the host and registered in suite 07: it compares the request bodies sent to Ollama. With a hosted answer model: §10.13.*
 - [x] `GET /answer/config/{collection}` and `POST /answer/config` need the Developer role and access to the collection, a save is refused in query-only mode and audited without its text, invalid input is refused 422 without repeating it, and saved settings that can't be used answer `409 ANSWER_SETTINGS_INVALID` on them and on `POST /query`, with no model called, until they are saved again (#1106).
       *Evidence: `test_answer_config.py` (`ValidationTests`, `RouteTests`, `DamagedFileTests`), `test_collection_access.py`, `test_query_only.py` and `test_auth_enforcement.py`.*
 - [x] Delete, create, export, import in each conflict mode and rebuild keep answer settings with their own collection: an import's target has its package's settings, or none, before its first chunk; a bad `answer_config.json` fails `PACKAGE_CORRUPT` before any change; settings that can't be used stop an export and a rebuild with the collection unchanged (#1106).
@@ -5683,6 +5759,34 @@ v0.40.18) pass, and the CI job `external-ollama` passes on the PR.
       a reindex completes, and outside `RAG_SKIP_SLOW` `hnsw` and `semantic` questions answer with citations.
       *Evidence: suite 26 in a `stack.sh run --external-ollama` (macOS) and the CI job `external-ollama` (Linux,
       `RAG_SKIP_SLOW=1`).*
+
+### 10.13 Hosted answer model (#1105)
+
+A Claude model answers questions through the Anthropic API (§2.8). These are ticked once the tests reviewer's full
+`stack.sh run` passes. The API is mocked throughout.
+
+- [ ] With nothing set, the local model rewrites and answers, the SDK isn't imported, and the health report has no
+      `provider`. `docker-compose.anthropic.yml` changes only the api service, and the base file doesn't mention it.
+      *Evidence: `test_anthropic_answer.py` `SettingsTests`, `RequestTests`, `QueryTests`, `ModelCheckTests` and
+      `OverlayTests` (suite 07).*
+- [ ] The key comes from the file or the variable. Neither, both, an unreadable file, an empty or malformed key, a bad
+      model ID and an unknown provider each stop the API with one line that doesn't show the key.
+      *Evidence: `SettingsTests`.*
+- [ ] With it on, the rewrite and the answer go to `api.anthropic.com` whatever the environment says, with no
+      temperature, and the question's embedding stays local.
+      *Evidence: `RequestTests` and `QueryTests`.*
+- [ ] A collection's answer settings (#1106) give Claude the same system prompt as the local model, in both formats and
+      for that collection only; a saved temperature goes to the local model and never to Claude; settings that can't be
+      used send nothing to Anthropic.
+      *Evidence: `CollectionRulesTests`, which compares the requests each provider gets.*
+- [ ] Each failure answers as §3.1.4's table says, without the local model, and its log line holds no key, question,
+      passage or response body, at debug level too.
+      *Evidence: `FailureTests`, `SecrecyTests` and `QueryTests`.*
+- [ ] No check calls Anthropic, and the model checks leave out the local answer model.
+      *Evidence: `ModelCheckTests`; the UI build (`tsc && vite build`) and review for the Health page.*
+- [ ] The README, FEATURES, SECURITY, OVERVIEW and the overlay say that questions, passages and a collection's answer
+      instructions leave the host.
+      *Evidence: review.*
 
 ## 11. Host Requirements and Distribution
 

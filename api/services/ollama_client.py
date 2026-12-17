@@ -88,9 +88,11 @@ def same_model(a: str, b: str) -> bool:
 
 
 def required_models() -> list[str]:
-    """The embedding, answer and build models, `name:tag`, each once, in that order."""
+    """The embedding, answer and build models, `name:tag`, each once, in that order.
+    The answer model isn't needed when the Anthropic API answers (#1105)."""
     seen: list[str] = []
-    for model in (settings.embed_model, settings.answer_model, settings.build_model):
+    answer = () if settings.hosted_answers else (settings.answer_model,)
+    for model in (settings.embed_model, *answer, settings.build_model):
         if tagged(model) not in seen:
             seen.append(tagged(model))
     return seen
@@ -145,9 +147,13 @@ async def loaded_models() -> list[dict]:
 async def check_health(with_version: bool = True) -> dict:
     """`llm` is the answer model, `build_llm` the build model (#671). A model is
     present only when Ollama lists its exact `name:tag` (#673). `with_version`
-    adds `version` (`GET /api/version`), for /health/details."""
+    adds `version` (`GET /api/version`), for /health/details. With hosted answers
+    (#1105) `llm` names the Claude model and is never checked: a call costs money,
+    and an outage there must not mark this stack unhealthy."""
     answer, build = settings.answer_model, settings.build_model
-    same = same_model(answer, build)
+    hosted = ({"status": "ok", "latency_ms": None, "model": settings.anthropic_model,
+               "provider": "anthropic"} if settings.hosted_answers else None)
+    same = hosted is None and same_model(answer, build)
     start = time.monotonic()
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
@@ -160,7 +166,7 @@ async def check_health(with_version: bool = True) -> dict:
                 ok = tagged(model) in models
                 return {"status": "ok" if ok else "error", "latency_ms": latency_ms, "model": model}
 
-            result = {"llm": entry(answer), "build_llm": entry(build),
+            result = {"llm": hosted or entry(answer), "build_llm": entry(build),
                       "embed": entry(settings.embed_model), "same_model": same}
             if any(result[k]["status"] != "ok" for k in ("llm", "build_llm", "embed")):
                 telemetry.outcome("error")
@@ -168,7 +174,7 @@ async def check_health(with_version: bool = True) -> dict:
         telemetry.outcome("error", exc)
         latency_ms = int((time.monotonic() - start) * 1000)
         return {
-            "llm": {"status": "error", "latency_ms": latency_ms, "model": answer},
+            "llm": hosted or {"status": "error", "latency_ms": latency_ms, "model": answer},
             "build_llm": {"status": "error", "latency_ms": latency_ms, "model": build},
             "embed": {"status": "error", "latency_ms": latency_ms, "model": settings.embed_model},
             "same_model": same,
