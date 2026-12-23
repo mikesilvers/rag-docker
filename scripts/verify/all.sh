@@ -37,12 +37,12 @@ if [ "$code" != "200" ]; then
   exit 2
 fi
 
-ALL=(01_infrastructure 02_ingest 03_query 04_goldstandard 05_transfer 06_ui 07_settings 15_telemetry 17_auth 18_lan 19_audit 20_offline_model 21_prepare 22_ui_ingest 23_llm_split 24_query_only 25_weaviate_upgrade 26_external_ollama)
+ALL=(01_infrastructure 02_ingest 03_query 04_goldstandard 05_transfer 06_ui 07_settings 17_auth 18_lan 19_audit 20_offline_model 21_prepare 22_ui_ingest 23_llm_split 24_query_only 25_weaviate_upgrade 26_external_ollama 27_telemetry)
 # The suites that make real model calls (#119): the LLM pre-check below runs
-# only when one of them is selected. 15_telemetry calls the model only with
+# only when one of them is selected. 27_telemetry calls the model only with
 # RAG_VERIFY_TELEMETRY=1, so it counts only then (#1100).
 LLM_SUITES=(01_infrastructure 02_ingest 03_query 04_goldstandard 05_transfer 21_prepare 22_ui_ingest 23_llm_split 24_query_only 26_external_ollama)
-[ "${RAG_VERIFY_TELEMETRY:-0}" = 1 ] && LLM_SUITES+=(15_telemetry)
+[ "${RAG_VERIFY_TELEMETRY:-0}" = 1 ] && LLM_SUITES+=(27_telemetry)
 if [ "$#" -gt 0 ]; then
   SUITES=()
   for want in "$@"; do

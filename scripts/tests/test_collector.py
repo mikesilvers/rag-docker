@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -121,6 +122,7 @@ class Offline(unittest.TestCase):
                     archive(self.input, self.config, layer)
                     def save(command, **kwargs):
                         self.assertEqual(command[-1], self.module.PIN['image'])
+                        self.assertEqual(command[command.index('--platform')+1], 'linux/arm64')
                         shutil.copy(self.input, command[command.index('-o')+1])
                     metadata = Path(self.temp.name)/'collector.json'
                     metadata.unlink(missing_ok=True)
@@ -142,6 +144,13 @@ class Offline(unittest.TestCase):
         with patch.object(self.module, 'LIMIT', 20000):
             with self.assertRaisesRegex(ValueError, 'expanded collector layers'):
                 self.module.sanitize(self.input, self.output, 'arm64')
+        self.assertFalse(self.output.exists())
+
+    def test_corrupt_compressed_layer_refused_before_output(self):
+        # A truncated containerd-style gzip layer fails closed.
+        archive(self.input, self.config, gzip.compress(b'synthetic layer')[:-6])
+        with self.assertRaisesRegex(ValueError, 'invalid compressed collector layer'):
+            self.module.sanitize(self.input, self.output, 'arm64')
         self.assertFalse(self.output.exists())
 
     def test_prepare_metadata_shapes(self):
@@ -214,14 +223,15 @@ with open(os.environ['TEST_LOG'],'a') as f: f.write(json.dumps(['sleep']+sys.arg
                        'TEST_COUNT':{'default':'5', 'telemetry-timeout':'5', 'slow-start':'4,5,6'}.get(mode, '6')}
                 run = subprocess.run(['bash', str(root/'install-offline.sh'), *([] if mode=='default' else ['--telemetry'])],
                                      env=env, text=True, capture_output=True)
+                if mode == 'missing':
+                    self.assertNotEqual(run.returncode,0)
+                    self.assertFalse((root/'calls').exists())
+                    self.assertIn('offline/collector.tar missing',run.stderr+run.stdout)
+                    continue
                 calls = [json.loads(x) for x in (root/'calls').read_text().splitlines()]
                 if mode == 'wrong-loaded':
                     self.assertNotEqual(run.returncode,0)
                     self.assertFalse(any(x[:1]==['compose'] for x in calls))
-                    continue
-                if mode == 'missing':
-                    self.assertNotEqual(run.returncode,0)
-                    self.assertFalse(any(x[0]=='load' or x[:2]==['compose','up'] for x in calls))
                     continue
                 polls = calls.count(['compose','ps','--services','--filter','status=running'])
                 if mode == 'telemetry-timeout':
@@ -286,6 +296,74 @@ if args[:1]==['run']:
                 self.assertEqual(result.stdout.splitlines()[-1],'  bash install-offline.sh'+(' --telemetry' if telemetry else ''))
                 with tarfile.open(root/'bundle.tar') as tar:
                     self.assertEqual('rag-docker/offline/collector.tar' in tar.getnames(),telemetry)
+
+
+class PythonGate(unittest.TestCase):
+    # #517 item 5: --telemetry needs host Python 3.11+, checked with a clear
+    # message before Docker or the collector helper runs; the default path
+    # never checks Python; the Docker check comes before the collector block.
+    def bin(self, root, docker_info_ok):
+        (root/'bin').mkdir(exist_ok=True)
+        log = root/'calls'
+        old = root/'bin/python3'
+        old.write_text('#!/bin/bash\ncase "$*" in *version_info*) exit 1;; esac\nexec %s "$@"\n' % sys.executable)
+        old.chmod(0o755)
+        docker = root/'bin/docker'
+        docker.write_text('#!/bin/bash\necho "$*" >> %s\n[ "$1" = info ] && exit %d\nexit 0\n' % (log, 0 if docker_info_ok else 1))
+        docker.chmod(0o755)
+        return log
+
+    def installer(self, root):
+        for sub in ('scripts', 'offline'):
+            (root/sub).mkdir()
+        shutil.copy(ROOT/'install-offline.sh', root/'install-offline.sh')
+        (root/'scripts/collector_offline.py').write_text("import pathlib\npathlib.Path(__file__).with_name('helper-ran').touch()\n")
+        for name in ('images.tar.gz', 'ollama_models.tar.gz', 'collector.tar', 'collector.json'):
+            (root/'offline'/name).touch()
+
+    def run_script(self, root, *args, old_python=False):
+        if not old_python:
+            (root/'bin/python3').unlink(missing_ok=True)
+        path = str(root/'bin') + os.pathsep + os.environ['PATH']
+        return subprocess.run(['bash', *args], cwd=root, env={**os.environ, 'PATH': path}, text=True, capture_output=True)
+
+    def test_installer_refuses_old_python_only_for_telemetry(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder); self.installer(root); log = self.bin(root, docker_info_ok=False)
+            run = self.run_script(root, 'install-offline.sh', '--telemetry', old_python=True)
+            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+            self.assertIn('--telemetry requires Python 3.11 or newer', run.stderr)
+            self.assertFalse(log.exists(), 'Docker ran before the Python check')
+            self.assertFalse((root/'scripts/helper-ran').exists())
+            # The default path doesn't need Python: it reaches the Docker check.
+            run = self.run_script(root, 'install-offline.sh', old_python=True)
+            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+            self.assertNotIn('Python', run.stderr)
+            self.assertIn('Docker is not running', run.stderr)
+
+    def test_installer_checks_docker_before_the_collector_block(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder); self.installer(root); log = self.bin(root, docker_info_ok=False)
+            run = self.run_script(root, 'install-offline.sh', '--telemetry')
+            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+            self.assertIn('Docker is not running', run.stderr)
+            self.assertEqual(log.read_text().split(), ['info'])
+            self.assertFalse((root/'scripts/helper-ran').exists(), 'collector helper ran before the Docker check')
+            self.assertNotIn('Validating and loading', run.stdout)
+
+    def test_packager_refuses_old_python_for_telemetry_before_docker(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder); shutil.copy(ROOT/'package-offline.sh', root/'package-offline.sh')
+            git = ['git', '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false',
+                   '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid']
+            for args in (['init', '-q'], ['add', 'package-offline.sh'], ['commit', '-qm', 'fixture']):
+                subprocess.run(git + args, cwd=root, check=True, capture_output=True)
+            log = self.bin(root, docker_info_ok=True)
+            run = self.run_script(root, 'package-offline.sh', '--telemetry', 'bundle.tar', old_python=True)
+            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+            self.assertIn('--telemetry requires Python 3.11 or newer to prepare the bundled Collector', run.stderr)
+            self.assertFalse(log.exists(), 'Docker ran before the Python check')
+            self.assertFalse((root/'bundle.tar').exists())
 
 
 class Compose(unittest.TestCase):
@@ -395,6 +473,65 @@ class Compose(unittest.TestCase):
             with self.subTest(mutation=mutate):
                 config = copy.deepcopy(self.config); mutate(config)
                 self.assertNotEqual(self.run_guard(config).returncode, 0)
+
+    def test_operator_profile_publishes_nothing_and_stays_off_app_health_chain(self):
+        # The operator overlay keeps the collector pinned, bounded, unpublished
+        # and outside the default application dependency chain.
+        base = ['docker', 'compose', '-p', 'rag-otel-operator-config', '-f', str(ROOT/'docker-compose.yml'),
+                '-f', str(ROOT/'docker-compose.telemetry.yml'), 'config', '--format', 'json']
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('COMPOSE_', 'RAG_OTEL_'))}
+        enabled = json.loads(subprocess.check_output(base, env={**env, 'COMPOSE_PROFILES': 'telemetry'}))
+        collector = enabled['services']['otel-collector']
+        pin = json.loads((ROOT/'telemetry/image.json').read_text())['image']
+        self.assertEqual(collector['image'], pin)
+        self.assertRegex(pin, r'@sha256:[0-9a-f]{64}$')
+        self.assertFalse(collector.get('ports'))
+        self.assertFalse(collector.get('depends_on'))
+        self.assertEqual(str(collector['mem_limit']), '268435456')
+        self.assertEqual(collector['cpus'], 0.5)
+        self.assertIs(collector['read_only'], True)
+        mount = next(v for v in collector['volumes'] if v['type'] == 'bind')
+        self.assertEqual(mount['source'], str(ROOT/'telemetry/collector.yaml'))
+        self.assertIs(mount.get('read_only'), True)
+        for name, service in enabled['services'].items():
+            if name != 'otel-collector':
+                self.assertNotIn('otel-collector', service.get('depends_on') or {}, name)
+        published = [(name, p) for name, service in enabled['services'].items() for p in service.get('ports', [])]
+        self.assertEqual([name for name, _ in published], ['proxy'], published)
+        self.assertEqual(enabled['services']['api']['environment']['RAG_OTEL_ENDPOINT'], 'http://otel-collector:4318')
+        plain = json.loads(subprocess.check_output(base, env=env))
+        self.assertNotIn('otel-collector', plain['services'])
+
+
+class OperatorConfigs(unittest.TestCase):
+    # Validate operator configs with the current pinned Collector image and no network.
+    @classmethod
+    def setUpClass(cls):
+        cls.image = json.loads((ROOT/'telemetry/image.json').read_text())['image']
+        if subprocess.run(['docker', 'image', 'inspect', cls.image], capture_output=True).returncode:
+            raise unittest.SkipTest('pinned collector image not present locally')
+
+    def validate(self, folder, name, extra=()):
+        return subprocess.run(['docker', 'run', '--rm', '--network', 'none', *extra,
+                               '-v', f'{folder}:/cfg:ro', self.image, 'validate', f'--config=/cfg/{name}'],
+                              text=True, capture_output=True)
+
+    def test_operator_configs_load_and_a_bad_key_is_refused(self):
+        result = self.validate(ROOT/'telemetry', 'collector.yaml')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with tempfile.TemporaryDirectory() as secrets:
+            Path(secrets, 'otel-headers.yaml').write_text('authorization: "Bearer reviewer-dummy"\n')
+            os.chmod(secrets, 0o755)
+            extra = ('-e', 'RAG_COLLECTOR_DESTINATION=https://destination.invalid:4318', '-v', f'{secrets}:/run/secrets:ro')
+            result = self.validate(ROOT/'telemetry', 'collector-otlp.example.yaml', extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            text = (ROOT/'telemetry/collector-otlp.example.yaml').read_text()
+            self.assertIn('queue_size: 32', text)
+            Path(secrets, 'bad.yaml').write_text(text.replace('queue_size: 32', 'queue_sizee: 32'))
+            result = subprocess.run(['docker', 'run', '--rm', '--network', 'none', *extra, self.image,
+                                     'validate', '--config=/run/secrets/bad.yaml'], text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('queue_sizee', result.stderr + result.stdout)
 
 
 if __name__ == '__main__':

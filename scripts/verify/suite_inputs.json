@@ -225,9 +225,6 @@
         "scripts/tests/**"
       ]
     },
-    "15_telemetry": {
-      "files": []
-    },
     "17_auth": {
       "files": [
         "IMPLEMENTATION.md",
@@ -293,6 +290,9 @@
         "scripts/tests/test_check_external_ollama.py",
         "scripts/tests/test_external_ollama.py"
       ]
+    },
+    "27_telemetry": {
+      "files": []
     }
   },
   "no_suite": [

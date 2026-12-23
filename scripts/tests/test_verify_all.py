@@ -1,7 +1,7 @@
 """Host-only checks of scripts/verify/all.sh with docker and curl stubbed.
 
 - The LLM pre-check (llm_sanity.py) runs only when a selected suite calls the
-  LLM and RAG_SKIP_SLOW isn't 1 (#119); 15_telemetry counts only with
+  LLM and RAG_SKIP_SLOW isn't 1 (#119); 27_telemetry counts only with
   RAG_VERIFY_TELEMETRY=1 (#1100).
 - The summary gives each suite's elapsed time; the total line is unchanged (#1087).
 - suite_inputs.py, which lets a re-review skip suites, can read that summary (#1088).
@@ -128,17 +128,17 @@ class AllShTests(unittest.TestCase):
         self.assertIn('ran 03_query', result.stdout)
 
     def test_telemetry_suite_runs_the_precheck_only_with_telemetry_on(self):
-        self.suite('15_telemetry')
+        self.suite('27_telemetry')
         for env, expected in (({}, 0), ({'RAG_VERIFY_TELEMETRY': '0'}, 0), ({'RAG_VERIFY_TELEMETRY': '1'}, 1),
                               ({'RAG_VERIFY_TELEMETRY': '1', 'RAG_SKIP_SLOW': '1'}, 0)):
             with self.subTest(env=env):
                 self.log.unlink(missing_ok=True)
-                result = self.run_all('15', **env)
+                result = self.run_all('27_telemetry', **env)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(self.prechecks(), expected)
                 skipped = 'LLM pre-check skipped: no selected suite calls the LLM.' in result.stdout
                 self.assertEqual(skipped, env.get('RAG_VERIFY_TELEMETRY') != '1', result.stdout)
-                self.assertIn('ran 15_telemetry', result.stdout)
+                self.assertIn('ran 27_telemetry', result.stdout)
 
     def test_unmatched_suite_name_stops_before_the_precheck(self):
         self.suite('03_query')

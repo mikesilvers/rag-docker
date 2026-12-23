@@ -51,10 +51,12 @@ services:
 The second file is a YAML mapping of header names to values, supplied at runtime
 by the operator or secret manager. Keep it outside the repository and offline
 bundle, with restrictive host permissions. Never commit real credentials. For
-an unauthenticated private destination it may contain `{}`. Combine the operator
-overlay after `docker-compose.telemetry.yml` and retain `--profile telemetry`.
-HTTPS certificate verification stays enabled. The destination is an origin;
-signal paths `/v1/traces`, `/v1/metrics`, `/v1/logs` are added by the exporter.
+an unauthenticated private destination it may contain `{}`. If it contains
+credentials, use an HTTPS destination; HTTP would send those headers in
+plaintext. Combine the operator overlay after `docker-compose.telemetry.yml`
+and retain `--profile telemetry`. HTTPS certificate verification stays enabled.
+The destination is an origin; signal paths `/v1/traces`, `/v1/metrics`,
+`/v1/logs` are added by the exporter.
 This optional destination creates only the egress explicitly chosen by the
 operator. Do not print resolved secret fragments when troubleshooting.
 
@@ -97,9 +99,13 @@ cost. Local log rotation is not a backend retention policy.
 
 ## Offline bundle
 
-Default packaging/install commands retain their five-image behavior. To include
-the optional image, first pull the exact `image` reference in `telemetry/image.json`
-on the packaging machine, then run (Python 3.11+ required for this optional path):
+Default packaging/install commands retain their five-image behavior. The optional
+path stores the Collector separately as `offline/collector.tar`; it does not add
+that image to the default `images.tar.gz`. On the packaging machine, install
+Python 3.11 or newer before running the optional package command. On the offline
+target, install Python 3.11 or newer before using `install-offline.sh --telemetry`.
+First pull the exact `image` reference in `telemetry/image.json` on the packaging
+machine, then run:
 
 ```sh
 bash package-offline.sh --telemetry rag-docker-offline.tar
@@ -109,14 +115,18 @@ bash install-offline.sh --telemetry
 
 This adds `offline/collector.tar` and an integrity/platform manifest. A bundle
 contains the packaging host's loaded platform image, not both architectures.
-The installer fails locally on missing optional payload or unsupported/mismatched
-architecture. It verifies config identity against the tracked pinned allow-list
-and every layer against that config before passing a reconstructed, tag-free
-archive to Docker. Archive-provided tags/indexes cannot select another image.
-It then starts with the checked local image ID and `--pull never --no-build`;
-registry digest aliases need not survive Docker save/load. Metadata checksums
-alone are not authenticity proofs: obtain the whole source/bundle from a trusted
-publisher. Runtime secret files and ignored planning documents are excluded.
+Before Docker commands, the installer checks only that the required bundle files
+exist and, for telemetry, that host Python is 3.11 or newer. After `docker info`
+confirms Docker is running, it checks the target architecture, archive checksum
+and metadata, then verifies the Collector config identity and every layer against
+the tracked pin before loading a reconstructed archive with a locally generated
+tag. Archive-provided tags/indexes cannot select another image. After loading,
+it re-saves the exact image Compose will use and verifies that image's config and
+layers against the pin; it then starts with the verified immutable image ID and
+`--pull never --no-build`. Registry digest aliases need not survive Docker
+save/load. Metadata checksums alone are not authenticity proofs: obtain the
+whole source/bundle from a trusted publisher. Runtime secret files and ignored
+planning documents are excluded.
 
 ## Acceptance and limits
 

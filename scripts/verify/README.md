@@ -1260,7 +1260,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | File | Covers |
 |---|---|
 | `all.sh` | entry point; runs the suites and aggregates |
-| `llm_sanity.py` | the LLM pre-check (#119): `all.sh` pipes it into the api container before the suites when a selected suite is in its `LLM_SUITES` (the suites that make real model calls; `15_telemetry` only with `RAG_VERIFY_TELEMETRY=1`) and `RAG_SKIP_SLOW` isn't 1. It asks one question with a known answer and calls the reply degraded when it is empty, over 600 characters, mostly non-ASCII, holds prompt-template fragments (a `#` heading named Instruction, Solution, Response or Input, a `<\|...\|>` token), runs over 3 lines or lacks the word "manager"; a degraded reply stops the run with the restart advice. Tested by `../tests/test_llm_sanity.py` |
+| `llm_sanity.py` | the LLM pre-check (#119): `all.sh` pipes it into the api container before the suites when a selected suite is in its `LLM_SUITES` (the suites that make real model calls; `27_telemetry` only with `RAG_VERIFY_TELEMETRY=1`) and `RAG_SKIP_SLOW` isn't 1. It asks one question with a known answer and calls the reply degraded when it is empty, over 600 characters, mostly non-ASCII, holds prompt-template fragments (a `#` heading named Instruction, Solution, Response or Input, a `<\|...\|>` token), runs over 3 lines or lacks the word "manager"; a degraded reply stops the run with the restart advice. Tested by `../tests/test_llm_sanity.py` |
 | `lib.sh` | shared helpers: checks, job polling, cleanup |
 | `07_settings.sh` | registered live settings validation suite; invokes the standalone helper |
 | `settings_validation.py` | standalone, on the verify project after `stack.sh up`: `RAG_API=http://localhost:8081/api python3 scripts/verify/settings_validation.py`; invalid settings, valid defaults and saved round trips on a unique disposable collection; no LLM work |
@@ -1359,6 +1359,13 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_llm_split.py` | host-only, standard library: `llm_split.py` with stand-ins for `httpx`, `config`, `services` and `time.sleep`: the model pull tried again on a 5xx (3 attempts, waits of 5 s and 10 s) and not on a 4xx or a request error, a failed pull reported as `setup_error` with no task run; and suite 23 turning that into one failed check and no other (#922), registered by suite 23 |
 | `24_query_only.sh` | §2.6 and §10.11 — query-only mode (#670): the overlay resolved without starting it; registers `../tests/test_query_only.py`; the start-up refusal of a non-boolean `RAG_QUERY_ONLY`; the loader's refusal on a full instance; with `stack.sh run --query-only`, build and export, `stack.sh query-only-mode`, then the load, the refusals, access and Q&A on the query-only instance, and a key package loaded with its key file on standard input and refused `KEY_FILE_REQUIRED` without it (#676) |
 | `26_external_ollama.sh` | §2.7 and §10.12 — external-Ollama mode (#673): registers `../tests/test_external_ollama.py` and `../tests/test_check_external_ollama.py`; with `stack.sh run --external-ollama`, no ollama service, the relay's allow-list (#972), `python -m ollama_check`, `/health/details`, ingest through the host's Ollama, the refused export with models, an import back, a reindex and, outside `RAG_SKIP_SLOW`, hnsw and semantic questions |
+| `27_telemetry.sh` | optional Collector acceptance (#285, #517): default-disabled check and guarded enabled traces, metrics, logs and outage acceptance; run with `stack.sh run --telemetry` |
+| `telemetry_e2e.py` | full optional telemetry acceptance: pinned Collector startup, OTLP traces/metrics/logs, and outage/recovery behavior; invoked by `27_telemetry.sh` |
+| `telemetry_guard.py` | host-side policy checks for the resolved telemetry Compose overlay, pin, mounts, resource bounds and network isolation |
+| `collector_offline.py` | offline Collector packaging/install helper: narrows multi-platform saves to the inspected architecture, verifies pinned config/layers, and reconstructs a clean Docker archive |
+| `../tests/test_collector.py` | offline archive corruption and identity, installer preflight, Compose overlay/guard, Packager, and pinned operator-config validation regressions; registered by `01_infrastructure.sh` |
+| `../tests/test_telemetry_capture.py` | API-image capture receiver checks for OTLP evidence, resource identity and state transitions; registered by `01_infrastructure.sh` |
+| `../tests/test_telemetry_implementation.py` | embedded telemetry implementation copies match their source files; registered by `01_infrastructure.sh` |
 | `../tests/test_check_external_ollama.py` | host-side, standard library, run by suite 26 in every run: `scripts/check-external-ollama.sh` with stub `uname`, `lsof`, `ss`, `ip` and `docker`: loopback and docker0 pass, a wildcard or LAN address warns (exit 3), nothing listening fails (exit 1), `--host-only` skips the container check (#673), `--host-only --port N` checks another port and a bad one is a usage error (#954) |
 | `query_only_config.py` | host-side, standard library: `docker-compose.yml` with and without `docker-compose.query-only.yml` as `docker compose config` resolves them; only the api's `RAG_QUERY_ONLY` may differ (#670) |
 | `../tests/test_query_only.py` | API image, no network (also on the host): `RAG_QUERY_ONLY` parsing, the refused and kept routes, the refusals through the app and their order, `query_only` in the user answers, `lan_mode` in the user answers (#676), the loader (usage, refusals, lock, passphrase, a key package's key file on standard input with `KEY_FILE_REQUIRED` and `KEY_FILE_INVALID` (#676), results `success`/`refused`/`failed`/`interrupted`, the Ctrl-C handler) and the access of a collection it creates (#670) |
@@ -2027,10 +2034,10 @@ collector deployment acceptance remains #285.
 bash scripts/verify/stack.sh run
 bash scripts/verify/stack.sh run --telemetry
 # Targeted enabled acceptance, after the same guarded disposable startup:
-bash scripts/verify/stack.sh run --telemetry 15
+bash scripts/verify/stack.sh run --telemetry 27
 ```
 
-Run these serially. The default run's registered `15_telemetry` suite verifies
+Run these serially. The default run's registered `27_telemetry` suite verifies
 the API is disabled and explicitly reports enabled capture as unexercised.
 The enabled full run uses trusted overlays, the pinned private Collector and a
 bounded private protobuf receiver using the API image. Only the proxy publishes
@@ -2081,7 +2088,7 @@ the evaluator supplies a reviewed pin with `--telemetry-pin FILE`, together with
 `--telemetry`, on `run` or `up`:
 
 ```sh
-bash scripts/verify/stack.sh run --telemetry --telemetry-pin <bundle>/telemetry-pin.json --checkout <bundle>/merged 15
+bash scripts/verify/stack.sh run --telemetry --telemetry-pin <bundle>/telemetry-pin.json --checkout <bundle>/merged 27
 ```
 
 - The harness makes no registry lookup. Before the run, the evaluator checks the
@@ -2098,7 +2105,7 @@ bash scripts/verify/stack.sh run --telemetry --telemetry-pin <bundle>/telemetry-
   pin's repository, so only the tag and digest can change. Anything else (an
   unreadable file, another form, another repository) is refused by the guard,
   and nothing is built.
-- The same pin applies to suite 15's `telemetry-mode` calls, which inherit it
+- The same pin applies to suite 27's `telemetry-mode` calls, which inherit it
   as `RAG_VERIFY_TELEMETRY_PIN`. `up` and `run` set that variable only from
   the option; an ambient value is ignored. `telemetry-mode` checks the inherited
   pin the same way as `--telemetry-pin`, before any Docker command.

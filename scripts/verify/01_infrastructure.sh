@@ -25,7 +25,7 @@ check "OTel operational metrics and sanitized correlated logs" $?
 check "OTel capture evidence, identity and transition regressions" $?
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo/scripts/tests "$(docker compose images -q api)" python -m unittest test_collector.Offline test_collector.Installer)
 check "OTel offline identity and installer regressions" $?
-python3 "$REPO_ROOT/scripts/tests/test_collector.py" Compose Packager
+python3 "$REPO_ROOT/scripts/tests/test_collector.py" Compose Packager OperatorConfigs PythonGate
 check "OTel Compose isolation, verification configuration and package regressions" $?
 python3 "$REPO_ROOT/scripts/tests/test_service_inventory.py"
 check "exact default/telemetry infrastructure inventory policy" $?

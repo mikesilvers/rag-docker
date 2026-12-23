@@ -466,4 +466,4 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
   which requires them ([#39](https://github.com/mikesilvers/rag-docker/issues/39)).
 - **OpenTelemetry is off by default**, and the shipped collector only logs what it receives.
 - **CI doesn't run the LLM checks** (`RAG_SKIP_SLOW=1`, `.github/workflows/verify.yml`), and the
-  telemetry suite runs only with `RAG_VERIFY_TELEMETRY=1` (`scripts/verify/15_telemetry.sh`).
+  telemetry suite runs only with `RAG_VERIFY_TELEMETRY=1` (`scripts/verify/27_telemetry.sh`).

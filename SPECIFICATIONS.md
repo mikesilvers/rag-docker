@@ -6105,9 +6105,16 @@ rag-docker/
 ├── <the files git tracks in HEAD, as package.sh>
 ├── install-offline.sh
 └── offline/
-    ├── images.tar.gz            # docker save of all 5 images and the age image of scripts/backup.sh (#852) (~2.5 GB)
+    ├── images.tar.gz            # docker save of the five base images plus the age image used by scripts/backup.sh (#852) (~2.5 GB)
     └── ollama_models.tar.gz     # the LLMs (llama3.1:8b by default) + nomic-embed-text (~5.2 GB)
 ```
+
+With `--telemetry`, packaging also writes `offline/collector.tar` and its
+integrity/platform manifest. This optional image is separate from
+`images.tar.gz`; the default package does not include or require it. The
+telemetry installer validates the archive against the tracked platform pin and
+layer hashes before loading the reconstructed image. The archive's tags and
+indexes never select the image Docker loads.
 
 Before saving any image, `package-offline.sh` MUST check that the
 `ollama_models` volume holds a manifest for every model `ollama/entrypoint.sh`
@@ -6132,10 +6139,13 @@ A model name MUST have only letters, digits and `. _ : / -`, MUST NOT contain
 `ollama/compose-models.sh` refuse any other name for the answer and build model
 settings, and `package-offline.sh` then stops before saving anything (#772).
 
-The image list MUST match the images `docker compose config` resolves. It is
-`rag-docker-api:latest`, `rag-docker-ui:latest`,
+The five base image references MUST match the images `docker compose config`
+resolves: `rag-docker-api:latest`, `rag-docker-ui:latest`,
 `semitechnologies/weaviate:1.40.2`, `ollama/ollama:0.3.14`, `nginx:1.29-alpine`.
-A stale entry here silently ships a superseded server.
+A stale entry here silently ships a superseded server. The separately tagged
+age image comes from the archived `scripts/backup.sh`/`scripts/restore.sh`
+configuration and is saved with these five images so offline backups do not
+need a build or pull.
 
 ### 11.4 Offline install procedure
 
@@ -6149,13 +6159,23 @@ bash install-offline.sh
 
 1. Refuse to run if `offline/images.tar.gz` or `offline/ollama_models.tar.gz` is
    absent, naming which, so a source-only package fails clearly.
-2. `docker load -i offline/images.tar.gz`.
-3. Restore the weights via `docker compose run`, which resolves the project's
+2. With `--telemetry`, refuse a missing `offline/collector.tar` or
+   `offline/collector.json` before running Docker commands. Require Python 3.11
+   or newer for this optional path before Docker commands. After `docker info`
+   confirms Docker is running, verify the target architecture, archive checksum
+   and metadata; validate the Collector's config identity and every layer hash
+   against the tracked pin before loading a reconstructed archive with a locally
+   generated tag. After load, re-save the exact image reference Compose will use
+   and verify its config and layers against that pin; use its immutable image ID
+   only after that content verification.
+3. `docker load -i offline/images.tar.gz`.
+4. Restore the weights via `docker compose run`, which resolves the project's
    `ollama_models` volume without needing the project name, and uses the ollama
    image just loaded — so the restore depends on no image the bundle does not
    carry.
-4. `docker compose up -d --no-build` — nothing is pulled or compiled.
-5. Wait up to 5 minutes (60 polls, 5 s apart) for every service to be running
+5. `docker compose up -d --no-build` — nothing is pulled or compiled. The
+   telemetry path also sets `--pull never` for the checked local image.
+6. Wait up to 5 minutes (60 polls, 5 s apart) for every service to be running
    (`docker compose up` has already waited for weaviate, ollama and api to
    report healthy), and fail otherwise, naming how many of how many are
    running (#490).
@@ -6367,6 +6387,9 @@ loading, validate its config identity against the tracked pin allow-list and
 layer hashes against that config; never trust archive tags or image overrides.
 Missing/mismatched optional images fail without pulling. Default offline behavior
 remains unchanged.
+
+- [x] `package-offline.sh --telemetry` includes the selected Collector image and its integrity/platform manifest; `install-offline.sh --telemetry` validates the archive against the tracked config identity and layer hashes before loading it, then starts Compose with the checked local image and never pulls. The default offline package and install path remain unchanged (#285, #517).
+  *Evidence: #285's maintainer-approved disposable `stack.sh run --telemetry` completed all eight suites, including its end-to-end telemetry acceptance, on 2026-10-24 (recorded in #517). `scripts/tests/test_collector.py` covers offline archive identity/layers, platform selection, tampering, optional packaging and installation, and the emitted telemetry install command.*
 
 The registered disposable telemetry suite distinguishes default-mode checks from
 explicit `--telemetry` acceptance. Enabled acceptance must decode received

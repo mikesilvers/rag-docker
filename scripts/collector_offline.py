@@ -127,7 +127,11 @@ def main():
         # Only the saved config/layer bytes establish the trusted identity.
         with tempfile.TemporaryDirectory() as stage:
             saved = Path(stage) / 'saved.tar'
-            subprocess.run(['docker', 'image', 'save', '-o', str(saved), PIN['image']], check=True)
+            # The pinned reference is a multi-platform index. Save only the
+            # platform we inspected so containerd stores cannot add sibling
+            # manifests that sanitize() correctly refuses.
+            subprocess.run(['docker', 'image', 'save', '--platform', f'linux/{arch}',
+                            '-o', str(saved), PIN['image']], check=True)
             sanitize(saved, target, arch)
         with target.open('rb') as stream:
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()

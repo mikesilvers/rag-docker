@@ -7,6 +7,7 @@ FILES = [('api/main.py', 'python'), ('api/services/telemetry.py', 'python'), ('a
 FILES += [('scripts/verify/stack.sh', 'bash'), ('scripts/verify/service_inventory.py', 'python'), ('scripts/tests/test_service_inventory.py', 'python')]
 
 FILES += [('scripts/verify/telemetry_e2e.py', 'python'), ('scripts/verify/telemetry_guard.py', 'python'), ('scripts/collector_offline.py', 'python'), ('scripts/tests/test_collector.py', 'python'), ('scripts/tests/test_telemetry_capture.py', 'python'), ('docker-compose.telemetry.verify.yml', 'yaml'), ('package-offline.sh', 'bash'), ('install-offline.sh', 'bash')]
+FILES += [('docker-compose.telemetry.yml', 'yaml'), ('telemetry/collector.yaml', 'yaml'), ('telemetry/image.json', 'json'), ('scripts/verify/telemetry_capture.py', 'python'), ('scripts/verify/collector.yaml', 'yaml'), ('scripts/verify/27_telemetry.sh', 'bash')]
 
 class EmbeddedTelemetryTests(unittest.TestCase):
     def test_normative_telemetry_dependencies_match_inputs_and_lock(self):
