@@ -187,15 +187,16 @@ class MainImportTests(unittest.TestCase):
             "Settings refused: MAX_PREPARATION_BYTES: Input should be a valid integer, unable to parse string as an integer"])
         self.assertNotIn("vfy-secret-9c1d", result.stderr)
 
-    def import_in(self, env_text):
+    def import_in(self, env_text, code="import config", **env):
         # `import config` from a folder whose .env holds env_text, as the verify
         # suites import it from a checkout's root (#1203).
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder) / ".env").write_text(env_text)
             full = {k: v for k, v in os.environ.items()
-                    if not k.upper().startswith("COMPOSE_") and k.upper() != "WEAVIATE_HOTS"}
+                    if not k.upper().startswith("COMPOSE_") and k.upper() not in ("WEAVIATE_HOTS", "WEAVIATE_HOST")}
             full["PYTHONDONTWRITEBYTECODE"] = "1"
-            return subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import config",
+            full.update(env)
+            return subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); " + code,
                                    API_DIR], cwd=folder, env=full, capture_output=True, text=True, timeout=300)
 
     def test_composes_own_keys_in_env_are_left_to_compose(self):
@@ -208,6 +209,22 @@ class MainImportTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(result.stdout, "")
         self.assertEqual(result.stderr.splitlines(), ["Settings refused: WEAVIATE_HOTS: Extra inputs are not permitted"])
+
+    def test_env_settings_beside_composes_keys_still_apply(self):
+        # #1203 (reviewer): the .env file's API settings are still read, and the
+        # environment still wins over them.
+        env_text = "COMPOSE_PROJECT_NAME=rag-docker-second\nWEAVIATE_HOST=from-dotenv\n"
+        show = "import config; print(config.settings.weaviate_host)"
+        result = self.import_in(env_text, code=show)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "from-dotenv\n", ""))
+        result = self.import_in(env_text, code=show, WEAVIATE_HOST="from-env")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "from-env\n", ""))
+
+    def test_composes_keys_are_left_out_whatever_their_case(self):
+        # #1203 (reviewer): Settings reads .env keys case-insensitively, so a
+        # lower-case Compose key is left to Compose too.
+        result = self.import_in("compose_project_name=rag-docker-second\nCompose_File=docker-compose.yml\n")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
 
     def test_settings_itself_still_raises_validation_error(self):
         with self.assertRaises(ValidationError):
