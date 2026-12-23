@@ -5,37 +5,104 @@
 # <volume>-<timestamp>.tgz.age, encrypted to a new age X25519 key pair of its
 # own; the secret key goes in <volume>-<timestamp>.key beside it (mode 0600).
 # Nothing unencrypted is written. The stack's running containers are stopped
-# first (never removed: no `down`, no `-v`). See README "Backing up and
-# restoring".
+# first (never removed: no `down`, no `-v`), and stay stopped unless --restart
+# is given. See README "Backing up and restoring".
 #
-# Usage: scripts/backup.sh [--prefix <name>] [--dir <folder>] [--yes]
+# Usage: scripts/backup.sh [--prefix <name>] [--dir <folder>] [--yes] [--restart]
 set -u
 umask 077
 . "$(dirname "$0")/backup-common.sh"
 
 usage() {
   cat <<USAGE
-Usage: scripts/backup.sh [--prefix <name>] [--dir <folder>] [--yes]
+Usage: scripts/backup.sh [--prefix <name>] [--dir <folder>] [--yes] [--restart]
 
   --prefix <name>  the compose project whose volumes to back up (the part of the
                    volume names before '_'); detected when not given
   --dir <folder>   where to create the backup folder (default ~/rag-docker-backups)
   --yes            don't ask for confirmation (needs --prefix)
+  --restart        start the services it stopped again afterwards, also when the
+                   backup fails (without it the stack stays stopped)
 USAGE
 }
 
 given_prefix=
 dir=
+restart=no
 while [ $# -gt 0 ]; do
   case "$1" in
     --prefix) [ $# -ge 2 ] || { usage >&2; exit 2; }; given_prefix=$2; shift 2 ;;
     --dir) [ $# -ge 2 ] || { usage >&2; exit 2; }; dir=$2; shift 2 ;;
     --yes) RB_YES=yes; shift ;;
+    --restart) restart=yes; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
 done
 [ "$RB_YES" = yes ] && [ -z "$given_prefix" ] && rb_die "--yes needs --prefix <name>, so a detected prefix is never used unconfirmed"
+
+# Runs docker compose on the stack as it was started (RB_START_DIR and
+# RB_START_FILES). Its output is hidden: its errors can quote values from .env.
+compose_run() {
+  local f
+  local files=()
+  rb_compose_files
+  for f in "${RB_FILES[@]}"; do
+    files+=(-f "$f")
+  done
+  docker compose -p "$RB_PREFIX" --project-directory "$RB_START_DIR" "${files[@]}" "$@" </dev/null >/dev/null 2>&1
+}
+
+# For --restart: sets `services` to the services to start again, the running
+# ones, and stops the script when it could not start them again. One-off
+# containers (docker compose run) are not started again.
+services=
+restart_check() {
+  local ids
+  services=
+  ids=$(rb_running) || rb_die "could not list the containers of project '$RB_PREFIX'. Nothing was changed."
+  [ -n "$ids" ] || return 0
+  rb_start_info || rb_die "--restart can't tell how to start the stack again: the running containers of project '$RB_PREFIX' don't all name the same compose files. This happens after a switch of modes (another set of -f files), which leaves some containers as they were. Start the stack once with its -f files and 'up -d --force-recreate', or run the backup without --restart. Nothing was changed."
+  compose_run config -q || rb_die "--restart can't start the stack again: Docker Compose can't read the files it was started with.
+To see why, run this in $RB_START_DIR:
+  $(rb_compose_command config -q)
+Nothing was changed."
+  # shellcheck disable=SC2086
+  services=$(docker inspect --format '{{if ne (index .Config.Labels "com.docker.compose.oneoff") "True"}}{{index .Config.Labels "com.docker.compose.service"}}{{end}}' $ids) ||
+    rb_die "could not read the containers of project '$RB_PREFIX'. Nothing was changed."
+  services=$(printf '%s\n' "$services" | grep -v '^$' | sort -u | tr '\n' ' ')
+  services=${services% }
+}
+
+# The EXIT trap while the stack is stopped, so it is started again whether the
+# backup worked, failed or was interrupted. Keeps the script's exit status.
+stopping=
+start_again() {
+  local status=$? ids
+  trap - EXIT
+  # A signal can arrive while a step's output is redirected into an archive.
+  exec >&3 2>&4
+  # Ctrl-C now ends only a start that hangs, and the message below still comes.
+  trap : INT TERM HUP
+  if [ -n "$stopping" ]; then
+    # Interrupted while stopping: Docker may still be stopping containers, and a
+    # start now would be undone. Wait for it.
+    ids=$(rb_running)
+    # shellcheck disable=SC2086
+    [ -z "$ids" ] || docker stop $ids >/dev/null 2>&1
+  fi
+  # shellcheck disable=SC2086
+  if compose_run start $services; then
+    echo "Started again: $services"
+  else
+    {
+      echo "$RB_NAME: the stack could NOT be started again."
+      rb_start_hint
+    } >&2
+    [ "$status" != 0 ] || status=1
+  fi
+  exit "$status"
+}
 
 rb_need_docker
 rb_image
@@ -89,11 +156,30 @@ for v in $found; do
   n=$(rb_count "$v") || rb_die "could not read volume ${RB_PREFIX}_$v"
   rb_volume_list_line "$v" "$n"
 done
-echo "The stack's running containers will be stopped (not removed)."
+[ "$restart" = no ] || restart_check
+if [ -n "$services" ]; then
+  echo "The stack's running containers will be stopped (not removed), and started again after the backup."
+else
+  echo "The stack's running containers will be stopped (not removed)."
+  [ "$restart" = no ] || echo "No service of project '$RB_PREFIX' is running, so there is nothing to start again."
+fi
 rb_confirm "Go on?"
+# Again: the prompt may have waited a long time.
+[ "$restart" = no ] || restart_check
 
 mkdir -p "$abs" && mkdir "$run" || rb_die "could not create $run"
+if [ -n "$services" ]; then
+  stopping=yes
+  exec 3>&1 4>&2
+  trap start_again EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+else
+  rb_start_info || true
+fi
 rb_stop
+stopping=
 
 failed=
 for v in $found; do
@@ -139,7 +225,7 @@ To restore, give each archive with its key:
   scripts/restore.sh --prefix $RB_PREFIX <volume>-$ts.tgz.age <volume>-$ts.key ...
 
 DONE
-rb_start_hint
+[ -n "$services" ] || rb_start_hint
 if [ -n "$failed" ]; then
   echo "$RB_NAME: backup FAILED for:$failed" >&2
   exit 1

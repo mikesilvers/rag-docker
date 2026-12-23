@@ -1,4 +1,4 @@
-"""Atomic settings publication shared by ingest and retrieval saves."""
+"""Atomic settings publication shared by ingest, retrieval and answer saves."""
 from __future__ import annotations
 
 import json

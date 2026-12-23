@@ -19,6 +19,7 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
 | Model server | Ollama `0.3.14` (`ollama/ollama:0.3.14`) | `docker-compose.yml` |
 | LLM (default) | `llama3.1:8b`, for both the build LLM and the answer LLM | `LLM_MODEL` in `docker-compose.yml`; fallback in `api/config.py` and `ollama/models.sh` |
 | Build / answer LLM | empty by default, so both fall back to `LLM_MODEL` | `BUILD_LLM_MODEL`, `ANSWER_LLM_MODEL` in `docker-compose.yml` |
+| Hosted answer model (opt-in, off by default) | `claude-opus-5-5` through the Anthropic API (`anthropic` `2.22.0`) | `ANTHROPIC_MODEL` with `docker-compose.anthropic.yml`; fallback in `api/config.py` |
 | Embedding model | `nomic-embed-text` | `EMBED_MODEL` (api) and `TEXT2VEC_OLLAMA_MODEL` (weaviate) in `docker-compose.yml`; `ollama/models.sh` |
 | In-process chunking model | `all-MiniLM-L6-v2` (semantic chunking only) | `api/services/chunker.py` |
 | Proxy | nginx `1.29-alpine` | `docker-compose.yml` |
@@ -65,6 +66,23 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
   checks the host listener and the server's version and models. Where:
   `docker-compose.external-ollama.yml`, `proxy/ollama-relay.conf.template`,
   `scripts/check-external-ollama.sh`, `api/ollama_check.py`.
+- **Hosted Claude as the answer model:** an overlay makes a Claude model answer questions through the
+  Anthropic API, with the key from a file. **Each question, the passages retrieved for it (with
+  their source file names, in the engineer format), the collection's answer instructions and the
+  names of the exact references shown leave the host.** The references' text is never sent. A collection's saved temperature isn't sent: Claude
+  models refuse one. Embeddings, retrieval, preparation and gold standard pairs stay local. Not streamed, and
+  Anthropic's Citations feature isn't used. It needs outbound HTTPS, so not on an air-gapped machine.
+  Where: `docker-compose.anthropic.yml`, `api/services/anthropic_client.py`, `api/config.py`.
+- **Anonymous questions to one collection:** an overlay sets `RAG_ANONYMOUS_QA=true`; an AI Engineer
+  then opens one collection that every account may use (`PUT /anonymous-qa/settings`, with
+  `confirm_public`), and `POST /anonymous-qa/query` answers it without an account, in the End User
+  format with the collection's saved settings, sources only if the Engineer chose them. Limits per
+  client address and per minute (in memory), per UTC day (on disk; required with hosted Claude) and on
+  questions running at once, each `429` with `Retry-After`. Cross-site browser requests are refused;
+  questions, answers and addresses aren't audited, logged or stored, and the proxy's access log is off
+  for the route. Restricting or deleting the collection closes it. Office network only.
+  Where: `docker-compose.anonymous-qa.yml`, `api/routers/anonymous_qa.py`, `api/services/anonymous_qa.py`,
+  `proxy/locations.conf`.
 
 ## Architecture and components
 
@@ -88,11 +106,14 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
 - **Upload and ingest:** `POST /api/ingest/upload` (multipart) starts a job (`202`); progress and a
   time estimate from `GET /api/ingest/job/{job_id}`; the caller's jobs from `GET /api/ingest/jobs`.
   Where: `api/routers/ingest.py`, `api/services/ingest_pipeline.py`, `api/services/ingest_estimate.py`.
-- **File types:** `.pdf`, `.docx`, `.txt`, `.md`, `.csv`, `.json`, `.jsonl`, plus `.jsonl.gz`, and
+- **File types:** `.pdf`, `.docx`, `.txt`, `.md`, `.csv`, `.json`, `.jsonl`, `.srt`, `.vtt`, plus `.jsonl.gz`, and
   ZIP archives of these (a `.json.gz` only inside a ZIP). Other files are listed as skipped.
   Parsing uses Unstructured (`partition_pdf`, `partition_docx`, `partition_text`, `partition_md`,
-  `partition_csv`); JSON and JSONL use the project's own readers.
-  Where: `api/services/ingest_pipeline.py` (`SUPPORTED_EXTENSIONS`).
+  `partition_csv`); JSON, JSONL and subtitles use the project's own readers.
+  Where: `api/services/ingest_pipeline.py` (`SUPPORTED_EXTENSIONS`), `api/services/subtitles.py`.
+- **Web addresses and dates:** a `rag-metadata.json` uploaded with the documents gives them their
+  public URL and date for citations. Ingest adds the date of each document's latest upload, which
+  re-chunks, backups and packages keep. Where: `api/services/origins.py`.
 - **Scanned PDFs:** an image-only PDF is read by OCR (Tesseract and Poppler are in the API image;
   `partition_pdf` runs with Unstructured's default strategy). Where: `api/Dockerfile`,
   `api/services/ingest_pipeline.py`; tested by `scripts/tests/test_scanned_pdf_ocr.py`.
@@ -157,14 +178,29 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
   rewritten query (`hnsw` and `flat` run a vector search with an Ollama embedding, `hybrid` runs
   Weaviate's hybrid search, `semantic` runs `near_text`); the answer LLM then answers the original
   question from the numbered chunks only. The `engineer` format adds source file and chunk number
-  to the context and asks for a confidence level. Where: `api/services/rag_pipeline.py`.
+  to the context and asks for technical detail. Where: `api/services/rag_pipeline.py`.
 - **Citations:** source file, chunk index, a score (higher is better in every mode) and the first
-  200 characters of the chunk. Where: `api/services/rag_pipeline.py`, `api/services/weaviate_client.py`.
+  200 characters of the chunk. When known, also the document's date (or else the date it was
+  added), the PDF page or the subtitle times, and a link that opens there. Where: `api/services/rag_pipeline.py`,
+  `api/services/weaviate_client.py`, `api/services/positions.py`, `api/services/origins.py`.
 - **Saved retrieval settings per collection:** `GET /api/retrieval/config/{collection}`,
   `POST /api/retrieval/config`. Where: `api/routers/retrieval_config.py`,
   `api/services/retrieval_config.py`.
+- **Saved answer settings per collection:** rules, scope, set replies, hand-off topics and a
+  temperature for that collection's answers, added to the built-in prompt:
+  `GET /api/answer/config/{collection}`, `POST /api/answer/config` (Developer and above; no page in
+  the UI). Saved settings that can't be used refuse the question with `409 ANSWER_SETTINGS_INVALID`.
+  Where: `api/routers/answer_config.py`, `api/services/answer_config.py`, `api/services/rag_pipeline.py`.
+- **Exact references, opt-in:** a collection can name a reference source, a JSON file in
+  `references/`. The text of a reference in a question ("Rivers 4:8", "Example Code § 12-301") is
+  then put in front of the answer by code, word for word, with the source's name; an unknown or
+  ambiguous one gets a "not found" reply and no model call. No text comes with rag-docker, and the
+  operator is responsible for the right to show it. Where: `docker-compose.references.yml`,
+  `api/services/reference_source.py`, `api/services/reference_lookup.py`, `api/services/rag_pipeline.py`.
 - **Errors:** an Ollama or Weaviate failure during a query is `503 SERVICE_UNAVAILABLE` naming the
-  service; the cause is logged, not sent. Where: `api/routers/query.py`.
+  service; the cause is logged, not sent. With hosted Claude, its other failures (rate limit, refused
+  key, billing, unknown model, declined or cut-off answer) are `ANSWER_MODEL_ERROR` with a `reason`,
+  and the local model never answers instead. Where: `api/routers/query.py`.
 
 ## Models
 
@@ -247,14 +283,17 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
 
 ## Backup and restore
 
-- **Encrypted volume backup:** `scripts/backup.sh [--prefix <name>] [--dir <folder>] [--yes]` stops
-  the stack's containers (never removes them) and writes `<volume>-<timestamp>.tgz.age` plus its
-  `.key` for `weaviate_data`, `ingest_uploads`, `rag_sources`, `rag_preparation`, `auth_data` and
-  `lan_certs`; each archive is decrypted and listed once to check it. `ollama_models` isn't backed
-  up. Where: `scripts/backup.sh`, `scripts/backup-common.sh`.
+- **Encrypted volume backup:** `scripts/backup.sh [--prefix <name>] [--dir <folder>] [--yes]
+  [--restart]` stops the stack's containers (never removes them) and writes
+  `<volume>-<timestamp>.tgz.age` plus its `.key` for `weaviate_data`, `ingest_uploads`,
+  `rag_sources`, `rag_preparation`, `auth_data` and `lan_certs`; each archive is decrypted and
+  listed once to check it. `ollama_models` isn't backed up. Without `--prefix`, the project is the
+  one Docker Compose names in the checkout. `--restart` starts the stopped services again
+  afterwards; without it, the script prints the command to start the stack with the files it was
+  started with. Where: `scripts/backup.sh`, `scripts/backup-common.sh`.
 - **Restore:** `scripts/restore.sh [--prefix <name>] [--yes] <archive> <key> ...` checks every
-  archive with its key before stopping anything, extracts each into the volume and swaps it in.
-  Where: `scripts/restore.sh`.
+  archive with its key before stopping anything, extracts each into the volume and swaps it in. It
+  finds the project and prints the start command as the backup does. Where: `scripts/restore.sh`.
 
 ## Export and import
 
@@ -338,7 +377,7 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
 ### Platforms and hardware
 
 - **Documented for Docker Desktop on macOS (Apple Silicon).** CI runs the verify suites on x86-64
-  Linux, but Windows and x86 Linux aren't supported deployment targets yet
+  Linux, but Windows, Intel Macs and x86 Linux aren't supported deployment targets yet
   ([#37](https://github.com/mikesilvers/rag-docker/issues/37)).
   The offline bundle holds the images of the machine that built it; nothing checks that the target
   has the same CPU architecture.

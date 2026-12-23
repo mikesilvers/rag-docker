@@ -5,7 +5,7 @@
 // failure labels are checked by transfer_page.js (#382) and not repeated here.
 const assert = require('node:assert/strict');
 const S = require('./stub');
-const { json, apiError, html, hold, callsTo, waitFor, waitText, press, fill, fillNth, buttonState, waitPath } = S;
+const { json, apiError, html, hold, callsTo, waitCalls, waitFor, waitText, press, fill, fillNth, buttonState, waitPath } = S;
 
 const A = 'VfyUiA', B = 'VfyUiB';
 const DOT = '\u00b7', DASH = '\u2014', ELLIPSIS = '\u2026', ARROW = '\u2192';
@@ -119,15 +119,16 @@ function goldCases() {
       let dialogs = 0;
       s.page.on('dialog', d => { dialogs++; assert.match(d.message(), /Start a new session\?/); });
       confirmAnswer = false;
+      // press returns once the dialog is answered and the click handler is done.
       await press(s.page, 'Generate Pairs');
-      await waitFor(s.page, () => true, 'a tick');
-      await new Promise(r => setTimeout(r, 300));
       assert.equal(dialogs, 1);
       assert.equal(callsTo(s, 'POST', '/api/goldstandard/generate').length, 0);
       confirmAnswer = true;
+      const lists = callsTo(s, 'GET', '/api/goldstandard/sessions').length;
       await press(s.page, 'Generate Pairs');
-      await waitFor(s.page, () => true, 'a tick');
-      await new Promise(r => setTimeout(r, 300));
+      await waitCalls(s, 'POST', '/api/goldstandard/generate');
+      // The page reads the session list again once the POST is answered.
+      await waitCalls(s, 'GET', '/api/goldstandard/sessions', lists + 1);
       assert.equal(dialogs, 2);
       assert.equal(callsTo(s, 'POST', '/api/goldstandard/generate').length, 1);
     } },
@@ -190,6 +191,10 @@ function goldCases() {
       await loadSession(s.page);
       assert.equal((await buttonState(s.page, 'Export Approved')).disabled, true);
     } },
+    { name: 'Export Approved is enabled when the only reviewed pair is edited', open: review({}, [pair('p1', 'pending'), pair('p3', 'edited')]), async run(s) {
+      await loadSession(s.page);
+      assert.equal((await buttonState(s.page, 'Export Approved')).disabled, false);
+    } },
     { name: 'Export Approved is enabled when a pair is approved', open: review(), async run(s) {
       await loadSession(s.page);
       assert.equal((await buttonState(s.page, 'Export Approved')).disabled, false);
@@ -211,15 +216,16 @@ function transferCases() {
   const xfer = (routes = {}) => ({ role: 'developer', path: '/transfer', fastPolls: true, routes: common(routes) });
   const pkgs = { 'GET /api/packages': json(200, { packages: PACKAGES }) };
   return [
-    { name: 'Export lists each collection with its chunk count, selects the first and looks up the fidelity of a newly chosen one', open: xfer(), async run(s) {
+    { name: 'Export lists each collection with its chunk count, selects the first and looks up the fidelity of a newly chosen one', open: xfer({
+        // A different fidelity for each, so the text shows whose answer arrived.
+        'GET /api/tune/*': call => { const name = call.path.split('/').pop(); return json(200, tune(name, name === B ? 'metadata-only' : 'with-sources')); } }), async run(s) {
       await waitSelected(s.page, 0);
       assert.deepEqual(await optionTexts(s.page, 0), [`${A} (12 chunks)`, `${B} (0 chunks)`]);
       assert.equal(await s.page.evaluate(() => document.querySelector('select').value), A);
-      await waitFor(s.page, () => true, 'a tick');
+      await waitText(s.page, 'Fidelity: with-sources');
       assert.equal(callsTo(s, 'GET', '/api/tune/' + A).length, 1);
       await fillNth(s.page, 'select', 0, B);
-      await waitFor(s.page, () => true, 'a tick');
-      await new Promise(r => setTimeout(r, 200));
+      await waitText(s.page, 'Fidelity: metadata-only');
       assert.equal(callsTo(s, 'GET', '/api/tune/' + B).length, 1);
     } },
     (() => {
@@ -243,9 +249,7 @@ function transferCases() {
       await waitText(s.page, 'Done.');
       await s.page.click('input[type=checkbox]');
       await press(s.page, 'Export');
-      await waitFor(s.page, () => true, 'a tick');
-      await waitFor(s.page, () => window.__forms !== undefined, 'page');
-      await new Promise(r => setTimeout(r, 300));
+      await waitCalls(s, 'POST', '/api/export', 2);
       const posts = callsTo(s, 'POST', '/api/export');
       assert.deepEqual(posts.map(c => c.body), [{ collection: A, include_models: false, encryption: 'key' }, { collection: A, include_models: true, encryption: 'key' }]);
     } },
@@ -373,6 +377,24 @@ function healthCases() {
   ];
 }
 
+// -- The shared stub ---------------------------------------------------------
+// runCases must fail a case whose route throws or gives no answer, and say why.
+function stubFailureCase(browser, base) {
+  const help = route => ({ role: 'developer', path: '/help/transfer', routes: common(route ? { 'GET /api/help/transfer': route } : {}) });
+  const shown = s => waitText(s.page, 'Could not load the help content');
+  return { name: 'A route that throws or gives no answer fails its case and names the reason', open: help(), async run() {
+    const seen = [];
+    await S.runCases(browser, base, { section() {}, check: (name, ok, detail = '') => seen.push({ name, ok, detail }) }, '', [
+      { name: 'throws', open: help(() => { throw new Error('Synthetic stub error.'); }), run: shown },
+      { name: 'no answer', open: help(() => undefined), async run(s) { await shown(s); throw new Error('Synthetic case error.'); } },
+    ]);
+    assert.deepEqual(seen, [
+      { name: 'throws', ok: false, detail: 'failed stubs: GET /api/help/transfer: Synthetic stub error.; the case passed otherwise' },
+      { name: 'no answer', ok: false, detail: 'failed stubs: GET /api/help/transfer: the route gave no answer; Synthetic case error.' },
+    ]);
+  } };
+}
+
 async function runUiPageTests(browser, base, reporter) {
   const run = (section, cases) => S.runCases(browser, base, reporter, section, cases);
   await run('Gold Standard generate and review actions (#400)', goldCases());
@@ -380,6 +402,7 @@ async function runUiPageTests(browser, base, reporter) {
   await run('Transfer package list and import (#400)', packageCases());
   await run('Help page error state and cross-links (#400)', helpCases());
   await run('Health latency stat row, chart and empty state (#400)', healthCases());
+  await run('The shared stub reports a route that fails (#462)', [stubFailureCase(browser, base)]);
 }
 
 module.exports = { runUiPageTests };

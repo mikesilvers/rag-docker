@@ -61,3 +61,8 @@ opentelemetry-exporter-otlp-proto-http==1.45.2
 # the lock as a transitive dependency; listed here because the API now imports
 # it directly. Pinned at the locked version, so the lock does not move.
 cryptography==50.0.1
+
+# The official client for the optional hosted answer model (#1105), imported only
+# with ANSWER_LLM_PROVIDER=anthropic. Pinned, because the lock adds it and two
+# packages of its own: docstring_parser and jiter.
+anthropic==2.22.0

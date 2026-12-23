@@ -32,8 +32,13 @@ curl -s -m 600 -X POST "$API/ingest/upload" -F "collection=$C" -F "strategy=fixe
 job=$(python3 -c "import json;print(json.load(open('/tmp/vfy_q.json'))['job_id'])")
 wait_for_job "/ingest/job/$job" 900 >/dev/null
 
-ask() {  # ask <mode> <format> <citations> -> writes /tmp/vfy_ans.json
-  api_post "/query" "{\"question\":\"who approves overtime?\",\"collection\":\"$C\",\"retrieval_mode\":\"$1\",\"top_k\":3,\"alpha\":0.5,\"include_citations\":$3,\"response_format\":\"$2\"}" > /tmp/vfy_ans.json
+ask() {  # ask <mode> <format> <citations> -> writes /tmp/vfy_ans.json, and its HTTP status to /tmp/vfy_ans.code
+  # curl -o leaves an old file in place when a request fails, so no old answer
+  # or status is read after one (#595).
+  _rag_require_lock_owner
+  rm -f /tmp/vfy_ans.json /tmp/vfy_ans.code
+  curl -s -m 600 -o /tmp/vfy_ans.json -w '%{http_code}' -X POST "$API/query" -H 'Content-Type: application/json' \
+    -d "{\"question\":\"who approves overtime?\",\"collection\":\"$C\",\"retrieval_mode\":\"$1\",\"top_k\":3,\"alpha\":0.5,\"include_citations\":$3,\"response_format\":\"$2\"}" > /tmp/vfy_ans.code
 }
 
 if [ "$SKIP_SLOW" = "1" ]; then
@@ -95,7 +100,8 @@ done
 # varies answer to answer, so a single pair is noise. Compare the median length
 # across trials: one long answer can swing a mean over a few trials. A pair with
 # a failed query is dropped, never counted as a short answer, and more than half
-# of the trials must answer (#567).
+# of the trials must answer (#567). The default is 9 pairs: with 3, the check
+# still flipped when the two medians were close (#1188).
 answer_length() {  # answer_length <curl exit> -> the last answer's length, or "error: <why>"
   python3 - "$1" <<'ENDPY'
 import json, sys
@@ -103,6 +109,10 @@ try:
     raw = open("/tmp/vfy_ans.json", "rb").read()
 except OSError:
     raw = b""
+try:
+    code = open("/tmp/vfy_ans.code").read().strip() or "none"
+except OSError:
+    code = "none"
 body = " ".join(raw.decode("utf-8", "replace").split())[:150]
 try:
     answer = json.loads(raw).get("answer")
@@ -110,11 +120,13 @@ except (ValueError, AttributeError):
     answer = None
 if isinstance(answer, str) and answer.strip():
     print(len(answer))
+elif body:
+    print("error: HTTP %s: %s" % (code, body))
 else:
-    print("error: " + (body or "no response (curl exit %s)" % sys.argv[1]))
+    print("error: no response (curl exit %s, HTTP %s)" % (sys.argv[1], code))
 ENDPY
 }
-trials="${RAG_FORMAT_TRIALS:-3}"
+trials="${RAG_FORMAT_TRIALS:-9}"
 eu_lens=""; en_lens=""; eu_wins=0; answered=0; failures=""
 for trial in $(seq 1 "$trials"); do
   ask flat end_user false;  eu=$(answer_length $?)

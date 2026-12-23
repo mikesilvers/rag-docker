@@ -18,6 +18,7 @@ from pathlib import Path
 from auth import access
 from auth import store as auth_store
 from config import settings
+from services import answer_config
 from services import sources
 from services.folder_sync import sync_folder as _sync_dir  # shared helper (#488)
 
@@ -56,6 +57,9 @@ def begin(target: str, operation: str, client) -> dict:
     staging = f"{target}{marker}{token}"
     if telemetry.call("weaviate.exists", client.collections.exists, staging):
         raise RuntimeError(f"Recovery name '{staging}' is already in use")
+    # Answer settings that can't be used stop a rebuild here, before anything
+    # is written (#1106). An import's copy gets its package's instead.
+    answers = answer_config.load(target) if operation == "tune" else None
     record = dict(version=1, operation_id=token, operation=operation,
                   target=target, staging=staging, state="scratch")
     _write(record)  # Ownership is persisted before collection creation.
@@ -66,7 +70,34 @@ def begin(target: str, operation: str, client) -> dict:
     # them never change this state, but while any of them has a state a caller
     # other than an Engineer needs every one (access.scope, #788, #792).
     auth_store.copy_collection_access(target, staging, access.scope(target)[1:])
+    # The copy can be queried by its own name, so it answers by the same rules,
+    # also from before it exists (#1106).
+    if answers is not None:
+        answer_config.save({**answers, "collection": staging})
     return record
+
+
+def _retain_answers(record: dict, metadata: Path, package: Path | None) -> None:
+    """The answer settings (#1106) beside the other two kinds: a snapshot, and the
+    copy's own, read again so a save made while it was built isn't lost. Always
+    validated and never rebound from a file that can't be used. Both writes are
+    flushed."""
+    staging = record["staging"]
+    if package is None:
+        # By the collection's own name: a rebuild asked for under its other
+        # spelling has the same settings.
+        answers = answer_config.load(record["target"])
+    else:
+        origin = package / "answer_config.json"
+        if origin.is_symlink():
+            raise ValueError("Recovery source 'answer_config.json' is a link")
+        answers = (answer_config.validate(json.loads(origin.read_text(encoding="utf-8")), staging)
+                   if origin.is_file() else None)
+    if answers is None:
+        answer_config.delete(staging)
+        return
+    atomic_json(metadata / "answer_config.json", answers)
+    answer_config.save({**answers, "collection": staging})
 
 
 def _copy(source: Path, destination: Path, root: Path) -> None:
@@ -104,6 +135,7 @@ def retain(record: dict, *, package: Path | None = None, source_collection: str 
             out = upload / f"{kind}_configs" / f"{staging}.json"
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(json.dumps(config, indent=2, sort_keys=True))
+    _retain_answers(record, metadata, package)
     if package:
         _copy(package / "goldstandard", metadata / "goldstandard", package)
         _copy(package / "collection.json", metadata / "collection.json", package)
@@ -221,6 +253,7 @@ def discard(record: dict, client) -> None:
         raise OSError(f"Could not remove recovery sources for {name}")
     for kind in ("ingest", "retrieval"):
         (Path(settings.upload_dir) / f"{kind}_configs" / f"{name}.json").unlink(missing_ok=True)
+    answer_config.delete(name)                       # #1106
     metadata = _root() / record["operation_id"]
     if metadata.exists():
         shutil.rmtree(metadata)

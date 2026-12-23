@@ -13,6 +13,8 @@ from weaviate.classes.query import MetadataQuery, Filter
 from services import collection_writes, collection_recovery
 from config import settings
 from models.schemas import CreateCollectionRequest, StoredCollectionRequest
+from services import answer_config
+from services import anonymous_qa
 from services import ingest_config
 from services import retrieval_config
 from services import sources
@@ -29,7 +31,7 @@ DISTANCE_MAP = {
     "l2-squared": VectorDistances.L2_SQUARED,
 }
 
-COLLECTION_PROPERTIES = [
+STANDARD_PROPERTIES = [
     Property(name="content", data_type=DataType.TEXT, index_searchable=True, index_filterable=True),
     Property(name="source_file", data_type=DataType.TEXT, index_searchable=False, index_filterable=True),
     Property(name="source_type", data_type=DataType.TEXT, index_searchable=False, index_filterable=True),
@@ -39,6 +41,28 @@ COLLECTION_PROPERTIES = [
     Property(name="chunk_overlap", data_type=DataType.INT, index_filterable=True),
     Property(name="created_at", data_type=DataType.DATE, index_filterable=True),
 ]
+
+# Where a passage comes from, for its citation (#1108). Optional: a value that
+# isn't known is left out. Kept out of embeddings, keyword search and filters.
+CITATION_PROPERTIES = [
+    Property(name="source_url", data_type=DataType.TEXT, index_searchable=False,
+             index_filterable=False, skip_vectorization=True),
+    # Text, because it can be a year, a year and month, or a full date.
+    Property(name="source_date", data_type=DataType.TEXT, index_searchable=False,
+             index_filterable=False, skip_vectorization=True),
+    # The document's latest upload, as origins.added writes it. created_at can't
+    # say it: a re-chunk resets that.
+    Property(name="added_at", data_type=DataType.TEXT, index_searchable=False,
+             index_filterable=False, skip_vectorization=True),
+    Property(name="page", data_type=DataType.INT, index_filterable=False, skip_vectorization=True),
+    Property(name="start_seconds", data_type=DataType.NUMBER, index_filterable=False,
+             skip_vectorization=True),
+    Property(name="end_seconds", data_type=DataType.NUMBER, index_filterable=False,
+             skip_vectorization=True),
+]
+CITATION_FIELDS = tuple(p.name for p in CITATION_PROPERTIES)
+
+COLLECTION_PROPERTIES = STANDARD_PROPERTIES + CITATION_PROPERTIES
 
 
 def get_client() -> weaviate.WeaviateClient:
@@ -160,6 +184,18 @@ def _delete_collection_sync(name: str) -> int:
     canonical_name = telemetry.call("weaviate.config", coll.config.get).name
     count = telemetry.call("weaviate.aggregate", coll.aggregate.over_all, total_count=True).total_count
     telemetry.call("weaviate.delete", client.collections.delete, canonical_name)
+    # First, so a new collection of this name is as unlikely as can be to lose
+    # its own answer settings (#1106). One that stays is cleared by the next
+    # create or import of the name, so the rest of the delete goes on.
+    try:
+        answer_config.delete(canonical_name)
+    except (OSError, answer_config.InvalidAnswerSettings):
+        log.exception("Could not remove the answer settings of deleted collection %r", canonical_name)
+    # A deleted collection is no longer open to anonymous questions (#1109).
+    try:
+        anonymous_qa.forget(canonical_name)
+    except OSError:
+        log.exception("Could not remove the anonymous Q&A setting of deleted collection %r", canonical_name)
     collection_recovery.retire_deleted(canonical_name, client)
     # Retained originals must go with the collection. The sources volume is
     # surfaced nowhere in the UI, so a leak here would be invisible.
@@ -339,9 +375,12 @@ def _validate_reindex_vectorizer_sync(name: str) -> None:
     # Property names/types and skip/name flags also determine provider input.
     # Refuse unknown module options and custom properties instead of copying
     # old vectors into the fixed schema with different future insert rules.
+    # A collection from before the citation properties may lack them (#1108).
     expected_properties = {p.name: p._to_dict() for p in COLLECTION_PROPERTIES}
     properties = list(getattr(cfg, "properties", None) or [])
-    compatible = compatible and len(properties) == len(expected_properties) and {p.name for p in properties} == set(expected_properties)
+    names = {p.name for p in properties}
+    compatible = (compatible and len(properties) == len(names)
+                  and {p.name for p in STANDARD_PROPERTIES} <= names <= set(expected_properties))
     for prop in properties:
         expected = expected_properties.get(prop.name)
         rules = getattr(prop, "vectorizer_config", None)
@@ -359,6 +398,38 @@ def _validate_reindex_vectorizer_sync(name: str) -> None:
                          "re-embed with the configured model first")
 
 
+def _add_citation_properties(coll) -> list[str]:
+    """Add the citation properties a standard collection lacks (#1108), and return
+    their names. Only the schema changes: no object is written or re-embedded. A
+    collection without all the standard properties isn't ours and is left alone."""
+    cfg = telemetry.call("weaviate.config", coll.config.get)
+    present = {p.name for p in getattr(cfg, "properties", None) or []}
+    if not {p.name for p in STANDARD_PROPERTIES} <= present:
+        return []
+    missing = [p for p in CITATION_PROPERTIES if p.name not in present]
+    for prop in missing:
+        telemetry.call("weaviate.config", coll.config.add_property, prop)
+    return [p.name for p in missing]
+
+
+@collection_writes.serialized("name")
+def _upgrade_collection_sync(name: str) -> list[str]:
+    return _add_citation_properties(get_client().collections.get(name))
+
+
+def upgrade_collections() -> list[str]:
+    """Give every existing collection the citation properties (#1108); the names
+    of those changed. One that fails is logged and gets them when a passage that
+    needs them is stored."""
+    upgraded = []
+    for name in sorted(telemetry.call("weaviate.list", get_client().collections.list_all, simple=True)):
+        try:
+            if _upgrade_collection_sync(name):
+                upgraded.append(name)
+        except Exception:                                 # noqa: BLE001
+            log.exception("Could not add the citation properties to collection %r", name)
+    return upgraded
+
 
 # Just after a collection is created under a name that was dropped moments
 # earlier, Weaviate can reject writes until the new index is loaded.
@@ -372,6 +443,9 @@ _INSERT_RETRY_DELAY = 1.0
 def _insert_chunks_sync(collection_name: str, chunks: list[dict]) -> None:
     client = get_client()
     coll = client.collections.get(collection_name)
+    if any(chunk.get(field) is not None for chunk in chunks for field in CITATION_FIELDS):
+        # Added here too in case the startup upgrade didn't reach this one (#1108).
+        _add_citation_properties(coll)
     for attempt in range(1, _INSERT_ATTEMPTS + 1):
         try:
             # The writer verifies persisted records and removes only UUIDs
@@ -595,6 +669,22 @@ def _distance_to_score(coll):
     return to_score
 
 
+def _retrieved(obj, score: float | None) -> dict:
+    """A query result as the answer uses it. The queries name no properties, so
+    one on a collection that lacks the citation properties still works (#1108)."""
+    found = obj.properties
+    row = {
+        "content": found.get("content", ""),
+        "source_file": found.get("source_file", ""),
+        "chunk_index": found.get("chunk_index", 0),
+        "score": score,
+    }
+    for name in ("source_type", *CITATION_FIELDS):
+        if found.get(name) is not None:
+            row[name] = found[name]
+    return row
+
+
 def _near_vector_query_sync(
     collection_name: str, vector: list[float], top_k: int
 ) -> list[dict]:
@@ -605,16 +695,10 @@ def _near_vector_query_sync(
         near_vector=vector,
         limit=top_k,
         return_metadata=MetadataQuery(distance=True),
-        return_properties=["content", "source_file", "chunk_index"],
     )
     rows = []
     for obj in result.objects:
-        rows.append({
-            "content": obj.properties.get("content", ""),
-            "source_file": obj.properties.get("source_file", ""),
-            "chunk_index": obj.properties.get("chunk_index", 0),
-            "score": to_score(obj.metadata.distance),
-        })
+        rows.append(_retrieved(obj, to_score(obj.metadata.distance)))
     return rows
 
 
@@ -634,16 +718,10 @@ def _near_text_query_sync(
         query=query,
         limit=top_k,
         return_metadata=MetadataQuery(distance=True),
-        return_properties=["content", "source_file", "chunk_index"],
     )
     rows = []
     for obj in result.objects:
-        rows.append({
-            "content": obj.properties.get("content", ""),
-            "source_file": obj.properties.get("source_file", ""),
-            "chunk_index": obj.properties.get("chunk_index", 0),
-            "score": to_score(obj.metadata.distance),
-        })
+        rows.append(_retrieved(obj, to_score(obj.metadata.distance)))
     return rows
 
 
@@ -663,17 +741,11 @@ def _hybrid_query_sync(
         alpha=alpha,
         limit=top_k,
         return_metadata=MetadataQuery(score=True),
-        return_properties=["content", "source_file", "chunk_index"],
     )
     rows = []
     for obj in result.objects:
-        rows.append({
-            "content": obj.properties.get("content", ""),
-            "source_file": obj.properties.get("source_file", ""),
-            "chunk_index": obj.properties.get("chunk_index", 0),
-            # Weaviate's fusion score, higher is better; missing reads as None (#376).
-            "score": obj.metadata.score,
-        })
+        # Weaviate's fusion score, higher is better; missing reads as None (#376).
+        rows.append(_retrieved(obj, obj.metadata.score))
     return rows
 
 

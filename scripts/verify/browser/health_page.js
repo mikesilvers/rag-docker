@@ -185,6 +185,15 @@ async function runHealthPageTests(browser, base, reporter) {
       const t = await text(page);
       assert.ok(t.includes('44ms') && t.includes('22ms'), t.slice(0, 300));
     }],
+    ['a hosted answer model (#1105) is named, and shown as not checked', async page => {
+      const body = healthBody('ok', { status: 'ok', model: 'phi3.5' });
+      body.services.ollama.llm = { status: 'ok', latency_ms: null, model: 'claude-opus-5-5', provider: 'anthropic' };
+      await load(page, 1, { status: 200, body }, { body: metricsBody(1) });
+      assert.deepEqual(await labels(page), ['Weaviate', 'Answer LLM (claude-opus-5-5)', 'Build LLM (phi3.5)', 'Embed (nomic-embed-text)']);
+      const t = await text(page);
+      assert.ok(t.includes('Hosted (Anthropic API), not checked'), t.slice(0, 300));
+      assert.ok(!t.includes('nullms') && t.includes('44ms'), t.slice(0, 300));
+    }],
     ['a missing build model (503) shows only the build card red', async page => {
       await load(page, 1, { status: 503, body: healthBody('ok', { status: 'error', model: 'qwen2.5:0.5b' }) }, { body: metricsBody(1) });
       assert.equal(healthAlert(await text(page)), '');

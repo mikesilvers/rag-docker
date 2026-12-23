@@ -16,7 +16,7 @@ loads. Only a process that runs the API lifespan binds its stores.
 
 **When a change reaches the disk.** A record changed through its own methods is
 written at once when its `status` changes, and at once whenever its status is
-already terminal (import names its recovery copy after `finish`). Other changes
+already terminal. Other changes
 (progress counters, which export and import update every few hundred chunks) are
 written at most once a second per job, and never later than about a second
 after they were made. Changes made in place to a nested list or dict

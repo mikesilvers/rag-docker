@@ -6,8 +6,11 @@ instructions, thousands of characters, or a timeout (#119). Every LLM check
 then fails for reasons that have nothing to do with the code under test.
 
 This asks one question with a known answer and judges only the shape of the
-reply. Exit 0: sensible. Exit 1: degraded. Exit 2: Ollama didn't answer.
+reply: not empty, short, mostly ASCII, no prompt-template fragments, at most a
+few lines, and the word "manager" in it. Exit 0: sensible. Exit 1: degraded.
+Exit 2: Ollama didn't answer.
 """
+import re
 import sys
 
 import httpx
@@ -18,6 +21,12 @@ QUESTION = ("Policy: department managers approve overtime. "
             "Question: who approves overtime? Answer in one sentence.")
 TIMEOUT_S = 120
 MAX_CHARS = 600
+MAX_LINES = 3
+# Pieces of a prompt template that a degraded runner echoes (#119: "### Instruction",
+# "# Solution"), or a special token such as <|end|>. Any other "#" heading is
+# ordinary Markdown (#1100).
+TEMPLATE = re.compile(r"^\s*#+\s*(Instruction|Solution|Response|Input)\b|<\|[^|\n]*\|>", re.M)
+KEYWORD = re.compile(r"\bmanagers?\b", re.I)
 
 try:
     resp = httpx.post(
@@ -40,7 +49,12 @@ if len(answer) > MAX_CHARS:
     problems.append(f"{len(answer)} characters for a one-sentence question")
 if answer and printable / len(answer) < 0.9:
     problems.append("mostly non-ASCII text")
-if "manager" not in answer.lower():
+if TEMPLATE.search(answer):
+    problems.append("prompt template fragments")
+lines = [line for line in answer.splitlines() if line.strip()]
+if len(lines) > MAX_LINES:
+    problems.append(f"{len(lines)} lines for a one-sentence question")
+if not KEYWORD.search(answer):
     problems.append("doesn't mention managers")
 
 if problems:

@@ -3,7 +3,7 @@ const EXPLANATIONS: Record<string, string> = {
   overlap: 'Like Fixed Size, but each piece shares some text with the next one. This helps the system find answers that fall near a boundary. A good general-purpose choice.',
   language: 'Splits at natural sentence and paragraph breaks before falling back to character count. Keeps sentences intact. Recommended for most narrative documents.',
   context_aware: "Uses the document's own structure — headings, paragraphs, tables — to define boundaries. Best for structured reports, policies, or manuals with clear section headings.",
-  semantic: 'Groups sentences that are about the same topic together, regardless of their position. Produces the most meaningful chunks but is the slowest option. Best for long, dense documents.',
+  semantic: 'Groups consecutive sentences that are about the same topic, starting a new piece where the topic changes. Produces the most meaningful chunks but is the slowest option. Best for long, dense documents.',
 }
 
 export default function StrategyExplainer({ strategy }: { strategy: string }) {

@@ -107,7 +107,7 @@ def write(src, kind, out):
         elif kind == "badmanifest":
             (root / "manifest.json").write_text("{not json")
         elif kind == "newformat":
-            edit_manifest(root, lambda m: m.update(package_format=m["package_format"] + 1))
+            edit_manifest(root, lambda m: m.update(package_format=99))
         elif kind == "badname":
             edit_manifest(root, lambda m: m["collection"].update(name="1bad-name"))
         elif kind == "countup":

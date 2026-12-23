@@ -44,8 +44,13 @@ const selected = (page, i) => page.evaluate(n => document.querySelectorAll('sele
 const modalOpen = page => page.evaluate(() => !!document.querySelector('.fixed.inset-0'));
 const waitSelected = (page, i, why) => waitFor(page, n => !!document.querySelectorAll('select')[n]?.value, why || 'the collection select to be filled', i);
 
+// The folders tempFiles made. They go after each section, not after uploadFile:
+// the browser reads a file only when its form is sent.
+const tempDirs = [];
+const removeTempDirs = () => tempDirs.splice(0).forEach(d => fs.rmSync(d, { recursive: true, force: true }));
 function tempFiles(names) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfyui-'));
+  tempDirs.push(dir);
   return names.map(n => { const f = path.join(dir, n); fs.writeFileSync(f, 'inert test file\n'); return f; });
 }
 async function queueFiles(page, names) {
@@ -1226,6 +1231,36 @@ function qaCases() {
       const panel = await s.page.evaluate(() => [...document.querySelectorAll('h3')].find(h => h.textContent.trim() === 'Sources')?.parentElement.innerText.replace(/\s+/g, ' '));
       for (const want of ['alpha.txt', `chunk 2 ${DOT} score 0.123`, 'First excerpt.', 'beta.txt', `chunk 0 ${DOT} score n/a`, 'Second excerpt.']) assert.ok(panel.includes(want), `${want} in ${panel}`);
     } },
+    // #1108: a citation's date (or "added on"), page or times, transcript label and link.
+    { name: 'The Sources panel shows a citation\'s date or added date, page or times, transcript label and link, and nothing more for a plain one', open: qaOpen('engineer', { 'POST /api/query': json(200, queryReply({ citations: [
+      { source_file: 'talk.vtt', chunk_index: 1, score: 0.5, excerpt: 'Talk excerpt.', start_seconds: 3725.9, end_seconds: 3790, link: 'https://youtu.be/x?t=3725', transcript: true },
+      { source_file: 'report.pdf', chunk_index: 0, score: 0.4, excerpt: 'Report excerpt.', source_date: '2020-05', page: 7, link: 'https://example.org/report.pdf#page=7' },
+      { source_file: 'notes.txt', chunk_index: 3, score: 0.3, excerpt: 'Notes excerpt.', added_at: '2026-12-17T10:00:00Z' },
+      { source_file: 'plain.txt', chunk_index: 4, score: 0.2, excerpt: 'Plain excerpt.' },
+    ] })) }), async run(s) {
+      await waitSelected(s.page, 0);
+      await s.page.click('input[type=checkbox]');
+      await askQuestion(s.page);
+      await waitText(s.page, 'Sources');
+      const cards = await s.page.evaluate(() => {
+        const panel = [...document.querySelectorAll('h3')].find(h => h.textContent.trim() === 'Sources').parentElement;
+        return [...panel.querySelectorAll('div.rounded')].map(card => ({
+          lines: [...card.querySelectorAll('p')].map(p => p.textContent.trim()),
+          link: card.querySelector('a') && { href: card.querySelector('a').getAttribute('href'), text: card.querySelector('a').textContent,
+            target: card.querySelector('a').getAttribute('target'), rel: card.querySelector('a').getAttribute('rel') },
+        }));
+      });
+      const added = await s.page.evaluate(() => new Date('2026-12-17T10:00:00Z').toLocaleDateString());
+      assert.equal(cards.length, 4, JSON.stringify(cards));
+      assert.deepEqual(cards[0].lines, [`transcript ${DOT} 1:02:05\u20131:03:10`, 'Talk excerpt.']);
+      assert.deepEqual(cards[0].link, { href: 'https://youtu.be/x?t=3725', text: 'talk.vtt', target: '_blank', rel: 'noopener noreferrer' });
+      assert.deepEqual(cards[1].lines, [`2020-05 ${DOT} page 7`, 'Report excerpt.']);
+      assert.deepEqual(cards[1].link, { href: 'https://example.org/report.pdf#page=7', text: 'report.pdf', target: '_blank', rel: 'noopener noreferrer' });
+      assert.deepEqual(cards[2].lines, [`added on ${added}`, 'Notes excerpt.']);
+      assert.equal(cards[2].link, null);
+      assert.deepEqual(cards[3].lines, ['Plain excerpt.']);
+      assert.equal(cards[3].link, null);
+    } },
     { name: 'Unchecking the citations box hides the panel of the answer on screen and checking it brings it back without a new query', open: qaOpen('engineer', { 'POST /api/query': json(200, queryReply({ citations: CITATIONS })) }), async run(s) {
       await waitSelected(s.page, 0);
       await s.page.click('input[type=checkbox]');
@@ -1777,7 +1812,9 @@ function groupsCases() {
 
 async function runUiControlTests(browser, baseUrl, reporter) {
   S.BASE = baseUrl;
-  const run = (section, cases) => S.runCases(browser, baseUrl, reporter, section, cases);
+  const run = async (section, cases) => {
+    try { await S.runCases(browser, baseUrl, reporter, section, cases); } finally { removeTempDirs(); }
+  };
   await run('Collections table and create modal (#400)', collectionsCases());
   await run('Import queue, sliders and "+ New" modal (#400)', importCases());
   await run('Navigation, roles and redirects (#400); the API enforces the roles (#25)', navigationCases());

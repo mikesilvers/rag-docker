@@ -1,9 +1,13 @@
 import { useState, useEffect, useRef } from 'react'
-import ReactMarkdown from 'react-markdown'
+import ReactMarkdown, { type Components } from 'react-markdown'
 import { api, CollectionInfo, Citation } from '../api/client'
 import { useRole } from '../context/AuthContext'
 import { useQueryConfig } from '../context/QueryConfigContext'
 import CitationsPanel from '../components/CitationsPanel'
+
+// An answer loads no image: the model can be told to write one, and its address
+// could carry the question to another site (#1158). Its description is shown.
+const NO_IMAGES: Components = { img: ({ alt }) => <>{alt}</> }
 
 export default function QAPage() {
   const { role } = useRole()
@@ -14,12 +18,17 @@ export default function QAPage() {
   const [question, setQuestion] = useState('')
   const [loading, setLoading] = useState(false)
   const [answer, setAnswer] = useState('')
+  // What `answer` begins with when code, not a model, wrote it (#1107).
+  const [referenceText, setReferenceText] = useState('')
   const [citations, setCitations] = useState<Citation[] | null>(null)
   const [showCitations, setShowCitations] = useState(false)
   const [latency, setLatency] = useState<{ ret: number; llm: number } | null>(null)
   const [error, setError] = useState('')
   // A failed collection list is shown, not swallowed (#379).
   const [listError, setListError] = useState('')
+  // The list loaded and the account can use no collection. False while the list
+  // is loading and after a first load that failed (#1128).
+  const [noCollections, setNoCollections] = useState(false)
   // Each query belongs to a request generation (#511). A new question or a
   // collection change starts a new one; only the current generation's query
   // may show its answer or error, or end the loading state.
@@ -33,6 +42,7 @@ export default function QAPage() {
     api.getCollections().then(r => {
       setCollections(r.collections)
       setListError('')
+      setNoCollections(r.collections.length === 0)
       if (r.collections.length > 0) setCollection(c => c || r.collections[0].name)
     }).catch((e: unknown) => setListError(`Could not load the collections: ${e instanceof Error ? e.message : String(e)}`))
   }
@@ -50,6 +60,7 @@ export default function QAPage() {
     setLoading(true)
     setError('')
     setAnswer('')
+    setReferenceText('')
     setCitations(null)
     setLatency(null)
     try {
@@ -64,6 +75,7 @@ export default function QAPage() {
       })
       if (ticket !== generation.current) return
       setAnswer(result.answer)
+      setReferenceText(result.reference_text ?? '')
       setCitations(result.citations)
       setLatency({ ret: result.retrieval_latency_ms, llm: result.llm_latency_ms })
     } catch (e: unknown) {
@@ -82,6 +94,7 @@ export default function QAPage() {
     setLoading(false)
     setError('')
     setAnswer('')
+    setReferenceText('')
     setCitations(null)
     setLatency(null)
     setCollection(name)
@@ -93,6 +106,9 @@ export default function QAPage() {
       submit()
     }
   }
+
+  // The rest of the answer is a model's. Empty when no model was asked.
+  const modelAnswer = answer.slice(referenceText.length)
 
   return (
     <div className="max-w-3xl mx-auto">
@@ -112,6 +128,9 @@ export default function QAPage() {
           {listError}
           <button type="button" onClick={() => loadCollections()} className="ml-2 underline hover:text-red-800">Retry</button>
         </p>
+      )}
+      {noCollections && !listError && (
+        <p className="text-gray-600 text-sm mb-3">No collections yet: import documents, or ask an AI Engineer for access.</p>
       )}
       <textarea
         value={question}
@@ -137,15 +156,21 @@ export default function QAPage() {
       {error && <p className="text-red-600 text-sm mb-3">{error}</p>}
       {answer && (
         <div className="bg-white border rounded p-4">
-          <div className="prose prose-sm max-w-none">
-            <ReactMarkdown>{answer}</ReactMarkdown>
-          </div>
-          {latency && (
+          {/* Exact text: shown as it is, never read as Markdown (#1107). */}
+          {referenceText && (
+            <div data-testid="reference-text" className="text-sm whitespace-pre-wrap break-words mb-3">{referenceText}</div>
+          )}
+          {modelAnswer && (
+            <div className="prose prose-sm max-w-none">
+              <ReactMarkdown components={NO_IMAGES}>{modelAnswer}</ReactMarkdown>
+            </div>
+          )}
+          {modelAnswer && latency && (
             <p className="text-xs text-gray-400 mt-3">
               Retrieved in {latency.ret}ms · Generated in {latency.llm}ms
             </p>
           )}
-          {showCitations && citations && <CitationsPanel citations={citations} />}
+          {modelAnswer && showCitations && citations && <CitationsPanel citations={citations} />}
         </div>
       )}
     </div>

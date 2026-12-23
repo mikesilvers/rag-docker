@@ -142,7 +142,7 @@ print('PASS independent API lifespan restores recovery, exact records and histor
 async def additional_vectorizer_and_import_checks(api,client,name,temp,created,jobs,check):
     custom=name+'Custom'
     def create_custom():
-        properties=[wc.Property(name=p.name,data_type=p.dataType,skip_vectorization=(p.name=='content')) for p in wc.COLLECTION_PROPERTIES]
+        properties=[wc.Property(name=p.name,data_type=p.dataType,skip_vectorization=(p.name=='content' or p._to_dict()['skip_vectorization'])) for p in wc.COLLECTION_PROPERTIES]
         client.collections.create(name=custom,vectorizer_config=wc.Configure.Vectorizer.text2vec_ollama(api_endpoint='http://127.0.0.1:1',model=settings.embed_model,vectorize_collection_name=False),properties=properties)
         created.append(custom)
         client.collections.get(custom).data.insert(properties={'content':'Owned custom vectorizer input'},vector=[.125]*768)

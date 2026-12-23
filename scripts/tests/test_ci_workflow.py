@@ -1,5 +1,5 @@
 """Host-only check of the CI workflow that runs the verify suite on pull requests
-and on pushes to develop (#24, #1036).
+and on pushes to develop (#24, #1036, #538).
 
 Reads .github/workflows/verify.yml as text: its trigger, permissions and
 action pins, the stack.sh up / all.sh / stack.sh down sequence on the
@@ -98,6 +98,13 @@ def step_with(text, needle):
 
 
 class TriggerAndPermissionTests(unittest.TestCase):
+    def test_superseded_runs_cancel_per_pr_or_push_ref(self):
+        self.assertEqual(top_block(workflow(), 'concurrency'), [
+            'concurrency:',
+            '  group: verify-${{ github.event.pull_request.number || github.ref }}',
+            '  cancel-in-progress: true',
+        ])
+
     def test_runs_on_pull_requests_to_develop_and_main_and_pushes_to_develop(self):
         text = workflow()
         self.assertEqual(top_block(text, 'on'),
@@ -157,6 +164,51 @@ class SuiteTests(unittest.TestCase):
                        'bash scripts/verify/stack.sh down'):
             with self.subTest(step=needle):
                 self.assertIn('if: always()', step_with(text, needle)[1])
+
+
+class WorkflowRegressionCoverageTests(unittest.TestCase):
+    def test_only_cache_exports_may_fail_softly_in_either_job(self):
+        text = workflow()
+        soft_steps = []
+        for name in ('verify', 'external-ollama'):
+            job_text = job(text, name)
+            for step in steps(job_text):
+                if re.search(r'(?m)^\s*continue-on-error:', code(step)):
+                    soft_steps.append((name, step))
+            for needle in ('bash scripts/verify/stack.sh up', 'bash scripts/verify/all.sh'):
+                with self.subTest(job=name, step=needle):
+                    self.assertNotRegex(code(step_with(job_text, needle)[1]), r'(?m)^\s*continue-on-error:')
+            export = step_with(job_text, 'id: export')[1]
+            self.assertIn('continue-on-error: true', code(export))
+        self.assertEqual(len(soft_steps), 2)
+        for name, step in soft_steps:
+            with self.subTest(job=name):
+                self.assertIn('id: export', step)
+
+    def test_cache_hydration_is_conditional_for_both_jobs(self):
+        verify_load = step_with(verify_job(), 'name: Load the cached models')[1]
+        self.assertIn("if: steps.cache.outputs.cache-hit == 'true'", code(verify_load))
+        external_pull = step_with(external_job(), 'name: Pull the models into the native Ollama')[1]
+        self.assertIn('HIT: ${{ steps.cache.outputs.cache-hit }}', external_pull)
+        self.assertIn('[ "$HIT" = true ]', external_pull)
+        self.assertIn('sudo cp -a "$RUNNER_TEMP/native-models/." "$store/"', external_pull)
+
+    def test_verify_model_copy_containers_keep_their_isolation_and_mount_flags(self):
+        load = code(step_with(verify_job(), 'name: Load the cached models')[1])
+        self.assertIn('docker run --rm --network none', load)
+        self.assertIn('/cache:ro', load)
+        export = code(step_with(verify_job(), 'id: export')[1])
+        self.assertIn('docker run --rm --network none --user "$(id -u):$(id -g)"', export)
+        self.assertIn('rag-verify-ollama-models:/copy:ro', export)
+
+    def test_both_jobs_publish_stack_environment_and_timestamped_logs(self):
+        for name, job_text in (('verify', verify_job()), ('external-ollama', external_job())):
+            with self.subTest(job=name):
+                start = code(step_with(job_text, 'bash scripts/verify/stack.sh up')[1])
+                self.assertIn('>> "$GITHUB_ENV"', start)
+                self.assertNotIn('GITHUB_OUTPUT', start)
+                logs = code(step_with(job_text, 'docker compose -p rag-verify logs')[1])
+                self.assertIn('--timestamps', logs)
 
 
 class ModelCacheTests(unittest.TestCase):

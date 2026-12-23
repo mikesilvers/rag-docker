@@ -24,7 +24,7 @@ from services import batch_write, collection_writes, jobstore
 from config import settings
 from models.schemas import IngestConfig
 from services.chunker import MAX_TEXT_CHARACTERS, chunk as do_chunk
-from services import ingest_estimate, parts, sources, splitter
+from services import ingest_estimate, origins, parts, positions, sources, splitter, subtitles
 from services import weaviate_client as wc
 
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md", ".csv", ".json", ".jsonl"}
@@ -104,6 +104,11 @@ def _is_jsonl(name: str) -> bool:
 
 def _skip_reason(name: str) -> str:
     """Why a file is not ingested, for the job's `skipped` list."""
+    # Ingest takes both of these; only document preparation skips them (#1108).
+    if origins.is_metadata_file(name):
+        return "upload it in an import, together with the files it describes"
+    if Path(name.lower()).suffix in subtitles.EXTENSIONS:
+        return "subtitles need no preparation; import the file as it is"
     return f"unsupported type '{Path(name.lower()).suffix or 'none'}'"
 
 
@@ -646,6 +651,8 @@ def _parse_file(path: Path) -> tuple[str, list[Any]]:
         elements = partition_csv(filename=str(path))
     elif ext == ".json":
         return _parse_json(path)
+    elif ext in subtitles.EXTENSIONS:
+        elements = subtitles.parse(path)
     else:
         raise ValueError(f"Unsupported file type: {ext}")
 
@@ -830,6 +837,7 @@ def _process_job_sync(
     min_chunk_size: int,
     labels: dict[Path, str] | None = None,
     names: dict[Path, str] | None = None,
+    origin_of: dict[Path, dict[str, str]] | None = None,
 ) -> None:
     job = _jobs[job_id]
     job["status"] = "running"
@@ -857,6 +865,9 @@ def _process_job_sync(
                 # removal of a failed file's parts tell its chunks apart by it.
                 created = datetime.now(timezone.utc)
                 now = created.isoformat()
+                # Its URL and date, from the upload's metadata file, and the date
+                # it was added (#1108).
+                origin = {**(origin_of or {}).get(path, {}), "added": origins.added(created)}
                 stored, part_count, kind, replacing = 0, 0, "whole", False
                 try:
                     # A file over the per-file limits comes as parts (#621), each
@@ -874,7 +885,7 @@ def _process_job_sync(
                         source = name if kind == "whole" else parts.part_name(name, part_count)
                         weaviate_chunks = [
                             {
-                                "content": c,
+                                "content": str(c),
                                 "source_file": source,
                                 "source_type": source_type,
                                 "chunk_index": i,
@@ -882,6 +893,8 @@ def _process_job_sync(
                                 "chunk_size": chunk_size,
                                 "chunk_overlap": chunk_overlap,
                                 "created_at": now,
+                                **origins.properties(origin),
+                                **positions.of(c),
                             }
                             for i, c in enumerate(chunks)
                         ]
@@ -933,6 +946,7 @@ def _process_job_sync(
                         path,
                         "application/gzip" if encoding else media_type,
                         replace=True,
+                        origin=origin,
                     )
                 except (OSError, ValueError) as exc:
                     # Retention failing must not fail an otherwise good ingest;
@@ -1436,7 +1450,28 @@ def _unreadable(safe_name: str, remedy: str) -> UploadRejected:
         safe_name)
 
 
-def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBudget) -> None:
+def _accepted(name: str, collector: origins.Collector | None) -> bool:
+    """Whether an uploaded file or ZIP member is a document this upload takes.
+    Subtitles only where a metadata file is too: in an import (#1108)."""
+    suffix = PurePosixPath(name).suffix.lower()
+    return (suffix in SUPPORTED_EXTENSIONS or _is_jsonl_gz(name)
+            or (collector is not None and suffix in subtitles.EXTENSIONS))
+
+
+def _collect(collector: origins.Collector, data: bytes, folder: str, label: str,
+             safe_name: str) -> None:
+    """Read one rag-metadata.json; a wrong one refuses the whole upload (#1108)."""
+    try:
+        collector.add(data, folder)
+    except ValueError as exc:
+        raise _rejected(
+            "METADATA_INVALID",
+            f"'{label}' can't be used: {exc}. Nothing was imported. Correct it and upload again.",
+            safe_name) from exc
+
+
+def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBudget,
+                 collector: origins.Collector | None = None) -> None:
     """Validate one uploaded ZIP, then queue its supported members.
 
     Every member is read to its end first, including the ones that will be
@@ -1563,8 +1598,14 @@ def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBu
                 queue.skipped.append(
                     f"{safe_name}:{member.filename} (macOS metadata (AppleDouble), not a document)")
                 continue
-            if not (PurePosixPath(logical).suffix.lower() in SUPPORTED_EXTENSIONS
-                    or _is_json_gz(basename) or _is_jsonl_gz(basename)):
+            if origins.is_metadata_file(logical) and collector is not None:
+                with z.open(member) as src:
+                    data = src.read(origins.MAX_METADATA_BYTES + 1)
+                _collect(collector, data, posixpath.dirname(logical),
+                         f"{safe_name}:{member.filename}", safe_name)
+                continue
+            if origins.is_metadata_file(logical) or not (
+                    _accepted(logical, collector) or _is_json_gz(basename)):
                 queue.skipped.append(
                     f"{safe_name}:{member.filename} ({_skip_reason(member.filename)})")
                 continue
@@ -1586,14 +1627,17 @@ def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBu
 
 
 async def stage_uploads(files: list[Any], tmp_dir: Path,
-                        names: list[str] | None = None) -> tuple["_Queue", list[str]]:
+                        names: list[str] | None = None,
+                        collector: origins.Collector | None = None,
+                        ) -> tuple["_Queue", list[str]]:
     """Save an upload's files under tmp_dir and queue every supported one, ZIPs
     validated and expanded (#290, #298, #28): the queue and the skipped list.
     Ingest and document preparation (#638) stage uploads the same way.
 
     `names`, when given, is each file's logical name in place of its file name
-    (#638: a prepared part keeps its folder path). The caller removes tmp_dir
-    when this raises."""
+    (#638: a prepared part keeps its folder path). `collector`, when given,
+    takes the upload's metadata files, and subtitles are queued too (#1108).
+    The caller removes tmp_dir when this raises."""
     # Files the caller sent that this build cannot parse, and inputs replaced by
     # a later one with the same name. Dropping them without a word makes a ZIP
     # of 8 files silently report 6, with nothing saying which two or why.
@@ -1623,10 +1667,18 @@ async def stage_uploads(files: list[Any], tmp_dir: Path,
 
         if safe_name.lower().endswith(".zip"):
             # Off the event loop, like the copy above (#298).
-            await asyncio.to_thread(_extract_zip, dest, safe_name, queue, budget)
+            await asyncio.to_thread(_extract_zip, dest, safe_name, queue, budget, collector)
             os.remove(dest)
-        elif (Path(safe_name).suffix.lower() in SUPPORTED_EXTENSIONS
-              or _is_jsonl_gz(safe_name)):
+        elif origins.is_metadata_file(safe_name) and names is None:
+            # Given names are prepared parts, documents whatever they are called.
+            if collector is None:
+                skipped.append(f"{safe_name} ({_skip_reason(safe_name)})")
+            else:
+                with dest.open("rb") as src:
+                    data = src.read(origins.MAX_METADATA_BYTES + 1)
+                await asyncio.to_thread(_collect, collector, data, "", safe_name, safe_name)
+            os.remove(dest)
+        elif _accepted(safe_name, collector):
             # A directly uploaded .json.gz is still skipped (#291 scope).
             queue.add(dest, logical, logical)
         else:
@@ -1678,7 +1730,8 @@ async def _admit_ingest_job(job_id: str, files: list[Any], collection: str, stra
     # The prefix is how the startup sweep finds a killed job's staging (#377).
     tmp_dir = Path(tempfile.mkdtemp(prefix="ingest-", dir=settings.upload_dir))
     try:
-        queue, skipped = await stage_uploads(files, tmp_dir, names)
+        collector = origins.Collector() if names is None else None
+        queue, skipped = await stage_uploads(files, tmp_dir, names, collector)
     except Exception:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
@@ -1688,6 +1741,11 @@ async def _admit_ingest_job(job_id: str, files: list[Any], collection: str, stra
     file_paths = [path for path, _ in queue.entries.values()]
     labels = {path: label for path, label in queue.entries.values()}
     names = {path: logical for logical, (path, _) in queue.entries.items()}
+    origin_of = {}
+    if collector is not None:
+        skipped.extend(collector.unmatched(queue.entries))
+        origin_of = {path: collector.entries[logical] for path, logical in names.items()
+                     if logical in collector.entries}
 
     if not file_paths:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -1778,6 +1836,7 @@ async def _admit_ingest_job(job_id: str, files: list[Any], collection: str, stra
         min_chunk_size,
         labels,
         names,
+        origin_of,
     )
     future.add_done_callback(_on_done)
 

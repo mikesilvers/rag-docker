@@ -261,7 +261,7 @@ class Harness(unittest.TestCase):
 
     def queued_names(self):
         self.assertEqual(len(self.started), 1)
-        return sorted(self.started[0][-1].values())
+        return sorted(self.started[0][-2].values())
 
     def reading(self):
         """Records which members validation reads."""

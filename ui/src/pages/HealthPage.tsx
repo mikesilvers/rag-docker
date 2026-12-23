@@ -93,7 +93,11 @@ export default function HealthPage() {
                   <StatusBadge status={health.services.ollama.llm.status} />
                   Answer LLM ({health.services.ollama.llm.model})
                 </div>
-                <div className="text-xs text-gray-500">{health.services.ollama.llm.latency_ms}ms</div>
+                <div className="text-xs text-gray-500">
+                  {health.services.ollama.llm.provider === 'anthropic'
+                    ? 'Hosted (Anthropic API), not checked'
+                    : `${health.services.ollama.llm.latency_ms}ms`}
+                </div>
               </div>
               <div className="bg-white border rounded p-4">
                 <div className="flex items-center text-sm font-medium mb-1">

@@ -63,4 +63,8 @@ ENV HF_HUB_OFFLINE=1 \
 
 COPY . .
 
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Idle connections stay open longer here than in the proxy (keepalive_timeout in
+# proxy/nginx.conf and nginx.lan.conf), so the proxy always closes first: a POST
+# it sends on a connection uvicorn is just closing gets a 502 (#1143). Keep the
+# order; scripts/tests/test_proxy_keepalive.py checks it.
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-keep-alive", "75"]

@@ -1,0 +1,42 @@
+# Anonymous questions to one collection (#1109): people on the office network
+# ask questions of one collection without signing in. Opt-in, and only together
+# with the base file:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.anonymous-qa.yml up -d
+#
+# and with any other overlay (LAN mode's docker-compose.lan.yml, query-only
+# mode's docker-compose.query-only.yml) before it:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.lan.yml -f docker-compose.anonymous-qa.yml up -d
+#
+# OFFICE NETWORK ONLY: don't expose this instance to the internet. Anyone who
+# can reach it can ask about everything in the open collection.
+#
+# This file only allows it. Nothing is open until an AI Engineer, signed in
+# with a browser (for example through /docs), opens one collection that every
+# account may use:
+#
+#   PUT /api/anonymous-qa/settings  {"collection": "<name>", "confirm_public": true}
+#
+# and {"collection": null} closes it again. Questions then go to
+# POST /api/anonymous-qa/query  {"question": "..."}.
+#
+# The limits, each adjustable from the environment or .env:
+#   ANONYMOUS_QA_PER_ADDRESS_PER_MINUTE  questions from one client address in any 60 seconds (1-1000)
+#   ANONYMOUS_QA_PER_MINUTE              questions from all addresses in any 60 seconds (1-10000)
+#   ANONYMOUS_QA_PER_DAY                 questions per UTC day; 0 means no daily cap (0-1000000)
+#   ANONYMOUS_QA_MAX_RUNNING             anonymous questions answered at once (1-32)
+#   ANONYMOUS_QA_MAX_QUESTION_CHARS      characters in a question (1-4000)
+#
+# Cost: with ANSWER_LLM_PROVIDER=anthropic every question is billed to the
+# instance's Anthropic account, so the API refuses to start with
+# ANONYMOUS_QA_PER_DAY=0. See README "Anonymous questions (one collection)".
+services:
+  api:
+    environment:
+      RAG_ANONYMOUS_QA: "true"
+      ANONYMOUS_QA_PER_ADDRESS_PER_MINUTE: "${ANONYMOUS_QA_PER_ADDRESS_PER_MINUTE:-5}"
+      ANONYMOUS_QA_PER_MINUTE: "${ANONYMOUS_QA_PER_MINUTE:-20}"
+      ANONYMOUS_QA_PER_DAY: "${ANONYMOUS_QA_PER_DAY:-500}"
+      ANONYMOUS_QA_MAX_RUNNING: "${ANONYMOUS_QA_MAX_RUNNING:-2}"
+      ANONYMOUS_QA_MAX_QUESTION_CHARS: "${ANONYMOUS_QA_MAX_QUESTION_CHARS:-1000}"

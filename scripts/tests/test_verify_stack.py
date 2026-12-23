@@ -7,6 +7,10 @@ to do, and that they refuse before asking anything.
 
 Run: python3 scripts/tests/test_verify_stack.py
 """
+import contextlib
+import http.server
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -15,10 +19,14 @@ import shutil
 import signal
 import shlex
 import subprocess
+import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
+import unittest.mock
+import urllib.error
 
 try:
     import yaml  # PyYAML: only the two docker-compose.yml tests need it
@@ -49,9 +57,17 @@ STUB = textwrap.dedent(r'''
             print(text)
     if args[:1] == ['compose']:
         if 'config' in args:
+            # The env_file check's read without env resolution (#156): a Compose
+            # without the flag fails; STUB_CONFIG_RAW stands in for its output.
+            raw = '--no-env-resolution' in args
+            if raw and os.environ.get('STUB_NO_ENV_RESOLUTION_FAIL'):
+                sys.stderr.write('unknown flag: --no-env-resolution\n')
+                sys.exit(1)
             # LAN mode's configuration once stack.sh has switched to it (#26).
             lan = os.environ.get('STUB_CONFIG_LAN')
-            if lan and 'docker-compose.lan.yml' in os.environ.get('COMPOSE_FILE', ''):
+            if raw and os.environ.get('STUB_CONFIG_RAW'):
+                print(open(os.environ['STUB_CONFIG_RAW']).read())
+            elif lan and 'docker-compose.lan.yml' in os.environ.get('COMPOSE_FILE', ''):
                 print(open(lan).read())
             else:
                 print(open(os.environ['STUB_CONFIG']).read())
@@ -64,6 +80,12 @@ STUB = textwrap.dedent(r'''
         sys.exit(0)
     if args[:2] == ['ps', '-aq']:
         once('ps', 'c1')
+    elif args[:1] == ['ps'] and '--format' in args:
+        # Running containers' project and config-files labels (#608).
+        if os.environ.get('STUB_PS_FAIL'):
+            sys.stderr.write('Cannot connect to the Docker daemon\n')
+            sys.exit(1)
+        print(os.environ.get('STUB_RUNNING', ''), end='')
     elif args[:2] == ['network', 'ls']:
         once('net', 'n1')
     elif args[:2] == ['volume', 'ls']:
@@ -256,11 +278,108 @@ class ConfigGuardTests(unittest.TestCase):
         self.exports.mkdir()
         self.block = guard_block()
 
-    def guard(self, config, port='8081'):
+    def guard(self, config, port='8081', raw=None, files=None):
         path = self.dir / 'config.json'
         path.write_text(json.dumps(config))
-        return subprocess.run(['python3', '-c', self.block, str(self.checkout), str(self.exports), port, str(path)],
-                              capture_output=True, text=True)
+        extra = []
+        if raw is not None:
+            # The configuration read without env resolution (#156), as stack.sh passes it.
+            unresolved = self.dir / 'config-raw.json'
+            unresolved.write_text(json.dumps(raw))
+            extra = [str(self.checkout), 'default', '', str(unresolved)]
+            if files is not None:
+                # COMPOSE_FILE, as stack.sh passes it (#1144).
+                extra.append(':'.join(str(f) for f in files))
+        return subprocess.run(['python3', '-c', self.block, str(self.checkout), str(self.exports), port, str(path),
+                               *extra], capture_output=True, text=True)
+
+    def test_env_file_is_refused(self):
+        # #156: compose merges env_file into environment, so the guard reads it from
+        # the configuration without env resolution and refuses it in any form.
+        config = passing_config(self.checkout, self.exports)
+        result = self.guard(config, raw=config)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for entries in ([{'path': '/x/.env'}], [{'path': '/x/.env', 'required': False}], '/x/.env'):
+            with self.subTest(env_file=entries):
+                raw = passing_config(self.checkout, self.exports)
+                raw['services']['api']['env_file'] = entries
+                result = self.guard(config, raw=raw)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("(l) service 'api' loads env_file ['/x/.env']", result.stdout)
+
+    def test_a_top_level_include_is_refused(self):
+        # #1144: compose applies an include, with its own env_file, before it prints
+        # the configuration, so the guard reads the compose files. Compose v5.6.0
+        # applies every spelling here.
+        config = passing_config(self.checkout, self.exports)
+        named, unclear = 'has a top-level include', "isn't a plainly written key"
+        plain = self.dir / 'plain.yml'
+        plain.write_text('services: {}\n')
+        file = self.dir / 'included.yml'
+        for name, text, expect in (
+                ('list', 'include:\n  - path: x.yml\n    env_file: /x/.env\nservices: {}\n', named),
+                ('one line', 'services: {}\ninclude: [x.yml]\n', named),
+                ('space before the colon', 'include : [x.yml]\n', named),
+                ('double quotes', '"include": [x.yml]\n', named),
+                ('single quotes', "'include': [x.yml]\n", named),
+                ('indented document', '# c\n  services: {}\n  include: [x.yml]\n', named),
+                ('second document', 'services: {}\n--- # c\ninclude: [x.yml]\n', named),
+                ('indented second document', 'services: {}\n---\n  include: [x.yml]\n', named),
+                ('byte order mark', '\ufeffinclude: [x.yml]\n', named),
+                ('merge key', 'x-a: &a\n  include: [x.yml]\n<<: *a\n', unclear),
+                ('explicit key', '? include\n: [x.yml]\n', unclear),
+                ('escaped name', '"incl\\u0075de": [x.yml]\n', unclear),
+                ('flow style', '{include: [x.yml]}\n', unclear),
+                ('flow style on the marker', '--- {include: [x.yml]}\n', unclear),
+                ('tag', '!!map\ninclude: [x.yml]\n', unclear)):
+            for files in ([file, plain], [plain, file]):
+                with self.subTest(case=name, first=files[0].name):
+                    file.write_text(text, encoding='utf-8')
+                    result = self.guard(config, raw=config, files=files)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout.count('(m) '), 1, result.stdout)
+                    self.assertIn(f"(m) compose file '{file}'", result.stdout)
+                    self.assertIn(expect, result.stdout)
+
+    def test_an_include_that_is_not_a_top_level_key_passes(self):
+        # #1144: and so does every compose file of the repository.
+        config = passing_config(self.checkout, self.exports)
+        file = self.dir / 'lookalikes.yml'
+        file.write_text('# include: [x.yml]\n\nx-include: 1\ninclude.d: 1\n"services":\n  # include:\n  include:\n'
+                        '    image: a\n    labels:\n    - include: b\n    command: |\n      include: [x.yml]\n'
+                        '---\n  services:\n    include: {image: b}\n...\n')
+        repository = sorted(ROOT.glob('docker-compose*.yml'))
+        self.assertTrue(repository)
+        result = self.guard(config, raw=config, files=[file, *repository])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_compose_file_that_cannot_be_read_stops_the_check(self):
+        config = passing_config(self.checkout, self.exports)
+        result = self.guard(config, raw=config, files=[self.dir / 'missing.yml'])
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_dotenv_that_resolves_outside_the_checkout_is_refused(self):
+        # #1144: compose loads the checkout's .env, so a link out of it feeds a host file in.
+        config = passing_config(self.checkout, self.exports)
+        dotenv = self.checkout / '.env'
+        (self.dir / 'outside.env').write_text('A=1\n')
+        (self.checkout / 'inside.env').write_text('A=1\n')
+        for name, target, refused in (('outside', self.dir / 'outside.env', True),
+                                      ('relative', '../outside.env', True),
+                                      ('missing outside', self.dir / 'missing.env', True),
+                                      ('inside', 'inside.env', False),
+                                      ('regular file', None, False)):
+            with self.subTest(case=name):
+                if dotenv.is_symlink():
+                    dotenv.unlink()
+                if target is None:
+                    dotenv.write_text('A=1\n')
+                else:
+                    dotenv.symlink_to(target)
+                result = self.guard(config)
+                self.assertEqual(result.returncode, 2 if refused else 0, result.stdout + result.stderr)
+                if refused:
+                    self.assertIn(f"(n) the checkout's .env resolves to '{os.path.realpath(dotenv)}'", result.stdout)
 
     def test_verify_configuration_passes(self):
         result = self.guard(passing_config(self.checkout, self.exports))
@@ -542,6 +661,10 @@ class RestartGuardTests(unittest.TestCase):
                                         COMPOSE_FILE='/h/docker-compose.verify.yml/x.yml'),
             'other separator': dict(COMPOSE_PROJECT_NAME='rag-verify', COMPOSE_PATH_SEPARATOR=';',
                                     COMPOSE_FILE='/c:/docker-compose.verify.yml.d;/c/docker-compose.yml'),
+            # Only honouring COMPOSE_PATH_SEPARATOR refuses this: split on ':', it would count.
+            'overlay behind the default separator': dict(COMPOSE_PROJECT_NAME='rag-verify',
+                                                         COMPOSE_PATH_SEPARATOR=';',
+                                                         COMPOSE_FILE='/h/docker-compose.verify.yml:/c/docker-compose.yml'),
         }
         for case, env in refused.items():
             with self.subTest(case=case):
@@ -554,6 +677,9 @@ class RestartGuardTests(unittest.TestCase):
                                       COMPOSE_FILE='/h/docker-compose.verify.yml'), '')
         self.assertEqual(self.removal(COMPOSE_PROJECT_NAME='rag-verify', COMPOSE_PATH_SEPARATOR=';',
                                       COMPOSE_FILE='/c/docker-compose.yml;/h/docker-compose.verify.yml'), '')
+        # Only honouring COMPOSE_PATH_SEPARATOR passes this: split on ':', the last name is the base file.
+        self.assertEqual(self.removal(COMPOSE_PROJECT_NAME='rag-verify', COMPOSE_PATH_SEPARATOR=';',
+                                      COMPOSE_FILE='/h/docker-compose.verify.yml;/c/docker-compose.yml'), '')
 
     def test_api_paths_asks_before_removing_volumes(self):
         # #465: the first-start check asks the volume guard before `down -v`.
@@ -571,7 +697,6 @@ class RestartGuardTests(unittest.TestCase):
         down = re.search(r'docker compose[^\n]*down', block)
         self.assertIsNotNone(down, 'restart command not found')
         self.assertIn('restart_limit', block[:down.start()])
-
 
 
 class ApiPathsFirstStartTests(unittest.TestCase):
@@ -945,6 +1070,7 @@ class StackArgumentTests(unittest.TestCase):
             (['up', '--checkout'], {}),
             (['down', '--pull'], {}),
             (['run', '--pull'], {}),
+            (['up', '--pull'], {}),  # #156: no longer an option
             (['down', '--lan'], {}),
             (['run', '--lan', '--telemetry'], {}),
             (['up', '--telemetry', '--lan'], {}),
@@ -1363,6 +1489,11 @@ class StackDockerCallTests(unittest.TestCase):
                  next(i for i, c in enumerate(docker) if 'up' in c)]
         self.assertEqual(order, sorted(order), 'seed, guard, build, up must run in that order')
         self.assertIn('logs', [a for c in compose for a in c])
+        # #156: no --pull on the build, and the env_file check's read before it.
+        builds = [c for c in compose if 'build' in c]
+        self.assertEqual(builds, [['compose', '-p', 'rag-verify', 'build']])
+        raw = docker.index(['compose', '-p', 'rag-verify', 'config', '--no-env-resolution', '--format', 'json'])
+        self.assertLess(raw, docker.index(builds[0]))
         self.assert_no_live_object(box.calls())
 
     def test_up_telemetry_exports_only_the_option_pin(self):
@@ -1520,10 +1651,12 @@ class StackDockerCallTests(unittest.TestCase):
         steps = [c[3:] for c in compose if c[3:4] in (['config'], ['build'], ['up'], ['exec'])]
         self.assertEqual(steps, [
             ['config', '--format', 'json'],
+            ['config', '--no-env-resolution', '--format', 'json'],
             ['build'],
             ['up', '-d', '--wait', '--wait-timeout', '900'],
             ['exec', '-T', 'api', 'python', '-m', 'auth', 'bootstrap', 'vfy-engineer'],
             ['config', '--format', 'json'],
+            ['config', '--no-env-resolution', '--format', 'json'],
             ['up', '-d', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '300'],
             ['exec', '-T', 'proxy', 'cat', '/etc/nginx/certs/live/cert.pem'],
         ])
@@ -1574,6 +1707,7 @@ class StackDockerCallTests(unittest.TestCase):
         self.assertEqual([c[3:] for c in compose], [
             ['down', '-v', '--remove-orphans'],
             ['config', '--format', 'json'],
+            ['config', '--no-env-resolution', '--format', 'json'],
             ['up', '-d', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '900'],
         ])
         self.assertFalse(any(c[:2] in (['image', 'rm'], ['volume', 'rm']) for c in docker))
@@ -1608,6 +1742,182 @@ class StackDockerCallTests(unittest.TestCase):
         self.assertIn('(c)', result.stdout + result.stderr)
         compose = [c[1:] for c in box.calls() if c[0] == 'docker' and c[1:2] == ['compose']]
         self.assertEqual(len([c for c in compose if 'up' in c]), 1, 'only the default up may run')
+
+    def test_env_file_check_fails_closed_and_refuses_before_build(self):
+        # #156: a Compose that can't read the configuration without env
+        # resolution stops the run, and an env_file is refused, before any build.
+        for name, extra, expect in (
+                ('no --no-env-resolution', {'STUB_NO_ENV_RESOLUTION_FAIL': '1'}, "the env_file check can't run"),
+                ('env_file', {}, "(l) service 'api' loads env_file ['/elsewhere/.env']")):
+            with self.subTest(case=name):
+                box = Sandbox(self)
+                config = passing_config(ROOT, box.exports)
+                (box.root / 'config.json').write_text(json.dumps(config))
+                if name == 'env_file':
+                    config['services']['api']['env_file'] = [{'path': '/elsewhere/.env'}]
+                    (box.root / 'config-raw.json').write_text(json.dumps(config))
+                    extra = {'STUB_CONFIG_RAW': str(box.root / 'config-raw.json')}
+                result = box.run(['bash', str(STACK), 'up'], **extra)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(expect, result.stdout + result.stderr)
+                docker = [c[1:] for c in box.calls() if c[0] == 'docker']
+                self.assertFalse(any('build' in c or 'up' in c for c in docker if c[:1] == ['compose']))
+
+    def test_real_compose_shows_env_file_to_the_guard(self):
+        # #156, by the PR's testing reviewer: the stub stands in for Compose above,
+        # so this asks the real one (config only: nothing is built or started). The
+        # usual output hides an env_file, --no-env-resolution shows it, also through
+        # `extends` and when the file is missing but optional, and the guard refuses it.
+        docker = shutil.which('docker')
+        if not docker:
+            self.skipTest('the Docker CLI is not on PATH')
+        for name, service in (
+                ('plain', 'env_file: {root}/outside.env'),
+                ('optional', 'env_file: [{{path: {root}/missing.env, required: false}}]'),
+                ('extends', 'extends: {{file: {root}/base.yml, service: base}}')):
+            with self.subTest(case=name):
+                box = Sandbox(self)
+                (box.root / 'outside.env').write_text('FROM_HOST=1\n')
+                (box.root / 'base.yml').write_text('services:\n  base:\n    env_file: outside.env\n')
+                override = box.root / 'override.yml'
+                override.write_text('services:\n  api:\n    ' + service.format(root=box.root) + '\n')
+                env = {**os.environ, 'RAG_VERIFY_PORT': '8081', 'RAG_EXPORTS_DIR': str(box.exports),
+                       'COMPOSE_FILE': ':'.join(str(f) for f in (ROOT / 'docker-compose.yml', override,
+                                                                 ROOT / 'docker-compose.verify.yml'))}
+                for target, flags in (('config.json', []), ('config-raw.json', ['--no-env-resolution'])):
+                    result = subprocess.run([docker, 'compose', '-p', 'rag-verify', 'config', *flags,
+                                             '--format', 'json'],
+                                            cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    (box.root / target).write_text(result.stdout)
+                resolved = json.loads((box.root / 'config.json').read_text())
+                self.assertNotIn('env_file', resolved['services']['api'])
+                run = box.run(['bash', str(STACK), 'up'], STUB_CONFIG_RAW=str(box.root / 'config-raw.json'))
+                self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+                refusals = [line for line in run.stdout.splitlines() if line.lstrip(' -').startswith('(')]
+                self.assertEqual(len(refusals), 1, run.stdout)
+                self.assertIn("(l) service 'api' loads env_file", refusals[0])
+
+    def outside_file_checkout(self, box, route):
+        # A scratch checkout whose api gets FROM_HOST from a file outside it (#1144).
+        checkout = box.root / 'checkout'
+        checkout.mkdir()
+        (box.root / 'outside.env').write_text('FROM_HOST=from_outside\n')
+        base = ((ROOT / 'docker-compose.yml').read_text()
+                + '---\nservices:\n  api:\n    environment:\n      FROM_HOST: ${FROM_HOST:-unset}\n')
+        if route == 'include':
+            (checkout / 'base.yml').write_text(base)
+            (checkout / 'docker-compose.yml').write_text(
+                'include:\n  - path: base.yml\n    env_file: ../outside.env\n')
+            return checkout, f"(m) compose file '{checkout}/docker-compose.yml' has a top-level include"
+        (checkout / 'docker-compose.yml').write_text(base)
+        (checkout / '.env').symlink_to(box.root / 'outside.env')
+        return checkout, f"(n) the checkout's .env resolves to '{box.root}/outside.env'"
+
+    def assert_only_refusal(self, box, checkout, expect):
+        result = box.run(['bash', str(STACK), 'up', '--checkout', str(checkout)])
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        refusals = [line.strip() for line in result.stdout.splitlines() if line.lstrip().startswith('(')]
+        self.assertEqual(len(refusals), 1, result.stdout)
+        self.assertIn(expect, refusals[0])
+        docker = [c[1:] for c in box.calls() if c[0] == 'docker']
+        self.assertFalse(any('build' in c or 'up' in c for c in docker if c[:1] == ['compose']))
+
+    def test_include_and_outside_dotenv_are_refused_before_build(self):
+        for route in ('include', '.env'):
+            with self.subTest(route=route):
+                box = Sandbox(self)
+                checkout, expect = self.outside_file_checkout(box, route)
+                (box.root / 'config.json').write_text(json.dumps(passing_config(checkout, box.exports)))
+                self.assert_only_refusal(box, checkout, expect)
+
+    def test_include_in_a_mode_compose_file_is_refused_before_that_mode_starts(self):
+        # #1144, by the PR's testing reviewer: LAN and query-only mode load another
+        # compose file after the first check, so the second check must read that one.
+        for mode, argv in (('lan', ['up', '--lan']),
+                           ('query-only', ['query-only-mode', '--package', 'ragpkg-a.tar.gz'])):
+            with self.subTest(mode=mode):
+                box = Sandbox(self)
+                checkout = box.root / 'checkout'
+                checkout.mkdir()
+                shutil.copy(ROOT / 'docker-compose.yml', checkout)
+                file = checkout / f'docker-compose.{mode}.yml'
+                file.write_text('include: [other.yml]\n' + (ROOT / file.name).read_text())
+                (box.root / 'config.json').write_text(json.dumps(passing_config(checkout, box.exports)))
+                (box.root / 'config-lan.json').write_text(json.dumps(lan_config(checkout, box.exports)))
+                extra = {'STUB_UP_OK': '1', 'STUB_CURL_CODE': '200'}
+                if mode == 'lan':
+                    extra['STUB_CONFIG_LAN'] = str(box.root / 'config-lan.json')
+                else:
+                    extra.update(RAG_VERIFY_LOCK_HELD='1', RAG_VERIFY_QUERY_ONLY='1')
+                    lock = box.root / 'verify.lock'
+                    lock.mkdir()
+                    (lock / 'pid').write_text(str(os.getpid()))
+                    box.exports.mkdir()
+                    (box.exports / 'ragpkg-a.tar.gz').write_bytes(b'package bytes')
+                result = box.run(['bash', str(STACK), *argv, '--checkout', str(checkout)], **extra)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                refusals = [line.strip() for line in result.stdout.splitlines() if line.lstrip().startswith('(')]
+                self.assertEqual(refusals, [f"(m) compose file '{file}' has a top-level include; "
+                                            "include is not allowed"])
+                ups = [c for c in box.calls() if c[:2] == ['docker', 'compose'] and 'up' in c]
+                self.assertEqual(len(ups), 1 if mode == 'lan' else 0, 'only LAN mode\'s default start may run')
+
+    def test_real_compose_hides_include_and_dotenv_from_the_configuration(self):
+        # #1144: the real Compose (config only: nothing is built or started) puts the
+        # outside value into the api's environment by both routes, and neither output
+        # names the file it came from. So the guard looks at the files themselves.
+        docker = shutil.which('docker')
+        if not docker:
+            self.skipTest('the Docker CLI is not on PATH')
+        for route in ('include', '.env'):
+            with self.subTest(route=route):
+                box = Sandbox(self)
+                checkout, expect = self.outside_file_checkout(box, route)
+                env = {k: v for k, v in os.environ.items() if k != 'FROM_HOST' and not k.startswith('COMPOSE_')}
+                env.update(RAG_VERIFY_PORT='8081', RAG_EXPORTS_DIR=str(box.exports),
+                           COMPOSE_FILE=f'{checkout}/docker-compose.yml:{ROOT}/docker-compose.verify.yml')
+                for target, flags in (('config.json', []), ('config-raw.json', ['--no-env-resolution'])):
+                    result = subprocess.run([docker, 'compose', '-p', 'rag-verify', 'config', *flags,
+                                             '--format', 'json'],
+                                            cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    (box.root / target).write_text(result.stdout)
+                    api = json.loads(result.stdout)['services']['api']
+                    self.assertEqual(api['environment']['FROM_HOST'], 'from_outside')
+                    self.assertNotIn('outside.env', result.stdout)
+                box.env['STUB_CONFIG_RAW'] = str(box.root / 'config-raw.json')
+                self.assert_only_refusal(box, checkout, expect)
+
+    def test_the_guard_leaves_no_scratch_configuration(self):
+        # #156, by the PR's testing reviewer: both scratch files hold the resolved
+        # environment, so they are removed whether the check passes or stops the run.
+        for name, extra in (('accepted', {'STUB_UP_OK': '1', 'STUB_CURL_CODE': '200'}),
+                            ('no --no-env-resolution', {'STUB_NO_ENV_RESOLUTION_FAIL': '1'}),
+                            ('refused', {'STUB_CONFIG_RAW': 'config-raw.json'})):
+            with self.subTest(case=name):
+                box = Sandbox(self)
+                config = passing_config(ROOT, box.exports)
+                (box.root / 'config.json').write_text(json.dumps(config))
+                if 'STUB_CONFIG_RAW' in extra:
+                    config['services']['api']['env_file'] = '/elsewhere/.env'
+                    (box.root / 'config-raw.json').write_text(json.dumps(config))
+                    extra = {'STUB_CONFIG_RAW': str(box.root / 'config-raw.json')}
+                result = box.run(['bash', str(STACK), 'up'], **extra)
+                self.assertEqual(result.returncode, 0 if name == 'accepted' else 2, result.stdout + result.stderr)
+                self.assertEqual([str(p) for p in box.tmp.rglob('rag-verify-config.*')], [])
+
+    def test_the_build_check_calls_stack_up_with_options_it_takes(self):
+        # #156, by the PR's testing reviewer: build-check.sh is `up`'s caller, and an
+        # option `up` no longer takes (--pull) would fail every PR's build check.
+        script = (ROOT / '.claude/skills/rag-pr-review/build-check.sh').read_text()
+        calls = re.findall(r'bash "\$main/scripts/verify/stack\.sh" (up [^;\n]*);', script)
+        self.assertEqual(len(calls), 1, calls)
+        argv = [str(ROOT) if a == '$bundle/merged' else a for a in shlex.split(calls[0])]
+        box = Sandbox(self)
+        (box.root / 'config.json').write_text(json.dumps(passing_config(ROOT, box.exports)))
+        result = box.run(['bash', str(STACK), *argv], STUB_UP_OK='1', STUB_CURL_CODE='200')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_guard_refusal_stops_before_build(self):
         box = Sandbox(self)
@@ -1751,7 +2061,7 @@ class StackLockTests(unittest.TestCase):
     shell; stack.sh inherits it, doesn't release it, and a second run waits."""
 
     def test_init_or_zero_cannot_authorize_an_inherited_lock(self):
-        for owner in ('0', '1'):
+        for owner in ('0', '1', '01', '12345678901'):
             with self.subTest(owner=owner):
                 box = Sandbox(self)
                 lock = Path(box.env['RAG_VERIFY_LOCK'])
@@ -1783,6 +2093,51 @@ class StackLockTests(unittest.TestCase):
         self.assertIn('second=3', result.stdout)
         self.assertIn('no-docker-call', result.stdout)
         self.assertFalse(Path(lock).exists(), 'released when the holding shell exits')
+
+
+class BuildCheckBundleTests(unittest.TestCase):
+    """#505: the PR build check stops on a wrong bundle path before it fetches,
+    locks or builds. `git` is stubbed too, so a fetch never leaves the host."""
+
+    GIT_STUB = textwrap.dedent(r'''
+        #!/usr/bin/env python3
+        import json, os, sys
+        with open(os.environ['STUB_LOG'], 'a') as log:
+            log.write(json.dumps(['git', *sys.argv[1:]]) + '\n')
+        if sys.argv[1:3] == ['worktree', 'list']:
+            print('worktree /main-checkout')
+            sys.exit(0)
+        sys.exit(1)
+    ''').lstrip()
+
+    def build_check(self, box, *args):
+        git = box.bin / 'git'
+        git.write_text(self.GIT_STUB)
+        git.chmod(0o755)
+        return box.run(['bash', str(ROOT / '.claude/skills/rag-pr-review/build-check.sh'), *args])
+
+    def test_a_bad_bundle_path_stops_before_anything_runs(self):
+        for name, args in (('no argument', []), ('empty', ['']), ('missing', ['{root}/absent']),
+                           ('merged is a file', ['{root}/bundle'])):
+            with self.subTest(case=name):
+                box = Sandbox(self)
+                (box.root / 'bundle').mkdir()
+                (box.root / 'bundle/merged').write_text('')
+                result = self.build_check(box, *(a.format(root=box.root) for a in args))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertRegex(result.stdout, r"\ASTOP: the bundle path .*/merged'\n\Z")
+                self.assertEqual(box.calls(), [])
+                self.assertFalse(Path(box.env['RAG_VERIFY_LOCK']).exists())
+
+    def test_a_bundle_path_with_a_space_passes_the_check(self):
+        box = Sandbox(self)
+        bundle = box.root / 'pr 1'
+        (bundle / 'merged').mkdir(parents=True)
+        result = self.build_check(box, str(bundle))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, 'STOP: could not fetch develop\n')
+        self.assertEqual(box.calls(), [['git', 'worktree', 'list', '--porcelain'],
+                                       ['git', '-C', '/main-checkout', 'fetch', '-q', 'origin', 'develop']])
 
 
 class StackRunTeardownTests(unittest.TestCase):
@@ -1818,6 +2173,10 @@ class StackRunTeardownTests(unittest.TestCase):
         self.assert_torn_down_after_up(box)
 
     def test_interrupt_tears_down(self):
+        if signal.getsignal(signal.SIGINT) is signal.SIG_IGN:
+            # #1103: a background job of a non-interactive shell starts with
+            # SIGINT ignored, and bash can't trap a signal ignored on entry.
+            self.skipTest('SIGINT is ignored in this process (a background job), so bash cannot trap it')
         box = Sandbox(self)
         marker = box.root / 'all-started'
         checkout = self.checkout(box, f'touch "{marker}"\nsleep 30\nexit 0\n')
@@ -1916,21 +2275,29 @@ class StackRunSuiteGroupTests(unittest.TestCase):
         self.assertFalse(Path(box.env['RAG_VERIFY_LOCK']).exists(), 'the verify lock is released')
 
     def test_term_between_fork_and_pid_registration_stops_the_suite(self):
-        box = Sandbox(self)
-        child = box.root / 'child.pid'
-        checkout = self.checkout(box, f'echo $$ > "{child}"\nsleep 300\n')
-        instrumented = box.root / 'stack.sh'
-        source = STACK.read_text()
-        source = re.sub(r'^HARNESS=.*$', f'HARNESS="{ROOT}"', source, count=1, flags=re.M)
-        source = source.replace('    SUITE=$!', '    kill -TERM $$\n    SUITE=$!')
-        instrumented.write_text(source)
-        self.addCleanup(lambda: child.exists() and alive(int(child.read_text()))
-                        and os.kill(int(child.read_text()), signal.SIGKILL))
-        result = box.run(['bash', str(instrumented), 'run', '--checkout', str(checkout)],
-                         STUB_UP_OK='1', STUB_CURL_CODE='200')
-        self.assertEqual(result.returncode, 143, result.stdout + result.stderr)
-        if child.exists(): self.assert_gone(int(child.read_text()))
-        self.assert_torn_down_after_up(box)
+        for sig, code in (('TERM', 143), ('INT', 130)):
+            with self.subTest(signal=sig):
+                if sig == 'INT' and signal.getsignal(signal.SIGINT) is signal.SIG_IGN:
+                    # #1103: a background job of a non-interactive shell starts with
+                    # SIGINT ignored, and bash can't trap a signal ignored on entry.
+                    self.skipTest('SIGINT is ignored in this process (a background job), so bash cannot trap it')
+                box = Sandbox(self)
+                child = box.root / 'child.pid'
+                checkout = self.checkout(box, f'echo $$ > "{child}"\nsleep 300\n')
+                instrumented = box.root / 'stack.sh'
+                source = STACK.read_text()
+                source = re.sub(r'^HARNESS=.*$', f'HARNESS="{ROOT}"', source, count=1, flags=re.M)
+                source = source.replace('    SUITE=$!', f'    kill -{sig} $$\n    SUITE=$!')
+                instrumented.write_text(source)
+                # The suite leads its own process group: kill the group, so a
+                # failing run doesn't leave the suite's sleep 300 behind.
+                self.addCleanup(lambda child=child: child.exists() and alive(int(child.read_text()))
+                                and os.killpg(int(child.read_text()), signal.SIGKILL))
+                result = box.run(['bash', str(instrumented), 'run', '--checkout', str(checkout)],
+                                 STUB_UP_OK='1', STUB_CURL_CODE='200')
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                if child.exists(): self.assert_gone(int(child.read_text()))
+                self.assert_torn_down_after_up(box)
 
     def test_background_output_signal_cannot_stop_suite(self):
         box = Sandbox(self)
@@ -1974,6 +2341,128 @@ class StackRunSuiteGroupTests(unittest.TestCase):
         self.assertLess(calls.index(['suite', 'terminated']), last_down)
 
 
+class OtherProjectsTests(unittest.TestCase):
+    """#608: `run` warns about other rag-docker Compose projects that are
+    running, or with RAG_VERIFY_REFUSE_OTHER_PROJECTS=1 refuses to start."""
+
+    checkout = StackRunTeardownTests.checkout
+    NAMES = 'other rag-docker projects are running: rag-docker, rag-kb.'
+
+    def rag_checkout(self, box, name):
+        folder = box.root / name
+        (folder / 'scripts/verify').mkdir(parents=True)
+        (folder / 'docker-compose.yml').write_text('services: {}\n')
+        (folder / 'scripts/verify/stack.sh').write_text('')
+        return folder
+
+    def running(self, box):
+        kb = self.rag_checkout(box, 'kb')
+        live = self.rag_checkout(box, 'live')
+        verify = self.rag_checkout(box, 'verify-checkout')
+        other = box.root / 'other-app'
+        other.mkdir()
+        (other / 'docker-compose.yml').write_text('services: {}\n')
+        rows = [
+            ('rag-kb', f'{kb}/docker-compose.yml'),
+            ('rag-kb', f'{kb}/docker-compose.yml'),
+            ('rag-docker', f'{live}/docker-compose.lan.yml,{live}/docker-compose.yml'),
+            ('rag-verify', f'{verify}/docker-compose.yml,{verify}/docker-compose.verify.yml'),
+            ('other-app', f'{other}/docker-compose.yml'),
+            ('rag-extra', f'{kb}/docker-compose.override.yml'),
+        ]
+        return ''.join(f'{project}\t{files}\n' for project, files in rows)
+
+    def run_stack(self, box, cmd='run', **env):
+        checkout = self.checkout(box, 'echo suite-ran\n')
+        argv = ['bash', str(STACK), cmd] + (['--checkout', str(checkout)] if cmd == 'run' else [])
+        return box.run(argv, STUB_UP_OK='1', STUB_CURL_CODE='200', **env)
+
+    @staticmethod
+    def docker(box):
+        return [c[1:] for c in box.calls() if c[0] == 'docker']
+
+    def ps_calls(self, box):
+        return [c for c in self.docker(box) if c[:1] == ['ps'] and '--format' in c]
+
+    def test_nothing_running_runs_without_a_warning(self):
+        box = Sandbox(self)
+        result = self.run_stack(box)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('suite-ran', result.stdout)
+        self.assertNotIn('other rag-docker projects', result.stderr)
+        ps = self.ps_calls(box)
+        self.assertEqual(len(ps), 1, ps)
+        self.assertIn('label=com.docker.compose.project.config_files', ps[0])
+
+    def test_other_projects_are_named_in_a_warning_and_the_run_goes_on(self):
+        for value in (None, '', '0'):
+            with self.subTest(value=value):
+                box = Sandbox(self)
+                result = self.run_stack(box, STUB_RUNNING=self.running(box),
+                                        RAG_VERIFY_REFUSE_OTHER_PROJECTS=value)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('suite-ran', result.stdout)
+                self.assertIn(self.NAMES, result.stderr)
+                self.assertIn('docker compose -p <name> stop', result.stderr)
+                self.assertIn('RAG_VERIFY_REFUSE_OTHER_PROJECTS=1', result.stderr)
+                docker = self.docker(box)
+                ps = next(i for i, c in enumerate(docker) if c[:1] == ['ps'] and '--format' in c)
+                compose = next(i for i, c in enumerate(docker) if c[:1] == ['compose'])
+                self.assertLess(ps, compose)
+
+    def test_opted_in_refuses_before_anything_is_built(self):
+        box = Sandbox(self)
+        result = self.run_stack(box, STUB_RUNNING=self.running(box), RAG_VERIFY_REFUSE_OTHER_PROJECTS='1')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn(self.NAMES, result.stderr)
+        self.assertIn('docker compose -p <name> stop', result.stderr)
+        self.assertNotIn('suite-ran', result.stdout)
+        self.assertFalse([c for c in self.docker(box) if c[:1] == ['compose']])
+        self.assertFalse(Path(box.env['RAG_VERIFY_LOCK']).exists(), 'the verify lock is released')
+
+    def test_opted_in_with_nothing_running_runs(self):
+        box = Sandbox(self)
+        result = self.run_stack(box, RAG_VERIFY_REFUSE_OTHER_PROJECTS='1')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('suite-ran', result.stdout)
+
+    def test_other_values_are_refused_before_any_docker_command(self):
+        for value in ('yes', '2', 'true', ' 1'):
+            with self.subTest(value=value):
+                box = Sandbox(self)
+                result = self.run_stack(box, STUB_RUNNING=self.running(box),
+                                        RAG_VERIFY_REFUSE_OTHER_PROJECTS=value)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn('RAG_VERIFY_REFUSE_OTHER_PROJECTS', result.stderr)
+                self.assertEqual(self.docker(box), [])
+
+    def test_up_does_not_check(self):
+        box = Sandbox(self)
+        self.run_stack(box, cmd='up', STUB_RUNNING=self.running(box), RAG_VERIFY_REFUSE_OTHER_PROJECTS='1')
+        self.assertTrue(self.docker(box), 'up called Docker')
+        self.assertEqual(self.ps_calls(box), [])
+
+    def test_down_does_not_check(self):
+        box = Sandbox(self)
+        result = self.run_stack(box, cmd='down', STUB_RUNNING=self.running(box),
+                                RAG_VERIFY_REFUSE_OTHER_PROJECTS='1')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.docker(box), 'down called Docker')
+        self.assertEqual(self.ps_calls(box), [])
+        self.assertNotIn('other rag-docker projects', result.stderr)
+
+    def test_a_failed_docker_ps_finds_nothing(self):
+        # A failed `docker ps` neither warns nor refuses, even when opted in.
+        for value in ('0', '1'):
+            with self.subTest(value=value):
+                box = Sandbox(self)
+                result = self.run_stack(box, STUB_PS_FAIL='1', RAG_VERIFY_REFUSE_OTHER_PROJECTS=value)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('suite-ran', result.stdout)
+                self.assertNotIn('other rag-docker projects', result.stderr)
+                self.assertEqual(len(self.ps_calls(box)), 1)
+
+
 class CraftedPackageWriteTests(unittest.TestCase):
     """#184: a package the host writes for the API to import is written under
     a .part name in the same folder and renamed into place, because on Docker
@@ -1988,6 +2477,48 @@ class CraftedPackageWriteTests(unittest.TestCase):
                 self.assertEqual(len(opened), count, opened)
                 self.assertEqual(set(opened), {var}, 'written straight to the final name')
                 self.assertEqual(source.count(var + '.replace('), count)
+
+
+class RetrievalSettingsRequestTests(unittest.TestCase):
+    """#1161: a request the API refuses shows which one and why, and is not
+    sent again, so a refusal the suite meets is never hidden by a retry."""
+
+    def test_a_refused_request_prints_the_response_and_fails(self):
+        seen = []
+        body = json.dumps({'detail': {'error_code': 'IMPORT_IN_PROGRESS', 'message': 'Already running.'}})
+
+        class Refuse(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.command, self.path))
+                self.send_response(409)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+            do_POST = do_GET
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), Refuse)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+
+        spec = importlib.util.spec_from_file_location('retrieval_settings', VERIFY / 'retrieval_settings.py')
+        module = importlib.util.module_from_spec(spec)
+        self.addCleanup(setattr, sys, 'path', list(sys.path))
+        spec.loader.exec_module(module)
+        errors = io.StringIO()
+        with unittest.mock.patch.object(module.auth_headers, 'headers',
+                                        return_value={'Cookie': 'rag_session=not-for-the-log'}), \
+             contextlib.redirect_stderr(errors), \
+             self.assertRaises(urllib.error.HTTPError) as raised:
+            module.run(f'http://127.0.0.1:{server.server_port}', 'VFY_Any', 'unused.tar.gz')
+        raised.exception.close()
+        self.assertEqual(raised.exception.code, 409)
+        self.assertEqual(seen, [('GET', '/retrieval/config/VFY_Any')])
+        self.assertEqual(errors.getvalue(), f'GET /retrieval/config/VFY_Any: HTTP 409: {body}\n')
 
 
 @unittest.skipUnless(shutil.which('sha256sum'), 'needs sha256sum (it runs in the ollama image)')
@@ -2059,6 +2590,22 @@ class ModelSyncTests(unittest.TestCase):
         self.assertEqual(outside.read_bytes(), b'untouched')
         self.assert_same_files()
 
+    def test_directory_symlink_in_the_copy_is_removed_not_followed(self):
+        # #156: a directory symlink planted in the copy is deleted before the
+        # sync, so one sync completes the copy and its target is left alone.
+        outside = self.copy.parent / 'outside'
+        outside.mkdir()
+        (outside / 'keep.txt').write_bytes(b'untouched')
+        (self.copy / 'models').mkdir()
+        (self.copy / 'models/manifests').symlink_to(outside, target_is_directory=True)
+        result = self.sync()
+        self.assertIn('copied=2 repaired=0 removed=1', result.stdout)
+        self.assertFalse((self.copy / 'models/manifests').is_symlink())
+        self.assertTrue((self.copy / 'models/manifests').is_dir())
+        self.assert_same_files()
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), ['keep.txt'])
+        self.assertEqual((outside / 'keep.txt').read_bytes(), b'untouched')
+
     def test_a_live_blob_that_does_not_match_its_name_warns(self):
         bad = self.live / 'models/blobs/sha256-0000'
         bad.write_bytes(b'x')
@@ -2123,6 +2670,174 @@ class LlmSplitExternalSkipTests(unittest.TestCase):
         self.assertIn('0 passed, 0 failed, 1 skipped', out.stdout)
         self.assertEqual(sandbox.calls(), [], 'no docker or curl call in external-Ollama mode')
 
+
+def suite_function(suite, start, end='\n}\n'):
+    """The text of one shell function of a verify suite, from `start` to its closing brace."""
+    text = (VERIFY / suite).read_text()
+    assert text.count(start) == 1, (suite, start)
+    first = text.index(start)
+    return text[first:text.index(end, first) + len(end)]
+
+
+# A scripted `curl` for a sliced suite helper: it records its arguments, writes
+# $BODY (when set) to the -o file, prints $CODE and exits $EXIT, as curl does.
+CURL_STUB = textwrap.dedent(r"""
+    curl() {
+      local out="" prev="" a
+      for a in "$@"; do [ "$prev" = -o ] && out="$a"; prev="$a"; done
+      printf 'curl' >> "$CALLS"; printf '\x1f%s' "$@" >> "$CALLS"; echo >> "$CALLS"
+      [ -n "${BODY+set}" ] && [ -n "$out" ] && printf '%s' "$BODY" > "$out"
+      printf '%s' "$CODE"
+      return "$EXIT"
+    }
+""")
+
+
+class IngestUploadFailureTests(unittest.TestCase):
+    """#268: 02_ingest.sh's ingest() on a failed upload, run on the host with curl scripted.
+
+    It prints curl's exit code, the HTTP status and the body, returns 1, and
+    leaves {} in the job file, never a previous job's record.
+    """
+
+    PREVIOUS = '{"job_id":"old","status":"completed","chunks_stored":9}'
+
+    def run_ingest(self, code, exit_status=0, body=None, previous=None):
+        box = Sandbox(self)
+        job = box.root / 'vfy_job.json'
+        calls = box.root / 'calls'
+        if previous is not None:
+            job.write_text(previous)
+        function = suite_function('02_ingest.sh', 'ingest() {').replace('/tmp/vfy_job.json', str(job))
+        stubs = CURL_STUB + textwrap.dedent(r"""
+            wait_for_job() { printf 'wait_for_job\x1f%s\n' "$*" >> "$CALLS"; echo completed; }
+            api_get() { printf 'api_get\x1f%s\n' "$*" >> "$CALLS"; printf '{"job_id":"j_1","status":"completed"}'; }
+        """)
+        env = dict(API='http://localhost:9/api', CALLS=str(calls), CODE=code, EXIT=str(exit_status))
+        if body is not None:
+            env['BODY'] = body
+        result = box.run(['bash', '-c', f'{stubs}\n{function}\n'
+                          'ingest VfyIngest fixed 200 40 a.txt b.txt; echo "RC=$?"'], **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = calls.read_text().splitlines() if calls.exists() else []
+        return result, job.read_text() if job.exists() else None, lines
+
+    def test_an_http_error_prints_its_status_and_body_and_leaves_an_empty_record(self):
+        body = '{"error":{"code":"INVALID_PARAMETER","message":"chunk_size"}}'
+        result, job, lines = self.run_ingest('422', body=body, previous=self.PREVIOUS)
+        self.assertIn('RC=1', result.stdout)
+        self.assertIn('Upload failed: curl exit=0 HTTP=422; response body follows:\n' + body, result.stderr)
+        self.assertEqual(job, '{}')
+        self.assertEqual([line.split('\x1f')[0] for line in lines], ['curl'])
+
+    def test_a_transport_failure_never_leaves_the_previous_record(self):
+        result, job, _ = self.run_ingest('000', exit_status=7, previous=self.PREVIOUS)
+        self.assertIn('RC=1', result.stdout)
+        self.assertIn('Upload failed: curl exit=7 HTTP=000; response body follows:\n', result.stderr)
+        self.assertNotIn('"old"', result.stderr)
+        self.assertNotIn('No such file', result.stderr)
+        self.assertEqual(job, '{}')
+
+    def test_a_success_status_without_a_job_id_fails(self):
+        result, job, _ = self.run_ingest('200', body='{"status":"queued"}', previous=self.PREVIOUS)
+        self.assertIn('RC=1', result.stdout)
+        self.assertIn('curl exit=0 HTTP=200', result.stderr)
+        self.assertEqual(job, '{}')
+
+    def test_an_accepted_upload_waits_and_saves_the_job_record(self):
+        result, job, lines = self.run_ingest('202', body='{"job_id":"j_1"}', previous=self.PREVIOUS)
+        self.assertIn('RC=0', result.stdout)
+        self.assertNotIn('Upload failed', result.stderr)
+        self.assertEqual(job, '{"job_id":"j_1","status":"completed"}')
+        self.assertEqual(lines[1:], ['wait_for_job\x1f/ingest/job/j_1 900', 'api_get\x1f/ingest/job/j_1'])
+        request = lines[0].split('\x1f')[1:]
+        self.assertEqual(request[request.index('-X') + 1], 'POST')
+        self.assertIn('http://localhost:9/api/ingest/upload', request)
+        self.assertIn('files=@a.txt', request)
+        self.assertIn('files=@b.txt', request)
+
+
+class BusyJobDetailTests(unittest.TestCase):
+    """#595: the detail of 02_ingest.sh's "the ingest job still completes" survives any job record."""
+
+    def detail(self, record):
+        text = (VERIFY / '02_ingest.sh').read_text()
+        at = text.index('check "the ingest job still completes"')
+        start = text.index('$(python3 -c "', at) + len('$(python3 -c "')
+        code = text[start:text.index('")"', start)]
+        box = Sandbox(self)
+        path = box.root / 'vfy_busy_job.json'
+        if record is not None:
+            path.write_text(record)
+        result = box.run(['python3', '-c', code.replace('/tmp/vfy_busy_job.json', str(path))])
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        return result.stdout.strip()
+
+    def test_an_object_record_gives_its_failures_and_errors(self):
+        self.assertEqual(self.detail('{"files_failed": 1, "errors": ["x.txt: boom"]}'),
+                         'files_failed=1 errors=["x.txt: boom"]')
+
+    def test_a_record_that_is_not_an_object_falls_back_to_its_text(self):
+        for record in ('["a", "b"]', '"busy"', 'null', '42'):
+            with self.subTest(record=record):
+                self.assertEqual(self.detail(record + '\n'), 'job record is not an object: ' + record)
+
+    def test_the_fallback_is_bounded(self):
+        out = self.detail(json.dumps(['x' * 50] * 20))
+        self.assertEqual(len(out), len('job record is not an object: ') + 300)
+
+    def test_an_unreadable_record_says_so(self):
+        self.assertEqual(self.detail('not json'), 'job record unreadable')
+        self.assertEqual(self.detail(None), 'job record unreadable')
+
+
+class AnswerLengthTests(unittest.TestCase):
+    """#595: 03_query.sh's ask keeps the HTTP status, and answer_length's detail shows it."""
+
+    OLD = '{"answer":"an old answer from an earlier request"}'
+
+    def ask(self, code, exit_status=0, body=None):
+        box = Sandbox(self)
+        answer, status, calls = box.root / 'vfy_ans.json', box.root / 'vfy_ans.code', box.root / 'calls'
+        answer.write_text(self.OLD)
+        status.write_text('200')
+        functions = (suite_function('03_query.sh', 'ask() {')
+                     + suite_function('03_query.sh', 'answer_length() {', 'ENDPY\n}\n'))
+        functions = functions.replace('/tmp/vfy_ans.json', str(answer)).replace('/tmp/vfy_ans.code', str(status))
+        stubs = CURL_STUB + '_rag_require_lock_owner() { echo lock >> "$CALLS"; }\n'
+        env = dict(API='http://localhost:9/api', C='VfyQuery', CALLS=str(calls), CODE=code, EXIT=str(exit_status))
+        if body is not None:
+            env['BODY'] = body
+        result = box.run(['bash', '-c', f'{stubs}\n{functions}\nask flat end_user false; answer_length $?'], **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = calls.read_text().splitlines()
+        return result.stdout.strip(), status.read_text() if status.exists() else None, lines
+
+    def test_an_answer_gives_its_length_and_the_status_is_kept(self):
+        out, status, lines = self.ask('200', body='{"answer":"Managers approve overtime."}')
+        self.assertEqual(out, str(len('Managers approve overtime.')))
+        self.assertEqual(status, '200')
+        self.assertEqual([line.split('\x1f')[0] for line in lines], ['lock', 'curl'])
+        request = lines[1].split('\x1f')[1:]
+        self.assertEqual(request[request.index('-m') + 1], '600')
+        self.assertEqual(request[request.index('-X') + 1], 'POST')
+        self.assertIn('http://localhost:9/api/query', request)
+        self.assertEqual(json.loads(request[request.index('-d') + 1]),
+                         {'question': 'who approves overtime?', 'collection': 'VfyQuery', 'retrieval_mode': 'flat',
+                          'top_k': 3, 'alpha': 0.5, 'include_citations': False, 'response_format': 'end_user'})
+
+    def test_an_error_body_gives_the_status_and_the_body(self):
+        out, _, _ = self.ask('500', body='{"error": {"code": "LLM_UNAVAILABLE"}}')
+        self.assertEqual(out, 'error: HTTP 500: {"error": {"code": "LLM_UNAVAILABLE"}}')
+
+    def test_an_empty_body_gives_the_status(self):
+        out, _, _ = self.ask('200', body='')
+        self.assertEqual(out, 'error: no response (curl exit 0, HTTP 200)')
+
+    def test_a_transport_failure_never_reads_the_old_answer(self):
+        out, status, _ = self.ask('000', exit_status=28)
+        self.assertEqual(out, 'error: no response (curl exit 28, HTTP 000)')
+        self.assertEqual(status, '000')
 
 if __name__ == '__main__':
     unittest.main()

@@ -109,6 +109,8 @@ done
 echo "The stack's running containers will be stopped (not removed)."
 rb_confirm "Go on?"
 
+# For the start command at the end.
+rb_start_info || true
 rb_stop
 
 # Each archive is extracted into a new staging folder inside its volume first.

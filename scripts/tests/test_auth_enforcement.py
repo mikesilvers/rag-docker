@@ -35,6 +35,7 @@ X = "VfyAuthNoSuch"
 PROTECTED = (
     ("GET", "/collections"), ("POST", "/collections"), ("DELETE", f"/collections/{X}?confirm=true"),
     ("POST", "/query"), ("GET", f"/retrieval/config/{X}"), ("POST", "/retrieval/config"),
+    ("GET", f"/answer/config/{X}"), ("POST", "/answer/config"),
     ("POST", "/ingest/upload"), ("GET", "/ingest/job/nope"), ("GET", "/ingest/jobs"), ("GET", f"/ingest/config/{X}"),
     ("POST", "/ingest/config"),
     ("POST", "/goldstandard/generate"), ("GET", "/goldstandard/session/gs_nope"), ("GET", "/goldstandard/sessions"),
@@ -59,6 +60,8 @@ PROTECTED = (
     ("GET", "/auth/mfa"), ("POST", "/auth/mfa/enroll"), ("POST", "/auth/mfa/enroll/confirm"),
     ("POST", "/auth/mfa/recovery-codes"), ("POST", "/auth/mfa/disable"), ("POST", "/auth/mfa/policy"),
     ("POST", "/auth/users/nobody/reset-mfa"),
+    # The anonymous Q&A setting (#1109); its question route is public.
+    ("GET", "/anonymous-qa/settings"), ("PUT", "/anonymous-qa/settings"),
 )
 
 

@@ -1,0 +1,38 @@
+# Hosted answer model (#1105): questions are answered by Claude through the
+# Anthropic API instead of the local answer model. Opt-in, and only together
+# with the base file:
+#
+#   ANTHROPIC_API_KEY_FILE=~/.config/rag-docker/anthropic_api_key \
+#     docker compose -f docker-compose.yml -f docker-compose.anthropic.yml up -d
+#
+# and after any of the other mode files, when you use one of them too.
+#
+# DATA LEAVES THIS HOST: each question, the passages retrieved for it (with their
+# file names, in the engineer format), the collection's answer instructions (its
+# saved rules, scope, set replies and hand-off topics) and the names of the exact
+# references shown above the answer ("Rivers 4:8") are sent to Anthropic, and
+# Anthropic bills your account for them. A saved temperature and the references'
+# text aren't sent.
+# Embeddings, retrieval, document preparation and gold standard pairs stay on
+# this host.
+#
+# What this changes: only the api service. It gets the provider, the model and
+# the key file, mounted as a Compose secret at /run/secrets/anthropic_api_key.
+# On the host, in the shell or in .env:
+# - ANTHROPIC_API_KEY_FILE: the path of a file that holds only the key. Keep it
+#   outside this folder, readable only by you (chmod 600);
+# - ANTHROPIC_MODEL: a Claude model ID. Default: claude-opus-5-5.
+# The key is read when the API starts: after changing it, add --force-recreate api.
+#
+# See README "Hosted Claude (Anthropic API)".
+services:
+  api:
+    environment:
+      ANSWER_LLM_PROVIDER: anthropic
+      ANTHROPIC_MODEL: "${ANTHROPIC_MODEL:-}"
+      ANTHROPIC_API_KEY_FILE: /run/secrets/anthropic_api_key
+    secrets:
+      - anthropic_api_key
+secrets:
+  anthropic_api_key:
+    file: "${ANTHROPIC_API_KEY_FILE:?set it to the path of the file that holds your Anthropic API key}"

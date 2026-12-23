@@ -1,11 +1,21 @@
 import re
 import sys
 
-from pydantic import ValidationError, field_validator
+from pydantic import SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 # The LLM when LLM_MODEL isn't set (#647).
 DEFAULT_LLM_MODEL = "llama3.1:8b"
+# The Claude model when ANTHROPIC_MODEL isn't set (#1105).
+DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
+# Each anonymous Q&A limit's allowed range (#1109).
+_ANONYMOUS_LIMITS = {
+    "anonymous_qa_per_address_per_minute": (1, 1000),
+    "anonymous_qa_per_minute": (1, 10000),
+    "anonymous_qa_per_day": (0, 1000000),
+    "anonymous_qa_max_running": (1, 32),
+    "anonymous_qa_max_question_chars": (1, 4000),
+}
 
 
 class Settings(BaseSettings):
@@ -33,6 +43,18 @@ class Settings(BaseSettings):
     llm_model: str = DEFAULT_LLM_MODEL
     build_llm_model: str = ""
     answer_llm_model: str = ""
+    # Who answers questions (#1105): `ollama`, the local answer model above, or
+    # `anthropic`, a hosted Claude model. With `anthropic`, each question, the
+    # passages retrieved for it (with their source file names in the engineer
+    # format), the collection's answer instructions and the names of the
+    # references shown (#1107) leave this host. The three settings below are
+    # used, and checked, only then. The key comes from exactly one of the last
+    # two and is read once, at start; code reads `hosted_answers` below, never
+    # the provider.
+    answer_llm_provider: str = "ollama"
+    anthropic_model: str = DEFAULT_ANTHROPIC_MODEL
+    anthropic_api_key: SecretStr = SecretStr("")
+    anthropic_api_key_file: str = ""
     embed_model: str = "nomic-embed-text"
     upload_dir: str = "/app/uploads"
     # Retained original documents, content-addressed per collection. Kept in
@@ -42,6 +64,9 @@ class Settings(BaseSettings):
     # Written export packages. A host bind mount, not a named volume: the
     # whole point is that the user can pick the file up and carry it away.
     exports_dir: str = "/app/exports"
+    # Text sources of exact references (#1107), one JSON file each, mounted
+    # read-only by docker-compose.references.yml. The folder is absent without it.
+    references_dir: str = "/app/references"
     # How long a package this instance exported stays in exports_dir when nobody
     # downloads it (#677), in whole hours, 1 to 720. Counted from the export's
     # finish; the sweep (services/package_retention.py) deletes it after that.
@@ -84,6 +109,20 @@ class Settings(BaseSettings):
     # collection or its data (auth/policy.py QUERY_ONLY_REFUSED) with
     # 403 QUERY_ONLY; collections are loaded on the host with `python -m loader`.
     rag_query_only: bool = False
+    # Anonymous questions to one collection (#1109), set to true only by
+    # docker-compose.anonymous-qa.yml. Then an Engineer opens one collection
+    # with PUT /anonymous-qa/settings, and POST /anonymous-qa/query answers
+    # questions on it without an account (routers/anonymous_qa.py).
+    rag_anonymous_qa: bool = False
+    # Its limits (#1109), also set by the overlay: questions admitted from one
+    # client address and from all addresses in any 60 seconds, per UTC day
+    # (0 = no daily cap, refused with the hosted model), answered at once, and
+    # the characters in a question.
+    anonymous_qa_per_address_per_minute: int = 5
+    anonymous_qa_per_minute: int = 20
+    anonymous_qa_per_day: int = 500
+    anonymous_qa_max_running: int = 2
+    anonymous_qa_max_question_chars: int = 1000
     # The audit log (#29): append-only JSON Lines in the ingest_uploads volume,
     # rotated by size (services/audit.py). The folder is its own setting so
     # tests that point upload_dir elsewhere don't find an audit/ folder there.
@@ -105,7 +144,7 @@ class Settings(BaseSettings):
     max_preparation_bytes: int = 20 * 1024 * 1024 * 1024
 
     @field_validator("auth_cookie_secure", "rag_lan_mode", "rag_query_only", "rag_external_ollama",
-                     "audit_log_questions", mode="before")
+                     "audit_log_questions", "rag_anonymous_qa", mode="before")
     @classmethod
     def _exact_boolean(cls, value, info):
         # pydantic would read "1", "yes" or "on" as true. A typo in a security
@@ -172,6 +211,66 @@ class Settings(BaseSettings):
             raise ValueError("AUDIT_LOG_KEEP must be 1 to 1000")
         return value
 
+    @field_validator("anonymous_qa_per_address_per_minute", "anonymous_qa_per_minute", "anonymous_qa_per_day",
+                     "anonymous_qa_max_running", "anonymous_qa_max_question_chars")
+    @classmethod
+    def _anonymous_limits(cls, value, info):
+        low, high = _ANONYMOUS_LIMITS[info.field_name]
+        if not low <= value <= high:
+            raise ValueError(f"{info.field_name.upper()} must be {low} to {high}")
+        return value
+
+    @field_validator("answer_llm_provider", mode="before")
+    @classmethod
+    def _provider(cls, value):
+        # A typo must not quietly choose where questions are sent (#1105).
+        if value in ("", "ollama", "anthropic"):
+            return value or "ollama"
+        raise ValueError("ANSWER_LLM_PROVIDER must be exactly ollama or anthropic")
+
+    @model_validator(mode="after")
+    def _hosted_model(self):
+        # No message here may hold the key or the file's content (#1105).
+        if not self.hosted_answers:
+            return self
+        self.anthropic_model = self.anthropic_model or DEFAULT_ANTHROPIC_MODEL
+        if not re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", self.anthropic_model):
+            raise ValueError("ANTHROPIC_MODEL must be a Claude model ID: 1 to 100 letters, digits "
+                             "and . _ : -")
+        given, path = self.anthropic_api_key.get_secret_value(), self.anthropic_api_key_file
+        if bool(given) == bool(path):
+            raise ValueError("ANSWER_LLM_PROVIDER=anthropic needs exactly one of ANTHROPIC_API_KEY_FILE "
+                             f"and ANTHROPIC_API_KEY; {'both are' if given else 'neither is'} set")
+        source, key = "ANTHROPIC_API_KEY", given.encode("utf-8", "replace")
+        if path:
+            source = "ANTHROPIC_API_KEY_FILE"
+            try:
+                with open(path, "rb") as file:
+                    key = file.read(4096)
+            except (OSError, ValueError) as error:
+                raise ValueError(f"{source} can't be read ({type(error).__name__})") from None
+        key = key.strip()
+        if not key:
+            raise ValueError(f"{source} holds no key: it is empty")
+        if not re.fullmatch(rb"[\x21-\x7e]{1,1000}", key):
+            raise ValueError(f"{source} doesn't hold a key: it must be one line of at most 1000 "
+                             "printable ASCII characters, without spaces")
+        self.anthropic_api_key = SecretStr(key.decode("ascii"))
+        return self
+
+    @model_validator(mode="after")
+    def _anonymous_cap(self):
+        # Each anonymous question may be billed with the hosted model (#1109).
+        if self.rag_anonymous_qa and self.hosted_answers and self.anonymous_qa_per_day == 0:
+            raise ValueError("RAG_ANONYMOUS_QA=true with ANSWER_LLM_PROVIDER=anthropic needs "
+                             "ANONYMOUS_QA_PER_DAY above 0, a daily cap on paid questions")
+        return self
+
+    @property
+    def hosted_answers(self) -> bool:
+        """Whether the Anthropic API answers questions, not the local answer model (#1105)."""
+        return self.answer_llm_provider == "anthropic"
+
     @property
     def build_model(self) -> str:
         """The LLM for preparation and gold standard generation (#671)."""
@@ -184,6 +283,9 @@ class Settings(BaseSettings):
 
     class Config:
         env_file = ".env"
+        # A ValidationError's text would otherwise show the values given, the
+        # Anthropic key included (#1105).
+        hide_input_in_errors = True
 
 
 def refusal_lines(error: ValidationError) -> list[str]:

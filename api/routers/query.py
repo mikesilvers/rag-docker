@@ -10,9 +10,12 @@ from auth import access
 from models.schemas import QueryRequest, QueryResponse
 from config import settings
 from services import audit, metrics
+from services.answer_config import InvalidAnswerSettings
+from services.reference_source import InvalidReferenceSource
 from services import rag_pipeline
 from services import weaviate_client as wc
-from utils import api_error, collection_check_unavailable
+from services.anthropic_client import AnswerModelError
+from utils import answer_settings_invalid, api_error, collection_check_unavailable, reference_source_invalid
 
 router = APIRouter(prefix="/query")
 _log = logging.getLogger(__name__)
@@ -34,7 +37,40 @@ def _unavailable(collection: str, exc: rag_pipeline.ServiceUnavailable) -> JSONR
     return api_error(503, "SERVICE_UNAVAILABLE", message, detail={"collection": collection})
 
 
-@router.post("", response_model=QueryResponse)
+# A failure of the hosted answer model (#1105): status, code and what went wrong,
+# by AnswerModelError.reason. Never 401 or 403, which mean the caller's own login.
+_HOSTED_FAILURES = {
+    "unavailable": (503, "SERVICE_UNAVAILABLE",
+                    "the Anthropic API could not be reached, timed out or returned an error. "
+                    "Try again when the Anthropic API is available."),
+    "rate_limited": (503, "ANSWER_MODEL_ERROR",
+                     "the Anthropic API's rate limit for this instance's key is reached. Try again later."),
+    "key_refused": (502, "ANSWER_MODEL_ERROR",
+                    "the Anthropic API refused this instance's API key. Its operator has to check the key."),
+    "billing": (502, "ANSWER_MODEL_ERROR",
+                "the Anthropic API reported a billing problem. This instance's operator has to check "
+                "its Anthropic account."),
+    "model_not_found": (502, "ANSWER_MODEL_ERROR",
+                        "the Anthropic API doesn't offer the configured model to this instance's key. "
+                        "Its operator has to check ANTHROPIC_MODEL."),
+    "request_refused": (502, "ANSWER_MODEL_ERROR",
+                        "the Anthropic API refused the request. The API log has its status and request ID."),
+    "declined": (502, "ANSWER_MODEL_ERROR", "the hosted model declined to answer it."),
+    "incomplete": (502, "ANSWER_MODEL_ERROR", "the hosted model's answer was cut off or empty. Try again."),
+}
+
+
+def _hosted_failure(collection: str, exc: AnswerModelError) -> JSONResponse:
+    """The error for a failed hosted call; services/anthropic_client.py logged its cause."""
+    status, code, message = _HOSTED_FAILURES[exc.reason]
+    detail = {"collection": collection}
+    if exc.reason != "unavailable":
+        detail["reason"] = exc.reason
+    return api_error(status, code, f"The question was not answered: {message}", detail=detail)
+
+
+# Unset, not null: a citation leaves out what isn't known of its origin (#1108).
+@router.post("", response_model=QueryResponse, response_model_exclude_unset=True)
 async def run_query(body: QueryRequest, request: Request = None):
     # The audit record's parameters (#29); the question only when the operator
     # turned AUDIT_LOG_QUESTIONS on, and never the answer.
@@ -66,13 +102,26 @@ async def run_query(body: QueryRequest, request: Request = None):
     except rag_pipeline.ServiceUnavailable as exc:
         # The cause is logged, not sent (#373).
         return _unavailable(body.collection, exc)
+    except AnswerModelError as exc:
+        return _hosted_failure(body.collection, exc)
+    except InvalidAnswerSettings:
+        # Logged where it was read; an answer without the rules would be wrong (#1106).
+        return answer_settings_invalid(body.collection, "The question was not answered")
+    except InvalidReferenceSource:
+        # Also logged where it was read. Without the source a model would write
+        # the text of a reference itself (#1107).
+        return reference_source_invalid(
+            body.collection, f"The reference source of '{body.collection}' can't be used. The question was not "
+                             "answered. The API's log says what is wrong with it.")
 
-    await metrics.record(
-        collection=body.collection,
-        retrieval_mode=body.retrieval_mode,
-        retrieval_ms=result["retrieval_latency_ms"],
-        llm_ms=result["llm_latency_ms"],
-        chunks_retrieved=result["chunks_retrieved"],
-    )
+    # A reply without a model call has no latency to count (#1107).
+    if result["answer"] != result.get("reference_text"):
+        await metrics.record(
+            collection=body.collection,
+            retrieval_mode=body.retrieval_mode,
+            retrieval_ms=result["retrieval_latency_ms"],
+            llm_ms=result["llm_latency_ms"],
+            chunks_retrieved=result["chunks_retrieved"],
+        )
 
     return QueryResponse(**result)

@@ -199,7 +199,7 @@ class GenerationInProgressTests(ApiCase):
 
         async def chat(system, user):
             calls.append(user)
-            if len(calls) > 1:
+            if len(calls) == 2:
                 held.set()
                 await release.wait()
             return VALID_REPLY

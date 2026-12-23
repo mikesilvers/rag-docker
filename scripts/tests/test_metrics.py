@@ -36,7 +36,7 @@ ROOT = Path(__file__).resolve().parents[2]
 RING = 500          # the ring size, unchanged
 LIMIT = 1000        # the most lines metrics.jsonl may hold
 QUESTION = {"question": "who approves overtime?", "collection": "Coll", "top_k": 3}
-ANSWER = {"answer": "Managers approve overtime.", "citations": None,
+ANSWER = {"answer": "Managers approve overtime.", "reference_text": None, "citations": None,
           "retrieval_latency_ms": 12, "llm_latency_ms": 34, "chunks_retrieved": 3}
 
 

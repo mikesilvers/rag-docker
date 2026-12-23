@@ -742,7 +742,11 @@ class ReviewerCoverageTests(AuditTestCase):
             # Per-collection access (#606); its refusals elsewhere are written directly.
             "collection.access",
             # Groups for collection access (#784).
-            "admin.group.create", "admin.group.rename", "admin.group.members", "admin.group.delete"})
+            "admin.group.create", "admin.group.rename", "admin.group.members", "admin.group.delete",
+            # A collection's answer settings (#1106).
+            "answer.config",
+            # Anonymous questions (#1109): which collection is open to them.
+            "anonymous-qa.settings"})
         # Not recorded (D3): other GETs, job polling, gold-standard generate/edit/regenerate.
         # A preparation job's cancel is an action, not polling (#638).
         for method, path in audit.ACTIONS:
@@ -759,12 +763,15 @@ class ReviewerCoverageTests(AuditTestCase):
         # The settings routes answer 404 for a collection that doesn't exist (#606).
         with patch("services.ingest_config.save", lambda cfg: cfg), \
                 patch("services.retrieval_config.save", lambda cfg: cfg), \
+                patch("services.answer_config.save", lambda cfg: cfg), \
                 patch("services.weaviate_client.collection_exists", AsyncMock(return_value=True)):
             self.assertEqual(self.client.post("/ingest/config", headers=self.session("dev"),
                                               json={"collection": "Docs"}).status_code, 201)
             self.assertEqual(self.client.post("/retrieval/config", headers=self.session("dev"),
                                               json={"collection": "Docs"}).status_code, 201)
-        for action in ("ingest.config", "retrieval.config"):
+            self.assertEqual(self.client.post("/answer/config", headers=self.session("dev"),
+                                              json={"collection": "Docs"}).status_code, 201)
+        for action in ("ingest.config", "retrieval.config", "answer.config"):
             record = self.last(action)
             self.assertEqual((record["actor"], record["role"], record["collection"], record["result"],
                               record["status_code"]), ("dev", "developer", "Docs", "success", 201))

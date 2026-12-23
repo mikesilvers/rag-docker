@@ -4,7 +4,7 @@
 # live stack (#152).
 #
 #   bash scripts/verify/stack.sh run [--checkout DIR] [--telemetry [--telemetry-pin FILE] | --lan | --query-only | --external-ollama] [suite ...]
-#   bash scripts/verify/stack.sh up [--checkout DIR] [--pull] [--telemetry [--telemetry-pin FILE] | --lan | --query-only | --external-ollama]
+#   bash scripts/verify/stack.sh up [--checkout DIR] [--telemetry [--telemetry-pin FILE] | --lan | --query-only | --external-ollama]
 #   bash scripts/verify/stack.sh down
 #
 # `run` brings the verify project up, runs that checkout's all.sh against it
@@ -16,6 +16,7 @@
 # helpers stop the orphaned suite (see lock.sh). `up` leaves the project running and prints the
 # environment that points docker compose and the suites at it; `down` removes
 # it. --checkout picks the checkout to build and test (default: this one).
+# `run` also warns when other rag-docker compose projects are running, or refuses with RAG_VERIFY_REFUSE_OTHER_PROJECTS=1 (#608).
 #
 # The verify project is compose project `rag-verify` on port RAG_VERIFY_PORT
 # (default 8081; 8080 is refused), with its own empty volumes, its own image
@@ -38,7 +39,15 @@
 # any published port but the proxy on loopback at the verify port; a mount
 # other than a volume or a read-only bind from inside the checkout (never its
 # exports folder), apart from the api's own exports folder; the Docker socket.
-# It can't see env_file, which compose merges into the environment.
+# env_file, which compose merges into the environment, is read from `docker
+# compose config --no-env-resolution` and refused; a Compose that can't run
+# that fails the check (#156). Two more ways to load a host file don't show
+# there, so they are checked on disk (#1144): a top-level include in a compose
+# file this script loads is refused, and so is a top-level line there that isn't
+# a plainly written key, which could hide one; a .env in the checkout that
+# resolves outside it is refused. What the caller sets is not checked: shell
+# variables, COMPOSE_ENV_FILES, and a .env in the folder this script runs from
+# when that isn't the checkout.
 #
 # --lan (#26) runs the verify project in LAN mode. It comes up in its default
 # configuration first, where the first Engineer (vfy-engineer) is created, as
@@ -96,6 +105,10 @@
 # What this does not do: the suites, and anything else the checkout runs on the
 # host, still have full access to Docker. It keeps verification away from the
 # live stack by accident, not from hostile code; that is the security review's.
+# The verify containers can also reach the host's ports through
+# host.docker.internal, the live stack's 8080 included: an accepted residual
+# risk (#156), since the suites already have full access to Docker and
+# external-Ollama mode needs that path.
 set -uo pipefail
 
 PROJECT=rag-verify
@@ -147,7 +160,6 @@ if [ "$CMD" = query-only-mode ]; then
   [ "${RAG_VERIFY_QUERY_ONLY:-}" = 1 ] || fail "query-only-mode runs only in a stack.sh run --query-only"
 fi
 CHECKOUT="$HARNESS"
-PULL=""
 TELEMETRY=0
 LAN=0
 QUERY_ONLY=0
@@ -183,9 +195,6 @@ while [ "$#" -gt 0 ]; do
     --disabled)
       [ "$CMD" = telemetry-mode ] || usage
       OTEL_ENABLED=false; shift ;;
-    --pull)
-      [ "$CMD" = up ] || usage
-      PULL=1; shift ;;
     -*) usage ;;
     *)
       [ "$CMD" = run ] || usage
@@ -211,6 +220,15 @@ for arg in ${ARGS[@]+"${ARGS[@]}"}; do
       || fail "'all' runs every suite, and only as the one suite name of run --external-ollama."
   fi
 done
+
+# Other rag-docker projects (#608): run warns about them, or with 1 refuses.
+REFUSE_OTHERS="${RAG_VERIFY_REFUSE_OTHER_PROJECTS:-0}"
+if [ "$CMD" = run ]; then
+  case "$REFUSE_OTHERS" in
+    0|1) ;;
+    *) fail "RAG_VERIFY_REFUSE_OTHER_PROJECTS must be 1 (refuse) or 0 (warn), not '$REFUSE_OTHERS'." ;;
+  esac
+fi
 
 PORT="${RAG_VERIFY_PORT:-8081}"
 case "$PORT" in
@@ -465,9 +483,12 @@ IMAGEPY
 
 # Runs in the throwaway container: /live is the live store (read-only), /copy
 # the verify copy. Every file is compared by sha256 and copied when missing or
-# different; files the live store doesn't have are removed.
+# different; files the live store doesn't have are removed. Symlinks in the
+# copy are deleted first, never followed (#156).
 SYNC='set -euo pipefail
 copied=0; repaired=0; removed=0
+# Symlinks in the copy go first, so none can divert a copy (#156).
+while IFS= read -r -d "" l; do rm -f "$l"; removed=$((removed + 1)); done < <(find /copy -type l -print0)
 cd /live
 while IFS= read -r -d "" f; do
   f="${f#./}"
@@ -517,14 +538,21 @@ do_seed() {
 
 # ── the guard on the resolved configuration ──────────────────────────────────
 do_guard() {
-  local config rc
+  local config raw rc
   config=$(mktemp "$SCRATCH/rag-verify-config.XXXXXX") || fail "could not create a scratch file."
+  raw=$(mktemp "$SCRATCH/rag-verify-config.XXXXXX") || { rm -f "$config"; fail "could not create a scratch file."; }
   if ! docker compose -p "$PROJECT" config --format json > "$config"; then
-    rm -f "$config"
+    rm -f "$config" "$raw"
     fail "docker compose config failed for $CHECKOUT."
   fi
-  python3 - "$CHECKOUT" "$EXPORTS" "$PORT" "$config" "$HARNESS" "$GUARD_MODE" "$PIN" <<'GUARDPY'
-import json, os, sys
+  # env_file is merged into environment above, so it is read without that (#156).
+  # A Compose that can't do this fails the check: nothing is built or started.
+  if ! docker compose -p "$PROJECT" config --no-env-resolution --format json > "$raw"; then
+    rm -f "$config" "$raw"
+    fail "docker compose config --no-env-resolution failed for $CHECKOUT, so the env_file check can't run (this Docker Compose may not support it); nothing was built or started."
+  fi
+  python3 - "$CHECKOUT" "$EXPORTS" "$PORT" "$config" "$HARNESS" "$GUARD_MODE" "$PIN" "$raw" "$COMPOSE_FILE" <<'GUARDPY'
+import json, os, re, sys
 
 checkout, exports, port, path = sys.argv[1:5]
 # default, or lan (#26): LAN mode's proxy serves TLS on container port 443.
@@ -740,6 +768,50 @@ if not (len(mounts) == 1 and mounts[0].get('type') == 'bind' and real(mounts[0].
     problems.append(f"(f) the api's /app/exports must be bound from {exports}, not "
                     f"{[m.get('source') for m in mounts] or 'nothing'}")
 
+# (l) env_file (#156): the resolved configuration has it merged into
+# environment, so it is read from the one without env resolution, and refused.
+if len(sys.argv) > 8:
+    unresolved = json.load(open(sys.argv[8]))
+    for svc, service in ((unresolved.get('services') or {}).items()):
+        if isinstance(service, dict) and 'env_file' in service:
+            entries = service['env_file']
+            files = [e.get('path') if isinstance(e, dict) else e
+                     for e in (entries if isinstance(entries, list) else [entries])]
+            problems.append(f"(l) service {svc!r} loads env_file {files!r}; env_file is not allowed")
+
+# (m) include (#1144): compose applies it, with its own env_file, before it
+# prints either configuration, so the compose files are read. The host may have
+# no YAML library, so every top-level line must be a plainly written key: a
+# merge key, an escaped name or flow style could bring an include in unseen.
+KEY = re.compile(r'''(?:([\w.-]+)|"([\w.-]+)"|'([\w.-]+)')\s*:(?:\s|$)''', re.ASCII)
+for file in (sys.argv[9].split(':') if len(sys.argv) > 9 else []):
+    top = None
+    for number, line in enumerate(open(file, encoding='utf-8-sig').read().splitlines(), 1):
+        text = line.lstrip(' ')
+        if re.match(r'(---|\.\.\.)\s*(\s#.*)?$', line):
+            top = None  # a new YAML document
+            continue
+        if not text.strip() or text.lstrip().startswith('#'):
+            continue
+        indent = len(line) - len(text)
+        top = indent if top is None else top
+        if indent > top:
+            continue
+        key = KEY.match(text)
+        if not key:
+            problems.append(f"(m) compose file {file!r} line {number}: a top-level line that isn't a plainly "
+                            "written key could hide an include; it is not allowed")
+            break
+        if 'include' in key.groups():
+            problems.append(f"(m) compose file {file!r} has a top-level include; include is not allowed")
+            break
+
+# (n) .env (#1144): compose loads the checkout's .env for ${VAR}, so a link to
+# a file outside the checkout would feed a host file in.
+dotenv = os.path.join(checkout, '.env')
+if os.path.lexists(dotenv) and not inside(dotenv, checkout):
+    problems.append(f"(n) the checkout's .env resolves to {real(dotenv)!r}, outside the checkout; it is not allowed")
+
 if problems:
     print('The resolved compose configuration is refused:')
     for problem in problems:
@@ -747,7 +819,7 @@ if problems:
     sys.exit(2)
 GUARDPY
   rc=$?
-  rm -f "$config"
+  rm -f "$config" "$raw"
   [ "$rc" -eq 0 ] || fail "the verify project's configuration is refused (see above); nothing was built or started."
 }
 
@@ -833,6 +905,40 @@ query_only_switch() {
   printf 'the verify project is up in query-only mode with %s\n' "$QO_PACKAGE"
 }
 
+# ── other rag-docker projects (#608) ─────────────────────────────────────────
+# Prints, sorted and once each, the Compose projects other than the verify
+# project with a running container built from a rag-docker checkout: one of
+# the files in its config-files label (comma-separated, as Compose writes it)
+# is named docker-compose.yml and sits in a folder that holds
+# scripts/verify/stack.sh, as a checkout and an offline package do. A failed
+# `docker ps` prints nothing.
+other_projects() {
+  local project files file rest
+  docker ps --filter label=com.docker.compose.project.config_files \
+    --format '{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.project.config_files"}}' 2>/dev/null \
+    | while IFS=$'\t' read -r project files || [ -n "$project" ]; do
+        [ -n "$project" ] && [ "$project" != "$PROJECT" ] || continue
+        rest="$files,"
+        while [ -n "$rest" ]; do
+          file="${rest%%,*}"
+          rest="${rest#*,}"
+          if [ "${file##*/}" = docker-compose.yml ] && [ -f "${file%/*}/scripts/verify/stack.sh" ]; then
+            printf '%s\n' "$project"
+            break
+          fi
+        done
+      done | sort -u
+}
+# Other projects share Docker's memory with the verify project. Warns about
+# them, or with RAG_VERIFY_REFUSE_OTHER_PROJECTS=1 refuses the run.
+check_other_projects() {
+  local names
+  names=$(other_projects | paste -sd , - | sed 's/,/, /g')
+  [ -n "$names" ] || return 0
+  [ "$REFUSE_OTHERS" != 1 ] || fail "other rag-docker projects are running: $names. They share Docker's memory with the verify project, so an LLM check could fail or time out for that reason, not the code's. Stop each with \`docker compose -p <name> stop\`, or leave RAG_VERIFY_REFUSE_OTHER_PROJECTS unset to run with a warning instead."
+  printf '\nstack.sh: warning: other rag-docker projects are running: %s. They share Docker'"'"'s memory with the verify project, so an LLM check can fail or time out for that reason, not the code'"'"'s. Stop one with `docker compose -p <name> stop`; RAG_VERIFY_REFUSE_OTHER_PROJECTS=1 refuses instead.\n\n' "$names" >&2
+}
+
 # ── up ───────────────────────────────────────────────────────────────────────
 do_up() {
   local i code=000 service state health
@@ -842,7 +948,7 @@ do_up() {
   do_seed
   do_guard
   printf 'building the verify project from %s...\n' "$CHECKOUT"
-  docker compose -p "$PROJECT" build ${PULL:+--pull} || fail "the build failed."
+  docker compose -p "$PROJECT" build || fail "the build failed."
   if ! docker compose -p "$PROJECT" up -d --wait --wait-timeout 900; then
     # Weaviate can be slow to report healthy (#130): one more try.
     printf 'the first start failed; trying once more...\n'
@@ -904,6 +1010,8 @@ case "$CMD" in
   up)
     do_up ;;
   run)
+    # Before anything is built (#608); a refusal leaves nothing to tear down.
+    check_other_projects
     TEARDOWN=1
     do_up
     rc=0
@@ -924,6 +1032,11 @@ case "$CMD" in
     # Its stdin is /dev/null: a background job keeps the terminal otherwise,
     # and run from one, its first read (docker compose exec -T) would be
     # stopped by SIGTTIN and the run would hang.
+    # The suite ignores TTOU (#213): with `stty tostop` set on the caller's
+    # terminal, its first output there would stop it with SIGTTOU and the run
+    # would hang. The trade-off: the suite can change the caller's terminal
+    # settings without being stopped, which adds little, since it already has
+    # full Docker access on the host.
     # Record signals until the new process group has a registered owner.
     SPAWN_SIGNAL=0
     trap 'SPAWN_SIGNAL=130' INT

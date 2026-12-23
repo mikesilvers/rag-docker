@@ -9,7 +9,7 @@ import tempfile
 import unittest
 import uuid
 import weakref
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -561,6 +561,25 @@ class RecoveryTests(unittest.TestCase):
                 finally:
                     config.unlink()
                     config.write_bytes(saved)
+
+    def test_linked_answer_settings_are_refused_before_cutover(self):
+        # #1106: never followed, and refused before the copy is made, since the
+        # copy would otherwise answer without its collection's rules.
+        folder = Path(settings.upload_dir) / 'answer_configs'
+        folder.mkdir()
+        outside = self.root / 'outside-answers.json'
+        outside.write_text(json.dumps({'collection': 'Corpus', 'rules': 'outside config bytes'}))
+        (folder / 'Corpus.json').symlink_to(outside)
+        with self.assertRaises(wc.answer_config.InvalidAnswerSettings) as error:
+            self.rebuild()
+        self.assertIn('not a regular file', str(error.exception))
+        self.assertNotIn('outside config bytes', str(error.exception))
+        self.assertEqual(self.cols.get('Corpus').rows, {r['id']: r for r in self.original})
+        self.assertEqual(list(self.cols.items), ['Corpus'])
+        self.assertFalse(list(recovery._root().glob('*.json')))
+        self.assertEqual([p.name for p in folder.iterdir()], ['Corpus.json'])
+        self.assertTrue((folder / 'Corpus.json').is_symlink())
+        self.assertIn('outside config bytes', outside.read_text())
 
     def test_duplicate_uuid_is_a_typed_refusal(self):
         # #890: a repeated UUID is refused with a ValueError subclass carrying
@@ -1232,6 +1251,35 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(job['error_detail']['recovered_as'], record['staging'])
                 self.assertEqual(self.cols.get(record['staging']).rows, {r['id']: r for r in self.original})
                 self.assert_retained(record)
+                recovery.discard(record, self.client)
+
+    def test_failed_replace_names_its_recovery_copy_in_the_error(self):
+        # Written by the #1161 testing reviewer: the failure branches now build the
+        # job's outcome before writing it, so a replace that fails after its staged
+        # copy must still name that copy in the error and its detail, for an
+        # unexpected error and for a package error, whose own detail is kept.
+        package_error = importer.PackageError('PACKAGE_CORRUPT', 'Damaged.', {'file': 'x.jsonl'})
+        cases = (
+            ('create', None, 'IMPORT_FAILED', 'RuntimeError: final create failed', {}),
+            ('package', package_error, 'PACKAGE_CORRUPT', 'Damaged.', {'file': 'x.jsonl'}),
+        )
+        for fault, error, code, message, detail in cases:
+            with self.subTest(fault=fault):
+                self.cols.create_failure = fault == 'create'
+                self.cols.final_fault = None
+                self.cols.items['Corpus'] = Collection('Corpus')
+                with patch.object(importer, '_mark_started', side_effect=error) if error \
+                        else nullcontext():
+                    job = self.import_replace()
+                record = self.recovery_record()
+                self.assertEqual((job['status'], job['error_code']), ('failed', code), job)
+                self.assertEqual(job['error'], message +
+                                 f" The imported data is available as '{record['staging']}'.")
+                self.assertEqual(job['error_detail'],
+                                 {**detail, 'recovered_as': record['staging'],
+                                  'sidecar_snapshots': recovery.sidecar_reference(record)})
+                self.assertEqual(self.cols.get(record['staging']).rows,
+                                 {r['id']: r for r in self.original})
                 recovery.discard(record, self.client)
 
     def test_failed_replace_recovery_excludes_unindexed_future_blob(self):

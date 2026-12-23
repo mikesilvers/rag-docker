@@ -63,9 +63,9 @@ fi
 The run commands, from the main checkout (`<main>`), with "Machine setup" in `reference.md` in the same shell command:
 
 - Container mode: `bash <main>/scripts/verify/stack.sh run --checkout <bundle>/merged [suites]`.
-- External-Ollama mode: `RAG_VERIFY_OLLAMA_PORT=11500 bash <main>/scripts/verify/stack.sh run --external-ollama --checkout <bundle>/merged <all | suites>`: `all` for the full run, suite names for the other runs. Set `RAG_VERIFY_OLLAMA_PORT=11500` in every external command: only `--external-ollama all` refuses the default 11434, so a run with suite names would otherwise use the shared Ollama.
+- External-Ollama mode: `RAG_VERIFY_OLLAMA_PORT=11500 bash <main>/scripts/verify/stack.sh run --external-ollama --checkout <bundle>/merged <all | suites>`: `all` for the full run, suite names for the other runs, the subset of a re-review included. Set `RAG_VERIFY_OLLAMA_PORT=11500` in every external command: only `--external-ollama all` refuses the default 11434, so a run with suite names would otherwise use the shared Ollama.
 
-Every `stack.sh run` of one evaluation uses its mode: the full run, a bug fix's base run, a flaky re-run and the base run after it. A patch-only re-evaluation uses the mode of the previous evaluation's full run, or container mode when the patch itself changes a file that the rules above send to container mode (run the selector on the patch's own file list, as below), so a patched check that skips in external-Ollama mode runs. The telemetry run of a collector pin change stays as step 4 gives it: `stack.sh` can't combine `--telemetry` with `--external-ollama`. The fast path runs no `stack.sh`, so it has no mode.
+Every `stack.sh run` of one evaluation uses its mode: the full run or the suites the plan gives ("Carrying suites over on a re-review"), a bug fix's base run, a flaky re-run and the base run after it. A patch-only re-evaluation uses the previous evaluation's mode, whether or not that evaluation ran every suite, or container mode when the patch itself changes a file that the rules above send to container mode (run the selector on the patch's own file list, as below), so a patched check that skips in external-Ollama mode runs. The telemetry run of a collector pin change stays as step 4 gives it: `stack.sh` can't combine `--telemetry` with `--external-ollama`. The fast path runs no `stack.sh`, so it has no mode.
 
 On the patch-only path, set `$files` to the patch's own file list first, then run the selector above on it. This replaces whatever `$files` held before (the whole PR's list, from the path check), so the patch's own files alone decide whether it forces container mode:
 
@@ -85,12 +85,71 @@ files=$(git -C <bundle>/worktree diff --name-only --no-renames <previous-sha> <r
 
 ## The patch-only path (a head that only added your earlier patch)
 
-The previous evaluation already ran the full suite on this PR, and the new head adds only the tests reviewer's ready patch from it. So:
+The previous evaluation already has a verify record for every suite on this PR (run there, or carried over from an earlier run), and the new head adds only the tests reviewer's ready patch from it. So:
 
-- **No full run.** Run the host tests the patch touches, found as on the fast path, and only the `stack.sh` suites the patch touches, in the mode "Choosing the mode" gives a patch-only re-evaluation (the previous full run's mode, or container mode when the patch changes a container-mode file): `bash <main>/scripts/verify/stack.sh run --checkout <bundle>/merged <suites>`, or its external-Ollama form, with "Machine setup" from `reference.md` and "Waiting for long runs" below, as for any run.
+- **No full run.** Run the host tests the patch touches, found as on the fast path, and only the `stack.sh` suites the patch touches, in the mode "Choosing the mode" gives a patch-only re-evaluation (the previous evaluation's mode, or container mode when the patch changes a container-mode file): `bash <main>/scripts/verify/stack.sh run --checkout <bundle>/merged <suites>`, or its external-Ollama form, with "Machine setup" from `reference.md` and "Waiting for long runs" below, as for any run.
 - **A suite is touched** when the patch changes its suite file, or a script or helper the suite runs (the list in "Flaky failures" step 1, and `scripts/verify/README.md`). A patch that changes a file every check depends on (the same step's list: the compose files, any `Dockerfile`, dependency files, API startup and settings, and the shared verify files) touches every suite: run the full suite.
-- **The verify record** is the previous evaluation's full run (link its recap) plus these runs.
+- **The verify record** is the previous evaluation's verify record, its carried-over suites included (link its recap), plus these runs. Make no plan and no suite record here: the next head that isn't patch-only gets a full run.
 - Score any failure as "Flaky failures" says. Map the patch's considerations to tests as in steps 1–2; earlier considerations the patch doesn't touch keep their results from the previous recap.
+
+## The targeted stage and the gate (full path)
+
+On the full path, the tests run in two stages, and the full run happens only when the first stage and the other checks leave no High (maintainer decision, 2026-12-10, #1086). The fast path and the patch-only path have no targeted stage and no gate.
+
+**1. The targeted stage,** on the evaluated commit (`merged/`), after steps 1-3:
+- **Host tests** that read a changed file, found and run as on the fast path, each command and its result recorded.
+- **The suites that cover the changed files,** with the suites of any test you wrote in step 3, in one run in the evaluation's mode ("Choosing the mode"): `bash <main>/scripts/verify/stack.sh run --checkout <bundle>/merged <suites>`, or its external-Ollama form with `RAG_VERIFY_OLLAMA_PORT=11500` and the suite names, with "Machine setup" from `reference.md`, waited for as "Waiting for long runs" says. A suite covers a changed file when:
+  - the file is the suite file, or a script or helper the suite runs (the list in "Flaky failures" step 1, as for "A suite is touched" on the patch-only path);
+  - the suite exercises the file's code: `grep -rln` in `merged/scripts/verify/` for the file's path, its file name and the endpoints or pages it serves finds the suite, or the "Layout" table in `scripts/verify/README.md` gives the suite's scope as that area;
+  - the suite registers a host test that reads the file.
+
+  When in doubt, include the suite. Record each changed file and the suites it maps to. When no suite covers any changed file, the stage is the host tests alone: record the searches. When a changed file is one every check depends on (the list in "Flaky failures" step 1), every suite covers it: the stage runs the host tests only, and the full run is the suite run, if the gate lets it start.
+- **Score** every failure as "Severity guidance" and "Flaky failures" say, as for any run.
+
+**2. The gate.** Before any full run, base run or telemetry run, read coding's and security's results: `counts.high` in `<bundle>/findings-coding.json` and `<bundle>/findings-security.json`. Wait for a file that is missing or doesn't parse yet with foreground calls, as "Waiting for long runs" waits for a run (`for i in $(seq 1 16); do [ -s <file> ] && break; sleep 30; done`, `timeout` 540000), never by ending your turn: the coordinator stops you if a result can't reach you (`rag-pr-review` SKILL.md step 7). When the targeted stage already has a failure scored High, don't wait: read whichever files exist, and stop.
+
+- **Stop** when the targeted stage has a failure scored High, or either file's `counts.high` is above 0:
+  - no full run, no base run and no telemetry run: no further `stack.sh run`;
+  - Tests is FAILED. When the targeted stage has no High of its own, add a High finding: `🔴 **High** — Full run skipped: <coding | security> has <n> High finding(s) on this head.`;
+  - considerations the targeted stage didn't run get the Result `➖ not run: full run skipped`;
+  - write the Verify record as "Your extra recap section" gives it for a skipped full run, and put `full run skipped: <reason>` in the result block's `notes`;
+  - tests you wrote still go in your patch, as "Delivering the tests you wrote" says.
+- **Go on** otherwise: the full run, or on a re-review the suites the plan gives ("Carrying suites over on a re-review"), then the bug-fix base run and the telemetry run, as step 4 says. That run, with any suites carried over, is the PR's verify record.
+
+## Carrying suites over on a re-review (full path)
+
+A suite whose inputs haven't changed since it last passed on this PR doesn't run again: its result carries over (#1088). `scripts/verify/suite_inputs.py` decides which, from the map in `scripts/verify/suite_inputs.json` and the record in the PR's latest recap. You never decide it yourself. `scripts/verify/README.md` ("Suites carried over on a re-review") describes the map and its limits.
+
+Do this on every full-path evaluation, the first one included (its plan is `full`, and its record is what the next one reads), once the gate says go on and before the run after it. It applies to a cross-repository PR too, under the same go-ahead as any other run. Use the main checkout's copy of the tool, checked against `origin/develop` ("The verify project" in `reference.md`), never the one in `merged/`, and "Machine setup" in the same shell command.
+
+1. **Check the map.** On the host, run `python3 <bundle>/merged/scripts/tests/test_suite_inputs.py`, whatever the PR changes: it reads the list of all tracked files, so a carried-over `01_infrastructure` can't stand in for it. Score a failure like any other, and when it fails, make no plan: run the full suite and write no record.
+2. **Plan:**
+
+   ```bash
+   gh api 'repos/mikesilvers/rag-docker/pulls/<N>/reviews?per_page=100' --paginate --slurp > <bundle>/reviews.json
+   python3 <main>/scripts/verify/suite_inputs.py plan --checkout <bundle>/merged --reviews <bundle>/reviews.json \
+     --login "$(gh api user --jq .login)" --reviewed <reviewed-sha> --mode <mode> [--failed <suites>] --out <bundle>/suite-plan.json
+   ```
+
+   - `<mode>` is `container` or `external-ollama` ("Choosing the mode"), with `+restart` when the run sets `RAG_ALLOW_RESTART=1`.
+   - `--failed` names, in full, every suite that had a failure in the targeted stage, even one that passed on a re-run. For a failed host test, name every suite that runs it.
+   - Tests you wrote in `merged/` are there before the plan. Change nothing in `merged/` between the plan and the record.
+3. **Run what `decision` says:**
+   - `full`: the full suite, as step 4 says. `reasons` says why.
+   - `subset`: only the suites in `run`, by their full names, in one run in the evaluation's mode, with no `RAG_SKIP_SLOW` ("Waiting for long runs" has the command). A suite that passed in the targeted stage still runs again when the plan lists it.
+   - `none`: no run after the gate. The targeted stage, a bug fix's base run and a telemetry run are unchanged.
+
+   **A non-zero exit, or a missing or unreadable plan, means the full suite.** Never edit the plan, never leave out a suite it lists and never add one to the carried list. Running more than it lists is always allowed: then run the full suite and write no record.
+4. **Record,** once the run has ended and before any flaky re-run writes to its log:
+
+   ```bash
+   python3 <main>/scripts/verify/suite_inputs.py record --checkout <bundle>/merged --plan <bundle>/suite-plan.json \
+     --log <bundle>/verify-all.log --out <bundle>/suite-record.json
+   ```
+
+   Leave out `--log` when the decision was `none`. Make no record after a run with `RAG_SKIP_SLOW`, `RAG_WEAVIATE_FROM` or any other variable that changes what a suite does, `RAG_ALLOW_RESTART=1` with its `+restart` mode excepted. Copy `record_line` and `recap` from the result into `findings-tests.json` as `suite_record` and `suite_recap`, unchanged. When there is no record, `suite_record` is `null`, and the next head gets a full run.
+
+A flaky re-run goes to a log of its own, and never changes the record: a suite that failed in a subset is recorded as failed and runs again next time, and a full run with any failure leaves no record.
 
 ## Steps
 
@@ -100,19 +159,20 @@ The previous evaluation already ran the full suite on this PR, and the new head 
 4. **Run.** Only when the PR is same-repository, or the coordinator has confirmed the user's go-ahead. Run everything on the **evaluated commit**, in the merged worktree (`merged/`, see `reference.md`): that's the PR as it would merge into the current `develop`. Never build or run the PR's head as it stands. On the fast path, run no `stack.sh`: the runs are those in "The fast path", and the bullets below don't apply.
    - Run on the **verify project**, never on the live `rag-docker` stack, with the main checkout's `stack.sh` after checking it against `origin/develop` ("The verify project" in `reference.md`): `bash <main>/scripts/verify/stack.sh run --checkout <bundle>/merged [suites]`. Each run builds every image from that checkout (unchanged images come from the cache), starts it on fresh, empty volumes, runs that checkout's `all.sh` (only the named suites, if you name any) and tears the project down. Never run `docker compose` without `-p rag-verify`, and never with `-p rag-docker`.
    - Before any run, apply "Machine setup" in "The verify project" in `reference.md` (the Docker CLI on PATH, host Python 3.12), in the same shell command as the run. Host Python: the suites need Python 3.12 (`05_transfer` fails on older). Where `python3` is older, put a `python3` and `python` shim pointing at a 3.12 interpreter first on PATH, for that command only, without changing the machine's Python. Example: on the maintainer's Mac, `python3` is 3.9.6 and 3.12 is `/opt/homebrew/bin/python3.12`.
-   - Run the full suite once on the evaluated commit, on the full path, in the mode "Choosing the mode" gives: `stack.sh run --checkout <bundle>/merged` with no suite argument in container mode, or `RAG_VERIFY_OLLAMA_PORT=11500 stack.sh run --external-ollama --checkout <bundle>/merged all` in external-Ollama mode; no `RAG_SKIP_SLOW` in either. Its summary is the PR's verify record (see "Your extra recap section"). Add `RAG_ALLOW_RESTART=1` when the issue concerns restart behaviour; on the verify project, restarts are harmless.
+   - On the full path, run the targeted stage first and pass the gate ("The targeted stage and the gate"). The full run (or the suites the plan gives), the bug-fix base run and the collector-pin telemetry run below happen only when the gate says go on.
+   - On the full path, make the plan first ("Carrying suites over on a re-review"). When it says `subset` or `none`, run what it gives instead of the full suite. Otherwise run the full suite once on the evaluated commit, in the mode "Choosing the mode" gives: `stack.sh run --checkout <bundle>/merged` with no suite argument in container mode, or `RAG_VERIFY_OLLAMA_PORT=11500 stack.sh run --external-ollama --checkout <bundle>/merged all` in external-Ollama mode; no `RAG_SKIP_SLOW` in either. Its summary is the PR's verify record (see "Your extra recap section"). Add `RAG_ALLOW_RESTART=1` when the issue concerns restart behaviour; on the verify project, restarts are harmless.
    - **A collector pin change** (#532): when the PR changes the collector pin (`telemetry/image.json`, or the `otel-collector` image in `docker-compose.telemetry.yml`), the harness refuses the PR's pin unless you supply it as a reviewed pin. Then:
      1. Check the PR's pin against the registry from the host: the tag resolves to the pinned digest, and each architecture's config ID matches the PR's `telemetry/image.json`.
      2. Copy the PR's `telemetry/image.json` into the bundle, outside `merged/`: `<bundle>/telemetry-pin.json`.
-     3. Besides the full run, run `bash <main>/scripts/verify/stack.sh run --telemetry --telemetry-pin <bundle>/telemetry-pin.json --checkout <bundle>/merged 15`.
+     3. Besides the full run or the plan's suites, run `bash <main>/scripts/verify/stack.sh run --telemetry --telemetry-pin <bundle>/telemetry-pin.json --checkout <bundle>/merged 15`.
 
      A failed or impossible registry check means no telemetry run and a High finding. The harness stays offline: it makes no registry lookup itself ("Evaluating a collector pin change" in `scripts/verify/README.md`).
-   - For a bug fix, run the new tests on the base as well, to show they fail there. The base is `develop` at the develop SHA the coordinator gave you: `git worktree add --detach <bundle>/base <develop-sha>`, then `stack.sh run --checkout <bundle>/base [suites]`, in the evaluation's mode ("Choosing the mode"). In external-Ollama mode, use the external command from "Choosing the mode" on `<bundle>/base`, with the suites' names or `all`, never with none: `--external-ollama` with no suite names runs only `26_external_ollama`, without an error. Every run starts on fresh volumes, so the base never runs on state the PR's code wrote (#78). **Cost per evaluation:** each base run adds one build and start of the verify project and one teardown to the suite's own time (about 19 minutes full, 8 minutes with `RAG_SKIP_SLOW=1`). Measured for #152 with cached images: about 40 seconds to start, including the sha256 check of the model copy (the first `up` on a machine also copies the models, about 20 seconds more), and about 5 seconds to tear down.
+   - For a bug fix, run the new tests on the base as well, to show they fail there. The base is `develop` at the develop SHA the coordinator gave you: `git worktree add --detach <bundle>/base <develop-sha>`, then `stack.sh run --checkout <bundle>/base [suites]`, in the evaluation's mode ("Choosing the mode"). The plan of a re-review doesn't change this run. In external-Ollama mode, use the external command from "Choosing the mode" on `<bundle>/base`, with the suites' names or `all`, never with none: `--external-ollama` with no suite names runs only `26_external_ollama`, without an error. Every run starts on fresh volumes, so the base never runs on state the PR's code wrote (#78). **Cost per evaluation:** each base run adds one build and start of the verify project and one teardown to the suite's own time (about 19 minutes full, 8 minutes with `RAG_SKIP_SLOW=1`). Measured for #152 with cached images: about 40 seconds to start, including the sha256 check of the model copy (the first `up` on a machine also copies the models, about 20 seconds more), and about 5 seconds to tear down.
    - A check that fails may be re-run once; see "Flaky failures" below.
    - Wait for long runs as "Waiting for long runs" below says.
    - The PR's own changes to the harness (`scripts/verify/stack.sh`, `scripts/verify/lock.sh`, `docker-compose.verify.yml`) don't run here: list each as a consideration with the result `➖ not testable in the evaluation (trusted harness)`. The maintainer may run the PR's copy after review.
    - `stack.sh run` always tears the verify project down. Confirm it as "The verify project" in `reference.md` says. Only then remove a `base/` worktree you created. Never remove `worktree/` or `merged/`: the coordinator's build check runs from `merged/` after you, and the coordinator removes both.
-5. **Loop.** Follow the review loop in `reference.md` until every T is covered and has been run. On the fast path, the Result `➖ fast path: needs the stack` stands in for a run.
+5. **Loop.** Follow the review loop in `reference.md` until every T is covered and has been run. On the fast path, the Result `➖ fast path: needs the stack` stands in for a run. When the gate stopped the full run, the Result `➖ not run: full run skipped` stands in for a run of a consideration the targeted stage didn't run.
 
 ## Waiting for long runs
 
@@ -125,6 +185,8 @@ This applies on the full path and the patch-only path. A full `all.sh` takes 10�
    ```
 
    In external-Ollama mode the command inside the parentheses is `RAG_VERIFY_OLLAMA_PORT=11500 bash <main>/scripts/verify/stack.sh run --external-ollama --checkout <bundle>/merged all` (suite names in place of `all` for the other runs).
+
+   For the suites a re-review's plan gives, add their full names, for example `02_ingest 06_ui`, keeping the rest of the command, its `stack.sh exit=` line included: `bash <main>/scripts/verify/stack.sh run --checkout <bundle>/merged <suites>` in container mode, and `RAG_VERIFY_OLLAMA_PORT=11500 bash <main>/scripts/verify/stack.sh run --external-ollama --checkout <bundle>/merged <suites>` in external-Ollama mode.
 
 2. Wait with foreground Bash calls, each with an explicit `timeout` of 540000 (9 minutes; the default of 2 minutes is too short). Each call loops until the run's process has exited or the time is nearly up:
 
@@ -185,6 +247,7 @@ Also save the same diff as `<bundle>/tests-patch.diff`, and record it in `findin
 - `patch_ready` is `true` only when every test in the patch ran and passed in this evaluation. A test with the Result `➖ fast path: needs the stack`, or any test that didn't run or failed, makes it `false`.
 - `patch_findings` lists the findings the patch addresses, by their first line or consideration number.
 - Say in your recap section whether the patch is ready, and why not when it isn't.
+- A patch that adds a file adds it to `scripts/verify/suite_inputs.json` too, under each suite that runs or reads it, or `test_suite_inputs.py` fails once the patch is in the PR.
 
 A ready patch goes into the PR before it merges, instead of becoming a follow-up ("Reviewer patches before merge" in `reference.md`).
 
@@ -199,7 +262,7 @@ Full `stack.sh run` in <external-Ollama | container> mode (`<the command>`, no `
 ### Test coverage
 | # | Consideration | Test | Result |
 |---|---|---|---|
-| T1 | … | `scripts/verify/02_ingest.sh:88` | ✅ pass / ❌ fail / ➖ not testable (why) |
+| T1 | … | `scripts/verify/02_ingest.sh:88` | ✅ pass / ❌ fail / ➖ not run: full run skipped / ➖ not testable (why) |
 
 ### Runs
 | Suite | Base (`develop`) | Evaluated commit |
@@ -208,6 +271,28 @@ Full `stack.sh run` in <external-Ollama | container> mode (`<the command>`, no `
 
 Verify project torn down: yes (nothing labelled rag-verify left)
 ```
+
+On a re-review whose plan was `subset` or `none`, the Verify record is this instead, with the same two tables after it (a carried-over suite isn't in the Runs table):
+
+```markdown
+### Verify record
+Re-review: only the suites whose inputs changed ran (#1088). <`subset`: `stack.sh run` in <external-Ollama | container> mode (`<the command>`, no `RAG_SKIP_SLOW`) | `none`: no suite's inputs changed, so no run after the targeted stage> on the evaluated commit `<evaluated-sha7>` (`<reviewed-sha7>` merged with `develop` at `<develop-sha7>`): <`subset`: <passed | failed: <suites>>, `stack.sh exit=<code>` | `none`: every suite carried over>.
+
+| Suite that ran | Why |
+|---|---|
+| <each `run` entry of the plan: its `suite`> | <its `why`> |
+
+<`carried_table` from `suite-record.json`, unchanged>
+```
+
+When the gate stopped the full run:
+
+```markdown
+### Verify record
+Full run skipped: <the targeted stage's High: <check> in <suite or host test> | <coding | security> has <n> High finding(s)>. Targeted stage on the evaluated commit `<evaluated-sha7>` (`<reviewed-sha7>` merged with `develop` at `<develop-sha7>`), in <external-Ollama | container> mode: host tests <each and its result | none: `<the search>`>; suites <the suites and the changed files that chose them | none: `<the search>`>, `stack.sh exit=<code>`. No full run: the next head gets a full evaluation.
+```
+
+Then the Test coverage and Runs tables, as above, with the targeted stage's runs.
 
 On the fast path:
 
@@ -231,11 +316,11 @@ On the patch-only path:
 
 ```markdown
 ### Verify record
-Patch-only re-evaluation: the head adds only the reviewer's patch from the evaluation of `<previous-sha7>` (<link to its recap>). Full run: that evaluation's, on `<previous-evaluated-sha7>`: <passed | failed: <suites>>. Run now on the evaluated commit `<evaluated-sha7>`: host tests <each and its result | none>; suites <the suites the patch touches and their results>, `stack.sh exit=<code>`.
+Patch-only re-evaluation: the head adds only the reviewer's patch from the evaluation of `<previous-sha7>` (<link to its recap>). Its verify record, on `<previous-evaluated-sha7>`: <passed | failed: <suites>><, with suites carried over from earlier runs: <suites>>. Run now on the evaluated commit `<evaluated-sha7>`: host tests <each and its result | none>; suites <the suites the patch touches and their results>, `stack.sh exit=<code>`.
 ```
 
 Then the Test coverage and Runs tables, as on the full path.
 
-On the full path, the Verify record block is the PR's verify record (the maintainer's decision of 2026-11-14). On the fast path, the full-run record is CI `verify` on the PR's head, which skips the slow LLM checks (the maintainer's decisions of 2026-11-15). On the patch-only path, the previous evaluation's full run plus the runs of this one are the record (the maintainer's decision of 2026-11-18, #799).
+On the full path, the Verify record block is the PR's verify record (the maintainer's decision of 2026-11-14). On a re-review, it is the suites that ran plus those carried over, each with its run (#1088). When the gate stopped the full run, the head has no full-run verify record, and the next head gets a full evaluation (#1086). On the fast path, the full-run record is CI `verify` on the PR's head, which skips the slow LLM checks (the maintainer's decisions of 2026-11-15). On the patch-only path, the previous evaluation's verify record plus the runs of this one are the record (the maintainer's decision of 2026-11-18, #799).
 
 Write `findings-tests.json` per `reference.md`, with the sections above appended to your recap section, then return the result block. If you weren't allowed to run code, return `verdict: NOT RUN` and still write the coverage mapping. Post nothing on GitHub and apply no labels: the coordinator posts one recap at the end.

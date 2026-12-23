@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
-from services import chunker
+from services import chunker, positions
 from services.chunker import ChunkLimitError
 
 _BLOCK = 1024 * 1024
@@ -71,7 +71,7 @@ class Settings:
 # ── types ────────────────────────────────────────────────────────────────────
 
 def file_type(path: Path) -> str:
-    """jsonl, json, txt, md, csv or elements (`.pdf`, `.docx`)."""
+    """jsonl, json, txt, md, csv or elements (`.pdf`, `.docx`, `.srt`, `.vtt`)."""
     from services import ingest_pipeline as ip
     if ip._is_jsonl(path.name):
         return "jsonl"
@@ -204,11 +204,17 @@ def _cut_text(text: str, limit: int) -> list[str]:
 
 
 def _new_element(element: Any, text: str) -> Any:
+    """A piece of a cut element, which keeps its page or its time (#1108)."""
+    if hasattr(element, "with_text"):
+        return element.with_text(text)
     try:
-        return type(element)(text=text)
+        piece = type(element)(text=text)
     except Exception:
         from unstructured.documents.elements import Text
-        return Text(text=text)
+        piece = Text(text=text)
+    if hasattr(element, "metadata"):
+        piece.metadata = element.metadata
+    return piece
 
 
 def _csv_row(cells: list[str], dialect: Any) -> str:
@@ -488,7 +494,7 @@ def _chunk_units(source: _Source, units: list[Unit]) -> Iterator[list[str]]:
             raise
         yield from _chunk_units(source, pieces)
         return
-    yield chunks
+    yield positions.locate(source.path, chunks, elements, source.settings)
 
 
 # ── a file (S2, S3.1) ────────────────────────────────────────────────────────
@@ -583,7 +589,7 @@ def split_file(path: Path, settings: Settings, parse: Callable | None = None,
             except ChunkLimitError:
                 pass
             else:
-                yield "whole", chunks
+                yield "whole", positions.locate(path, chunks, elements, settings)
                 return
         source.check_header()
         yield from _parts(source, first, pending, units)

@@ -226,9 +226,10 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         def writer():
             with guard('inert'):
                 holding.set()
-                if not release.wait(5): raise TimeoutError('test writer release')
+                if not release.wait(30): raise TimeoutError('test writer release')
         sampler = MagicMock(return_value=[chunk])
-        with patch.object(gs.wc, '_sample_chunks_sync', new=sampler), \
+        with patch.object(gs, '_GENERATION_GUARD_TIMEOUT_SECONDS', 30), \
+             patch.object(gs.wc, '_sample_chunks_sync', new=sampler), \
              patch.object(gs, '_store_generated_session', side_effect=lambda s: {**s, 'session_id': 'gs_460abcd1'}), \
              patch.object(gs, '_run_generation', new=AsyncMock()):
             mutation = asyncio.create_task(asyncio.to_thread(writer))

@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # The build and run check: step 8 of SKILL.md runs this file, from the
 # maintainer's skills directory, as
-#   bash {skills}/rag-pr-review/build-check.sh <bundle>
+#   bash "{skills}/rag-pr-review/build-check.sh" "<bundle>"
 # It is a file rather than a heredoc in SKILL.md because Claude Code substitutes
 # positional-argument tokens in a skill's text when the skill is invoked with
 # arguments, which mangled the script (#502).
 set -u
-bundle=$1
+bundle=${1:-}
+# Checked before anything else, so a wrong path isn't read as a FAILED build (#505).
+{ [ -n "$bundle" ] && [ -d "$bundle/merged" ]; } || { echo "STOP: the bundle path is empty or has no merged/ folder: '$bundle/merged'"; exit 1; }
 main=$(git worktree list --porcelain | awk 'NR==1 {print $2}')
 # The trusted harness: the main checkout's must be develop's ("The verify project" in reference.md).
 git -C "$main" fetch -q origin develop || { echo "STOP: could not fetch develop"; exit 1; }
@@ -15,7 +17,7 @@ git -C "$main" diff --quiet origin/develop -- scripts/verify/stack.sh scripts/ve
 . "$main/scripts/verify/lock.sh"
 smoke() { for i in $(seq 1 60); do c=$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$1"); [ "$c" = 200 ] && { echo "200 after ${i}s"; return 0; }; sleep 1; done; echo "$c: no 200 in 60 s"; return 1; }
 rc=0
-if bash "$main/scripts/verify/stack.sh" up --checkout "$bundle/merged" --pull; then
+if bash "$main/scripts/verify/stack.sh" up --checkout "$bundle/merged"; then
   smoke http://localhost:8081/api/health || rc=1
   smoke http://localhost:8081/ || rc=1
   curl -s http://localhost:8081/api/health | python3 -c 'import json,sys; print(json.load(sys.stdin))' || rc=1

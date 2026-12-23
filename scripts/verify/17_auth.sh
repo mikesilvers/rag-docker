@@ -21,6 +21,8 @@ section "Auth units: passwords, store, policy, middleware, routes, operator comm
 check "test_auth.py registered regression checks" $?
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_collection_access.py)
 check "test_collection_access.py: per-collection access (#606) in the store, the routes and the audit log" $?
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_anonymous_qa.py)
+check "test_anonymous_qa.py: anonymous questions to one collection (#1109)" $?
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_auth_enforcement.py)
 check "test_auth_enforcement.py: every protected route refuses a request without a session" $?
 python3 "$REPO_ROOT/scripts/tests/test_verify_auth.py"
@@ -79,6 +81,10 @@ check "keys: no principal login, rotation, role change, disable, revoke and expi
 section "Per-collection access (#606)"
 stack collection-access
 check "a new collection is restricted to its creator: hidden from and refused to others until granted; a key can't change access; audited" $?
+
+section "Anonymous questions (#1109)"
+stack anonymous-qa-off
+check "off by default: a question without a session answers 404, not 401; nginx's 64k body limit; nothing opens" $?
 
 section "Request protection and login throttling (H4)"
 stack control-path

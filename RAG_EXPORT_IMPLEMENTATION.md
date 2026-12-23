@@ -184,7 +184,7 @@ def read_chunks(col, collection: str):
     """Stream one record per chunk; never materialise the collection."""
     for obj in col.iterator(include_vector=True):
         vec = obj.vector["default"]        # dict, not a list — see §1
-        # source_sha256 is NOT a stored property: spec §4.5 keeps the eight
+        # source_sha256 is NOT a stored property: spec §4.5 keeps the
         # chunk properties unchanged and makes it a sibling field. It is
         # resolved from the retention index instead.
         digests = sources.digests_for_filename(collection, obj.properties["source_file"])
@@ -203,7 +203,8 @@ a warning rather than guessing which document a chunk came from.
 
 ### 6.2 Assembly order
 
-Write `chunks.jsonl`, `collection.json`, the configs, `goldstandard/` and
+Write `chunks.jsonl`, `added_dates.json` (the chunks' added dates, taken out of
+their `properties`, #1108), `collection.json`, the configs, `goldstandard/` and
 `sources/` first; compute each digest as it is written; then write
 `manifest.json` from those digests; then `README.md` and `retrieve.py`, which
 read the manifest. Manifest last is what makes `<id8>` (spec §4.1) derivable.
@@ -328,7 +329,7 @@ has exactly one implementation.
 ### 8.1 Validation order
 
 Exactly as spec §6.2, stopping at the first failure: readable archive →
-`package_format` understood → every digest matches → **embedding model and
+`package_format` understood (1 or 2, #1108) → every digest matches → **embedding model and
 dimensions match** → collision handling. The embedding check is a refusal.
 
 ### 8.2 Atomicity
@@ -340,8 +341,11 @@ on failure   delete the temporary collection; leave the target untouched
 ```
 
 For `on_conflict=replace`, the existing collection is removed **after** the
-temporary one has been built successfully, never before. This is what makes a
-failed replace non-destructive.
+temporary one has been built successfully, never before. The original is kept
+until the incoming package is proven: a failure before the existing collection
+is deleted leaves it as it was, but a failure while the final copy is built can
+leave the name missing or partial, with the incoming data kept in the recovery
+collection the error names (`recovered_as`).
 
 ### 8.3 Insertion
 
@@ -352,6 +356,9 @@ with col.batch.dynamic() as batch:
                          uuid=rec["id"],
                          vector=rec["vector"])       # verbatim; see §1
 ```
+
+Before the insert, and the same way when the records are fingerprinted, each
+record's `added_at` is set from `added_dates.json` by its `source_file` (#1108).
 
 Preserving `uuid` keeps gold-standard references valid across the move — which is
 the whole reason sessions are exportable.

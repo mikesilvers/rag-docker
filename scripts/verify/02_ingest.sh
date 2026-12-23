@@ -19,6 +19,9 @@ ingest() {
   local args=() f
   for f in "$@"; do args+=(-F "files=@$f"); done
   local http_status curl_status
+  # curl -o leaves an old file in place when the upload fails, and the failure
+  # path below leaves {}, so no later check reads a previous job's record (#268).
+  rm -f /tmp/vfy_job.json
   http_status=$(curl -s -m 600 -o /tmp/vfy_job.json -w '%{http_code}' -X POST "$API/ingest/upload" \
     -F "collection=$collection" -F "strategy=$strategy" -F "chunk_size=$size" \
     -F "chunk_overlap=60" -F "min_chunk_size=$minsize" "${args[@]}")
@@ -26,8 +29,9 @@ ingest() {
   local job; job=$(python3 -c "import json;print(json.load(open('/tmp/vfy_job.json'))['job_id'])" 2>/dev/null)
   if [ "$curl_status" -ne 0 ] || [[ "$http_status" != 2?? ]] || [ -z "$job" ]; then
     printf 'Upload failed: curl exit=%s HTTP=%s; response body follows:\n' "$curl_status" "$http_status" >&2
-    cat /tmp/vfy_job.json >&2
+    cat /tmp/vfy_job.json >&2 2>/dev/null
     printf '\n' >&2
+    printf '{}' > /tmp/vfy_job.json
     return 1
   fi
   wait_for_job "/ingest/job/$job" 900 >/dev/null
@@ -889,6 +893,90 @@ check "files over the per-file limits are split into parts: regressions (#621)" 
 (cd "$REPO_ROOT" && docker compose exec -T api python - "$PREFIX" < scripts/verify/split_parts.py)
 check "files over the per-file limits are stored as parts in the real Weaviate, replaced whole, all or nothing (#621)" $?
 
+# ── a citation's date, page, time and link (#1108) ───────────────────────────
+# Controlled cases: the metadata file, subtitles, positions for every strategy,
+# links, the response shape, re-chunk, package format, upgrading a collection.
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_citation_metadata.py)
+check "citation dates, positions and links: regressions (#1108)" $?
+# In the real Weaviate, on a scratch collection made without the six new
+# properties: the queries before and after the upgrade, the upgrade changing no
+# record, an insert with the properties, and a reindex.
+(cd "$REPO_ROOT" && docker compose exec -T api python - "$PREFIX" < scripts/verify/citation_fields.py)
+check "an existing collection gets the citation properties with its records unchanged (#1108)" $?
+
+# Reviewer (PR #1176): the same end to end, through the proxy: a metadata file
+# uploaded with a subtitle file, a PDF and a text file, the real worker and
+# Weaviate, then a query's citations.
+CITE="${PREFIX}CiteEnd"
+CITE_TMP=$(mktemp -d)
+cat > "$CITE_TMP/talk.srt" <<'SRT'
+1
+00:00:01,000 --> 00:00:04,500
+The harbour lights are checked every evening at dusk.
+
+2
+00:01:05,250 --> 00:01:09,000
+Overtime for the harbour crew is approved by the shift lead.
+SRT
+printf 'Overtime for the office team is approved by the manager.\n' > "$CITE_TMP/notes.txt"
+cp "$FIX/policies.pdf" "$CITE_TMP/policies.pdf"
+cat > "$CITE_TMP/rag-metadata.json" <<'META'
+{"talk.srt": {"url": "https://www.youtube.com/watch?v=abc123", "date": "2024-05"},
+ "policies.pdf": {"url": "https://example.org/policies.pdf", "date": "2023-01-15"},
+ "missing.txt": {"date": "2001"}}
+META
+drop_collection "$CITE"; make_collection "$CITE"
+ingest "$CITE" fixed 200 0 "$CITE_TMP/rag-metadata.json" "$CITE_TMP/talk.srt" "$CITE_TMP/policies.pdf" "$CITE_TMP/notes.txt"
+python3 - "$CITE_TMP" <<'PY'
+import json, sys
+job = json.load(open("/tmp/vfy_job.json"))
+print("  job:", job.get("status"), "skipped:", job.get("skipped"))
+ok = (job.get("status") == "completed"
+      and any("missing.txt" in s and "rag-metadata.json" in s for s in job.get("skipped") or [])
+      and not any(s.startswith("rag-metadata.json") for s in job.get("skipped") or []))
+sys.exit(0 if ok else 1)
+PY
+check "an upload with rag-metadata.json and a subtitle file completes, and lists the name it has no file for (#1108)" $?
+api_post "/query" "{\"question\":\"who approves overtime for the harbour crew?\",\"collection\":\"$CITE\",\"top_k\":50,\"include_citations\":true}" > "$CITE_TMP/answer.json"
+python3 - "$CITE_TMP/answer.json" <<'PY'
+import json, re, sys
+body = json.load(open(sys.argv[1]))
+cites = body.get("citations") or []
+by = {}
+for c in cites:
+    by.setdefault(c["source_file"], []).append(c)
+problems = []
+srt, pdf, txt = by.get("talk.srt", []), by.get("policies.pdf", []), by.get("notes.txt", [])
+if not (srt and pdf and txt):
+    problems.append(f"files cited: {sorted(by)}")
+for c in srt:
+    if not (c.get("transcript") is True and c.get("source_date") == "2024-05" and "added_at" not in c
+            and isinstance(c.get("start_seconds"), (int, float)) and c.get("end_seconds", -1) >= c["start_seconds"]
+            and c.get("link") == f"https://www.youtube.com/watch?v=abc123&t={int(c['start_seconds'])}"
+            and "page" not in c):
+        problems.append(f"subtitle citation: {c}")
+starts = sorted(c["start_seconds"] for c in srt if "start_seconds" in c)
+if srt and starts[:1] != [1.0]:
+    problems.append(f"the first cue's start: {starts}")
+# A chunk whose text isn't found in the parsed pages has no page, and links to the file itself.
+if pdf and not any("page" in c for c in pdf):
+    problems.append(f"no PDF citation has a page: {pdf}")
+for c in pdf:
+    link = "https://example.org/policies.pdf" + (f"#page={c['page']}" if "page" in c else "")
+    if not ((isinstance(c.get("page"), int) and c["page"] >= 1 or "page" not in c)
+            and c.get("source_date") == "2023-01-15" and c.get("link") == link
+            and "transcript" not in c and "start_seconds" not in c and "added_at" not in c):
+        problems.append(f"PDF citation: {c}")
+for c in txt:
+    if not (re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", c.get("added_at") or "")
+            and set(c) == {"source_file", "chunk_index", "score", "excerpt", "added_at"}):
+        problems.append(f"text citation: {c}")
+print("  " + ("; ".join(problems) if problems else f"{len(cites)} citations as expected"))
+sys.exit(1 if problems else 0)
+PY
+check "a query's citations carry the date, added date, page, times, transcript label and link the upload gave (#1108)" $?
+drop_collection "$CITE"; rm -rf "$CITE_TMP"
+
 # Reviewer (PR #630): the same through the API and the proxy. The collection is
 # made in Weaviate without a vectorizer, so the 13,000 chunks store in seconds;
 # the upload, the worker and the job record are the real ones.
@@ -1167,6 +1255,7 @@ check "the ingest job still completes" $? \
 import json
 try: j=json.load(open('/tmp/vfy_busy_job.json'))
 except Exception: print('job record unreadable'); raise SystemExit
+if not isinstance(j, dict): print('job record is not an object: %s' % ' '.join(open('/tmp/vfy_busy_job.json').read().split())[:300]); raise SystemExit
 print('files_failed=%s errors=%s' % (j.get('files_failed'), json.dumps(j.get('errors'))[:300]))")"
 code=$(curl -s -m 120 -o /dev/null -w '%{http_code}' -X DELETE "$API/collections/$DC?confirm=true")
 check_eq "DELETE after the job completes succeeds" "$code" "200"

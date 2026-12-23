@@ -95,7 +95,7 @@ class DistanceModeTests(unittest.TestCase):
         got = scores(client_for(VectorDistances.COSINE, [obj(0, 0.0)]), DISTANCE_QUERIES[0][1])
         self.assertEqual(got, [1.0])
 
-    def test_unknown_or_unreadable_metric_gives_null(self):
+    def test_missing_or_unknown_metric_gives_null(self):
         for config in (None, SimpleNamespace(), SimpleNamespace(distance_metric="hamming")):
             for name, query in DISTANCE_QUERIES:
                 with self.subTest(query=name, config=config):

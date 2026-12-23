@@ -149,7 +149,7 @@ class CapHarness(unittest.TestCase):
 
     def queued_names(self):
         self.assertEqual(len(self.started), 1)
-        return sorted(self.started[0][-1].values())
+        return sorted(self.started[0][-2].values())
 
 
 
@@ -399,7 +399,7 @@ class EventLoopTests(unittest.TestCase):
         released = threading.Event()
         seen = {}
 
-        def extract(dest, safe_name, queue, budget):
+        def extract(dest, safe_name, queue, budget, collector=None):
             seen["thread"] = threading.get_ident()
             # Only another coroutine on the loop can set this: if extraction
             # ran on the loop, it would wait out the timeout.

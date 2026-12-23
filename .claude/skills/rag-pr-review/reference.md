@@ -88,6 +88,7 @@ Write your findings to `<bundle>/findings-<specialty>.json`, where `<specialty>`
 - `comments` are inline comments. They can only go on lines that appear in the diff, on the new side (`RIGHT`), with line numbers at the reviewed SHA. The coordinator adds `"side": "RIGHT"` to each when it posts. Put any finding about another line in `section`, with its `path:line`.
 - Severity badges: `🔴 **High**`, `🟡 **Medium**`, `⚪ **Low**`.
 - Only the tests reviewer adds three more fields: `"patch"` (the path of `<bundle>/tests-patch.diff`, or `null` when it wrote no tests), `"patch_ready"` (`true` or `false`) and `"patch_findings"` (the findings the patch addresses). See "Reviewer patches before merge" below. The other specialists leave them out.
+- On the full path, the tests reviewer also adds `"suite_record"` (the record line for the recap, or `null`) and `"suite_recap"` (the text of its "Verify suites" line), both copied from what `scripts/verify/suite_inputs.py record` wrote (`rag-pr-review-tests`, "Carrying suites over on a re-review").
 - Don't post it, and don't apply labels. The coordinator does both at completion.
 
 ### Section format
@@ -144,17 +145,17 @@ PATH="/Applications/Docker.app/Contents/Resources/bin:$shim:$PATH" python3 --ver
    ```bash
    main=$(git worktree list --porcelain | awk 'NR==1 {print $2}')
    git -C "$main" fetch -q origin develop
-   git -C "$main" diff --quiet origin/develop -- scripts/verify/stack.sh scripts/verify/lock.sh docker-compose.verify.yml docker-compose.yml || { echo "STOP: the harness isn't develop's"; exit 1; }
+   git -C "$main" diff --quiet origin/develop -- scripts/verify/stack.sh scripts/verify/lock.sh scripts/verify/suite_inputs.py scripts/verify/suite_inputs.json docker-compose.verify.yml docker-compose.yml || { echo "STOP: the harness isn't develop's"; exit 1; }
    ```
 
    Before an external-Ollama run, `stack.sh` also loads `docker-compose.external-ollama.verify.yml` and runs `scripts/check-external-ollama.sh` from the main checkout, so the check covers them too:
 
    ```bash
-   git -C "$main" diff --quiet origin/develop -- scripts/verify/stack.sh scripts/verify/lock.sh docker-compose.verify.yml docker-compose.yml docker-compose.external-ollama.verify.yml scripts/check-external-ollama.sh || { echo "STOP: the harness isn't develop's"; exit 1; }
+   git -C "$main" diff --quiet origin/develop -- scripts/verify/stack.sh scripts/verify/lock.sh scripts/verify/suite_inputs.py scripts/verify/suite_inputs.json docker-compose.verify.yml docker-compose.yml docker-compose.external-ollama.verify.yml scripts/check-external-ollama.sh || { echo "STOP: the harness isn't develop's"; exit 1; }
    ```
 
    The main checkout's `docker-compose.yml` is checked because `stack.sh` takes the image that copies the models from it; the checkout under test's own `docker-compose.yml` is still the one that gets built. A non-zero exit means the harness isn't `develop`'s: it ends that shell, so nothing after it runs. Stop the evaluation, run nothing, and tell the user.
-2. **The configuration check.** Before building anything, `stack.sh up` checks the checkout's resolved compose configuration against an allow-list of what the base file and the overlay need (#154). It refuses any other top-level or service key (such as `volumes_from`, `network_mode`, `privileged`, `secrets`); a build with options other than a context and Dockerfile inside the checkout, or one that would write a tag other than `rag-verify-<service>`; a `rag-docker-*` image under any registry name; a network or volume other than the project's own or the model copy; any published port other than the proxy on loopback at the verify port; a mount other than a volume or a read-only bind from inside the checkout (never its `exports` folder), apart from the api's own exports folder; and a Docker socket mount. Nothing is then built or started. The refusal fails the check that ran it. It can't see `env_file`, which compose merges into the environment.
+2. **The configuration check.** Before building anything, `stack.sh up` checks the checkout's resolved compose configuration against an allow-list of what the base file and the overlay need (#154). It refuses any other top-level or service key (such as `volumes_from`, `network_mode`, `privileged`, `secrets`); a build with options other than a context and Dockerfile inside the checkout, or one that would write a tag other than `rag-verify-<service>`; a `rag-docker-*` image under any registry name; a network or volume other than the project's own or the model copy; any published port other than the proxy on loopback at the verify port; a mount other than a volume or a read-only bind from inside the checkout (never its `exports` folder), apart from the api's own exports folder; and a Docker socket mount. Nothing is then built or started. The refusal fails the check that ran it. It also refuses any `env_file`, read from `docker compose config --no-env-resolution`, and fails closed when Compose can't run that (#156). It also refuses a top-level `include` in a compose file `stack.sh` loads, a top-level line there that isn't a plainly written key (it could hide one), and a `.env` in the checkout that resolves outside it (#1144). It doesn't check what the caller sets: shell variables, `COMPOSE_ENV_FILES`, and a `.env` in the folder `stack.sh` runs from when that isn't the checkout.
 3. **Tear it down.** `stack.sh run` tears the project down itself; after `stack.sh up`, run `bash "$main/scripts/verify/stack.sh" down`. It removes the project's containers, network, volumes, images and exports folder, keeps the model copy, and prints `verify project rag-verify removed` only when nothing is left. Confirm that both of these print nothing:
 
    ```bash
@@ -232,6 +233,7 @@ One GitHub review with `event: COMMENT` on the reviewed commit. Never use `APPRO
 
 ```markdown
 <!-- rag-pr-review:run:<reviewed-sha> -->
+<`suite_record` from findings-tests.json; no line at all when it is null or missing>
 ## PR evaluation — `<sha7>` — <READY TO MERGE | NOT READY>
 
 <only on a patch-only re-evaluation, see "Patch-only re-evaluation" below>
@@ -249,8 +251,14 @@ One GitHub review with `event: COMMENT` on the reviewed commit. Never use `APPRO
 | Tests | … | … | … | … | … | … |
 | Build | … | — | — | | | |
 
+<only when findings-tests.json has a `suite_recap`>
+**Verify suites:** <`suite_recap`, unchanged>
+
 **Blocking (High):**
 - <check> — <path:line> — <one line>
+
+<only when Tests skipped its full run at the gate, see `rag-pr-review-tests` "The targeted stage and the gate">
+**Full run skipped:** <reason: the targeted stage's High, or coding's or security's High>. This head has no full-run verify record; the next head gets a full evaluation.
 
 <only when Tests scored a check as flaky or environmental>
 **Failed here, scored as flaky or environmental (the maintainer can overrule):**
@@ -275,7 +283,11 @@ The checks listed above as flaky or environmental are for your information: they
 _One evaluation per commit. A new commit gets its own evaluation. Ready to merge only when Coding, Security, Tests and Build all pass; merging is the maintainer's decision._
 ```
 
+**The suite record.** The next evaluation of this PR reads it to decide which verify suites carry over (#1088), and only from the recap's second line, right after the run marker. Copy `suite_record` there unchanged, as one line. When it is `null` or missing, or the tests reviewer didn't finish, leave the line out, with no blank line in its place: the next head then gets a full run. Never write, correct or complete a record yourself, and never copy one from an earlier recap. Put the text `rag-pr-review:suites` nowhere else in the body: a second one makes the next plan `full`.
+
 The status is `READY TO MERGE` only when all four checks passed and no High is open. It's `NOT READY` for any other outcome.
+
+When Tests skipped its full run at the gate, its row's Result is `❌ FAILED (full run skipped)`, and the "Full run skipped" line above is shown.
 
 If the PR's head moved during the evaluation, add under the heading: **"The PR's head is now `<new-sha7>`. These results apply to `<sha7>` only; the new commit needs its own evaluation."** In that case apply no labels.
 
@@ -303,12 +315,12 @@ A test the tests reviewer already wrote and ran goes into the PR before it merge
 
 ## Patch-only re-evaluation
 
-When a covered PR's new head adds only the previous evaluation's ready patch, the evaluation is lighter: the full suite already ran on that code.
+When a covered PR's new head adds only the previous evaluation's ready patch, the evaluation is lighter: the previous evaluation already has a verify record for every suite on that code, run there or carried over (#1088).
 
 **Detection,** at the start of step 6 of SKILL.md. All four must hold, or the evaluation is a full one, as usual:
 
 0. The PR is by `mikesilvers` and isn't from a fork (`gh pr view <N> --json author,isCrossRepository`, as check 0 of "Merging into `develop`" in `CLAUDE.md`).
-1. The previous evaluation of this PR, whose recap the authenticated account wrote ("Finding an existing recap"), has a "Reviewer patch" line, and its bundle still holds the patch file.
+1. The previous evaluation of this PR, whose recap the authenticated account wrote ("Finding an existing recap"), has a "Reviewer patch" line, and its bundle still holds the patch file. Its recap has no "Full run skipped" line: a head that follows an evaluation whose Tests stopped at the gate gets a full evaluation, even when it adds only that evaluation's ready patch (#1086).
 2. `develop` is still at that evaluation's develop SHA (`git rev-parse origin/develop` after `git fetch origin develop`). The batch rule doesn't relax this: a `develop` moved by any merge, the previous batch's included, makes it a full evaluation.
 3. The new head's tree is the previous head's tree with the patch applied:
 
@@ -323,7 +335,7 @@ When a covered PR's new head adds only the previous evaluation's ready patch, th
 **What runs:**
 
 - **Coding and security** review only the patch's hunks. Every finding of the previous evaluation that the patch doesn't address carries over unchanged, with its severity, into the new recap. A carried-over High keeps the PR NOT READY.
-- **Tests** takes the patch-only path (`rag-pr-review-tests`, "The patch-only path"): the host tests and the suites the patch touches, no full run. The previous full run plus these runs are the verify record.
+- **Tests** takes the patch-only path (`rag-pr-review-tests`, "The patch-only path"): the host tests and the suites the patch touches, no full run. The previous evaluation's verify record, its carried-over suites included, plus these runs are the verify record. The recap has no suite record line, so the next head that isn't patch-only gets a full run.
 - **Build** runs only if the patch changes a file under `api/`, `ui/`, `proxy/` or `ollama/`, a compose file (`docker-compose*.yml`), or the root `.env` file, because the build check also validates the compose configuration and that every service comes up healthy. `telemetry/` isn't a trigger, because the build check brings the project up in the default configuration only (`stack.sh up` without `--telemetry`), so it never loads `docker-compose.telemetry.yml` or reads `telemetry/collector.yaml`. Otherwise the previous evaluation's build result carries over: set `rag-pr-review/build` to its previous state with the description `carried over from <previous-sha7> (patch-only)`, and the recap says so.
 
 The recap opens with the "Patch-only re-evaluation" line. Statuses, labels, the one-evaluation-per-commit lock and the merge checks in `CLAUDE.md` are unchanged.

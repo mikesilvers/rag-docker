@@ -20,7 +20,7 @@ from models.schemas import (
     CollectionsResponse,
     CreateCollectionRequest,
 )
-from services import audit
+from services import anonymous_qa, answer_config, audit, collection_writes
 from services import weaviate_client as wc
 from services.collection_writes import CollectionInUseError, aliases
 from services.folder_sync import sync_folder as _sync_folder  # shared helper (#488)
@@ -137,6 +137,27 @@ async def list_collections(request: Request = None):
     return CollectionsResponse(collections=items)
 
 
+# How long a create waits for a writer that holds its name, such as an import
+# creating it (#1106).
+_LEFTOVER_WAIT_SECONDS = 30
+
+
+def _clear_leftover_answers(name: str) -> bool:
+    """Remove the answer settings an earlier collection of this name left (#1106);
+    False when the collection exists after all, and nothing is removed.
+
+    A delete that stopped half-way or a swept import can leave them. Looked at
+    again under the writer guard, since an import or a rebuild that holds the
+    name saves its own settings there."""
+    if not answer_config.exists(name):
+        return True
+    with collection_writes.guard(name, timeout=_LEFTOVER_WAIT_SECONDS):
+        if wc._collection_exists_sync(name):
+            return False
+        answer_config.delete(name)
+    return True
+
+
 @router.post("", status_code=201)
 async def create_collection(body: CreateCollectionRequest, request: Request = None):
     audit.note(collection=body.name)              # the audit record's collection (#29)
@@ -147,6 +168,15 @@ async def create_collection(body: CreateCollectionRequest, request: Request = No
         _log.exception("Could not check whether %r exists before creating it", body.name)
         return collection_check_unavailable(body.name, "No collection was created")
     if exists:
+        return api_error(409, "COLLECTION_EXISTS", f"Collection '{body.name}' already exists.")
+
+    # A new collection never starts with an older one's answer settings (#1106).
+    try:
+        free = await asyncio.to_thread(_clear_leftover_answers, body.name)
+    except Exception:                                 # noqa: BLE001
+        _log.exception("Could not clear leftover answer settings of %r; it was not created", body.name)
+        return api_error(500, "CREATE_FAILED", "Failed to create collection.")
+    if not free:
         return api_error(409, "COLLECTION_EXISTS", f"Collection '{body.name}' already exists.")
 
     # A new collection starts restricted to the account that created it (#606),
@@ -319,6 +349,17 @@ async def set_collection_access(name: CollectionName, body: CollectionAccessRequ
     audit.note(restricted_before=before.restricted, restricted_after=after.restricted,
                added={"users": added_users, "service_principals": added_svc, "groups": added_groups},
                removed={"users": removed_users, "service_principals": removed_svc, "groups": removed_groups})
+    if after.restricted:
+        # Only some accounts may use it now: it is no longer open to anonymous
+        # questions (#1109). A failure here still leaves it closed, since
+        # every anonymous question checks the access again.
+        try:
+            closed = await asyncio.to_thread(anonymous_qa.forget, name)
+        except OSError:
+            _log.exception("Could not close anonymous questions on restricted collection %r", name)
+            closed = False
+        if closed:
+            audit.note(anonymous_qa_closed=True)
     actor = getattr(access.principal_of(request), "username", "?")
     _log.warning("Admin %r set the access of collection %r: %s, %d people, %d service principals and %d groups "
                  "granted", actor, name, "restricted" if after.restricted else "open", len(after.users),

@@ -556,11 +556,13 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
     const failure = failed503(FAIL), failureAgain = failed503(FAIL_AGAIN);
     const listed = { status: 200, contentType: 'application/json', body: JSON.stringify({ collections: [info(FIRST), info(SECOND)] }) };
     // Answers GET /api/collections as mode.list says, and the retrieval settings.
+    // While mode.hold is set, the list request is kept in mode.held, unanswered.
     async function stub(s) {
-      const mode = { list: 'pass' };
+      const mode = { list: 'pass', hold: false, held: [] };
       await s.page.setRequestInterception(true);
       s.page.on('request', request => {
         const path = new URL(request.url()).pathname;
+        if (request.method() === 'GET' && path === '/api/collections' && mode.hold) { mode.held.push(request); return; }
         if (request.method() === 'GET' && path === '/api/collections') return request.respond(mode.list === 'fail' ? failure : mode.list === 'fail-again' ? failureAgain : listed);
         if (request.method() === 'GET' && path.startsWith('/api/retrieval/config/')) {
           const name = decodeURIComponent(path.split('/').pop());
@@ -595,6 +597,9 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
 
     // A fresh page with nothing chosen: a Retry that fails again keeps the alert
     // and its Retry button (#593), and a later Retry selects the first collection.
+    // The "Retry that fails again" check also passes on the UI before #594: it
+    // covers existing behaviour and is no regression test for #593. It fails if
+    // the catch keeps the first reason.
     // No case checks that Gold Standard keeps a collection already chosen before
     // a Retry (#593): its collection is page-local, starts empty and is set only
     // by this list load and by the selector, which has no options while the list
@@ -644,6 +649,31 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
         r.check('Q&A after Retrieval: a successful Retry keeps the collection chosen on the Retrieval page',
                 !!sel && sel.value === SECOND, JSON.stringify(sel));
         noPageErrors(s, 'Q&A after Retrieval');
+      } finally { await s.ctx.close(); }
+    }
+
+    // A Retry still in flight when the user leaves Q&A and picks a collection on
+    // the Retrieval page must not select the first collection over that choice
+    // (#593): the list load reads the selection when the list arrives.
+    {
+      const s = await session(browser, BASE, 'engineer');
+      try {
+        const mode = await stub(s);
+        mode.list = 'fail';
+        await s.page.goto(BASE + '/qa', { waitUntil: 'networkidle2' }); await sleep(1500);
+        mode.list = 'pass'; mode.hold = true;
+        await clickByText(s.page, 'Retry'); await sleep(500);
+        r.check('Q&A in-flight Retry: the Retry request is held', mode.held.length === 1, `${mode.held.length} held`);
+        mode.hold = false;
+        await chooseFromMenu(s.page, 'tune', 'Retrieval'); await sleep(1500);
+        await setValue(s.page, "() => document.querySelector('select')", SECOND); await sleep(500);
+        for (const h of mode.held) h.respond(listed);
+        await sleep(1000);
+        await clickByText(s.page, 'Q&A'); await sleep(1500);
+        const sel = await selection(s.page, false);
+        r.check('Q&A in-flight Retry: a collection picked on Retrieval meanwhile is not replaced by the first one (#593)',
+                !!sel && sel.value === SECOND, JSON.stringify(sel));
+        noPageErrors(s, 'Q&A in-flight Retry');
       } finally { await s.ctx.close(); }
     }
   }
@@ -718,7 +748,7 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
   }
 
   // ── import file types (#291) ───────────────────────────────────────────────
-  // The picker offers JSON Lines, plain and gzipped, and the hint names it.
+  // The picker offers JSON Lines, plain and gzipped, and subtitles (#1108), and the hint names them.
   r.section('import file types');
   {
     const s = await session(browser, BASE, 'developer');
@@ -728,11 +758,11 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
         const input = document.querySelector('#file-input');
         return input ? input.getAttribute('accept') : null;
       });
-      r.check('the file picker accepts .jsonl and .jsonl.gz',
-              accept === '.pdf,.docx,.txt,.md,.csv,.json,.jsonl,.jsonl.gz,.zip', String(accept));
+      r.check('the file picker accepts .jsonl, .jsonl.gz, .srt and .vtt',
+              accept === '.pdf,.docx,.txt,.md,.csv,.json,.jsonl,.jsonl.gz,.srt,.vtt,.zip', String(accept));
       const hint = await bodyText(s.page);
-      r.check('the drop zone hint names JSONL among the types',
-              hint.includes('PDF, DOCX, TXT, MD, CSV, JSON, JSONL, ZIP · up to 512 MB per upload'),
+      r.check('the drop zone hint names JSONL, SRT and VTT among the types',
+              hint.includes('PDF, DOCX, TXT, MD, CSV, JSON, JSONL, SRT, VTT, ZIP · up to 512 MB per upload'),
               hint.slice(0, 200));
     } finally {
       await s.ctx.close();
@@ -995,7 +1025,11 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
           await input.uploadFile(small);
           await sleep(300);
           const first = await clickByText(s.page, 'Start Ingest');
-          await sleep(4500);                     // A's first poll has answered completed
+          // A's first poll answers completed; on a timeout the check below reports the page.
+          await s.page.waitForFunction(() => {
+            const text = (document.querySelector('#root')?.innerText || '').replace(/\s+/g, ' ');   // as bodyText reads it
+            return text.includes('Files: 1/1') && text.includes('completed');
+          }, { timeout: 15000 }).catch(() => {});
           const ended = await bodyText(s.page);
           r.check('the job ID stays shown after the job ends',
                   first && uploads(s) === 1 && pollsA(s) >= 1 && ended.includes('Files: 1/1') && ended.includes('completed') &&

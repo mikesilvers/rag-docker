@@ -38,6 +38,31 @@ class WriterTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             with writes.guard('Owned'):raise RuntimeError('Owned failure')
         self.assertNotIn('Owned',writes._registry)
+
+    def test_bounded_guard_times_out_without_releasing_holder_and_is_reentrant(self):
+        held=threading.Event();release=threading.Event();entered=threading.Event()
+        def holder():
+            with writes.guard('Owned'):
+                held.set()
+                if not release.wait(5):raise TimeoutError('Owned holder release')
+        def blocking():
+            with writes.guard('owned'):entered.set()
+        def bounded(timeout):
+            with writes.guard('owned',timeout=timeout):return True
+        with ThreadPoolExecutor() as pool:
+            owner=pool.submit(holder);self.assertTrue(held.wait(2))
+            with self.assertRaises(writes.CollectionBusyError):pool.submit(bounded,.02).result(timeout=2)
+            self.assertTrue(issubclass(writes.CollectionBusyError,TimeoutError))
+            self.assertEqual(writes._registry['Owned'][1],1)
+            waiter=pool.submit(blocking);self.assertFalse(entered.wait(.05))
+            late=pool.submit(bounded,2);self.assertFalse(late.done())
+            release.set();owner.result(timeout=2);waiter.result(timeout=2);self.assertTrue(late.result(timeout=2))
+            self.assertTrue(entered.is_set())
+        with writes.guard('Owned'):
+            with writes.guard('owned',timeout=0):self.assertEqual(writes._registry['Owned'][1],2)
+        self.assertTrue(bounded(0))
+        self.assertNotIn('Owned',writes._registry)
+
     def test_backend_case_aliases_share_the_same_guard(self):
         entered=threading.Event()
         def worker():

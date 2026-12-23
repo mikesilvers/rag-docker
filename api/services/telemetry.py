@@ -52,7 +52,7 @@ class Config:
     endpoint: str = field(default="", repr=False)
     headers: dict = field(default_factory=dict, repr=False)
     service: str = "rag-api"
-    version: str = "1.4.1"
+    version: str = "1.5.0"
     environment: str = "development"
     traces: bool = True
     logs: bool = True
@@ -153,7 +153,7 @@ class Config:
         if batch > queue:
             raise TelemetryConfigError("RAG_OTEL_BATCH_SIZE exceeds RAG_OTEL_QUEUE_SIZE")
         return cls(True, endpoint.rstrip("/"), headers,
-                   identifier("SERVICE_NAME", "rag-api"), identifier("SERVICE_VERSION", "1.4.1"),
+                   identifier("SERVICE_NAME", "rag-api"), identifier("SERVICE_VERSION", "1.5.0"),
                    identifier("ENVIRONMENT", "development"),
                    boolean("TRACES", True), boolean("LOGS", True), boolean("METRICS", True),
                    number("SAMPLE_RATIO", 1, 0, 1, False), queue, batch,
@@ -171,7 +171,7 @@ ENUMS = {
 SPAN_NAMES = frozenset("rag." + v for v in ENUMS["rag.operation"])
 
 # Explicit code-owned vocabulary. Raw URL/path values never enter this schema.
-ROUTES = frozenset(('DELETE /collections/{name}', 'DELETE /prepare/documents/{document_id}', 'DELETE /prepare/documents/{document_id}/prepared', 'GET /audit', 'GET /audit.csv', 'GET /auth/groups', 'GET /auth/me', 'GET /auth/mfa', 'GET /auth/service-principals', 'GET /auth/status', 'GET /auth/users', 'GET /collections', 'GET /collections/{name}/access', 'GET /export/job/{job_id}', 'GET /export/jobs', 'GET /goldstandard/diagnostics', 'GET /goldstandard/download/{filename}', 'GET /goldstandard/session/{session_id}', 'GET /goldstandard/sessions', 'GET /health', 'GET /health/details', 'GET /help/transfer', 'GET /import/job/{job_id}', 'GET /import/jobs', 'GET /ingest/config/{collection}', 'GET /ingest/job/{job_id}', 'GET /ingest/jobs', 'GET /metrics/latency', 'GET /packages', 'GET /packages/{filename}', 'GET /prepare/documents', 'GET /prepare/documents/{document_id}', 'GET /prepare/documents/{document_id}/prepared', 'GET /prepare/documents/{document_id}/raw', 'GET /prepare/job/{job_id}', 'GET /prepare/jobs', 'GET /retrieval/config/{collection}', 'GET /tune/job/{job_id}', 'GET /tune/{collection}', 'PATCH /goldstandard/session/{session_id}/pair/{pair_id}', 'POST /auth/groups', 'POST /auth/groups/{name}/delete', 'POST /auth/groups/{name}/rename', 'POST /auth/login', 'POST /auth/login/mfa', 'POST /auth/logout', 'POST /auth/mfa/disable', 'POST /auth/mfa/enroll', 'POST /auth/mfa/enroll/confirm', 'POST /auth/mfa/policy', 'POST /auth/mfa/recovery-codes', 'POST /auth/password', 'POST /auth/service-principals', 'POST /auth/service-principals/{name}/disable', 'POST /auth/service-principals/{name}/enable', 'POST /auth/service-principals/{name}/keys', 'POST /auth/service-principals/{name}/keys/{key_id}/revoke', 'POST /auth/service-principals/{name}/role', 'POST /auth/users', 'POST /auth/users/{username}/disable', 'POST /auth/users/{username}/enable', 'POST /auth/users/{username}/reset-mfa', 'POST /auth/users/{username}/reset-password', 'POST /auth/users/{username}/role', 'POST /collections', 'POST /export', 'POST /goldstandard/generate', 'POST /goldstandard/regenerate', 'POST /goldstandard/save', 'POST /import', 'POST /ingest/config', 'POST /ingest/upload', 'POST /prepare/import', 'POST /prepare/job/{job_id}/cancel', 'POST /prepare/jobs', 'POST /prepare/upload', 'POST /query', 'POST /retrieval/config', 'POST /tune/rechunk', 'POST /tune/reembed', 'POST /tune/reindex', 'PUT /auth/groups/{name}/members', 'PUT /collections/{name}/access'))
+ROUTES = frozenset(('DELETE /collections/{name}', 'DELETE /prepare/documents/{document_id}', 'DELETE /prepare/documents/{document_id}/prepared', 'GET /anonymous-qa/settings', 'GET /answer/config/{collection}', 'GET /audit', 'GET /audit.csv', 'GET /auth/groups', 'GET /auth/me', 'GET /auth/mfa', 'GET /auth/service-principals', 'GET /auth/status', 'GET /auth/users', 'GET /collections', 'GET /collections/{name}/access', 'GET /export/job/{job_id}', 'GET /export/jobs', 'GET /goldstandard/diagnostics', 'GET /goldstandard/download/{filename}', 'GET /goldstandard/session/{session_id}', 'GET /goldstandard/sessions', 'GET /health', 'GET /health/details', 'GET /help/transfer', 'GET /import/job/{job_id}', 'GET /import/jobs', 'GET /ingest/config/{collection}', 'GET /ingest/job/{job_id}', 'GET /ingest/jobs', 'GET /metrics/latency', 'GET /packages', 'GET /packages/{filename}', 'GET /prepare/documents', 'GET /prepare/documents/{document_id}', 'GET /prepare/documents/{document_id}/prepared', 'GET /prepare/documents/{document_id}/raw', 'GET /prepare/job/{job_id}', 'GET /prepare/jobs', 'GET /retrieval/config/{collection}', 'GET /tune/job/{job_id}', 'GET /tune/{collection}', 'PATCH /goldstandard/session/{session_id}/pair/{pair_id}', 'POST /anonymous-qa/query', 'POST /answer/config', 'POST /auth/groups', 'POST /auth/groups/{name}/delete', 'POST /auth/groups/{name}/rename', 'POST /auth/login', 'POST /auth/login/mfa', 'POST /auth/logout', 'POST /auth/mfa/disable', 'POST /auth/mfa/enroll', 'POST /auth/mfa/enroll/confirm', 'POST /auth/mfa/policy', 'POST /auth/mfa/recovery-codes', 'POST /auth/password', 'POST /auth/service-principals', 'POST /auth/service-principals/{name}/disable', 'POST /auth/service-principals/{name}/enable', 'POST /auth/service-principals/{name}/keys', 'POST /auth/service-principals/{name}/keys/{key_id}/revoke', 'POST /auth/service-principals/{name}/role', 'POST /auth/users', 'POST /auth/users/{username}/disable', 'POST /auth/users/{username}/enable', 'POST /auth/users/{username}/reset-mfa', 'POST /auth/users/{username}/reset-password', 'POST /auth/users/{username}/role', 'POST /collections', 'POST /export', 'POST /goldstandard/generate', 'POST /goldstandard/regenerate', 'POST /goldstandard/save', 'POST /import', 'POST /ingest/config', 'POST /ingest/upload', 'POST /prepare/import', 'POST /prepare/job/{job_id}/cancel', 'POST /prepare/jobs', 'POST /prepare/upload', 'POST /query', 'POST /retrieval/config', 'POST /tune/rechunk', 'POST /tune/reembed', 'POST /tune/reindex', 'PUT /anonymous-qa/settings', 'PUT /auth/groups/{name}/members', 'PUT /collections/{name}/access'))
 ENUMS.update({"http.route": ROUTES | {"unmatched"},
               "rag.tuning_operation": frozenset(("rechunk", "reembed", "reindex")),
               "http.status_class": frozenset(("1xx", "2xx", "3xx", "4xx", "5xx"))})
@@ -179,14 +179,14 @@ SPAN_NAMES |= ROUTES | frozenset(("rag.request", "rag.reformulate", "rag.retriev
     "rag.parse", "rag.chunk", "rag.store", "rag.retain", "rag.package", "rag.validate",
     "rag.rebuild", "rag.pair", "rag.regenerate", "rag.failure_report",
     "ollama.chat", "ollama.embed", "ollama.models", "ollama.health",
-    "ollama.version", "ollama.ps",
+    "ollama.version", "ollama.ps", "anthropic.chat",
     "weaviate.connect", "weaviate.health", "weaviate.create", "weaviate.delete",
     "weaviate.exists", "weaviate.list", "weaviate.meta", "weaviate.config",
     "weaviate.aggregate", "weaviate.query", "weaviate.iterate", "weaviate.batch"))
 
 # Separate finite metric schemas: correlation never enters SDK aggregation.
 JOB_NAMES = frozenset("rag." + v for v in ("ingest", "export", "import", "tuning", "evaluation"))
-DEPENDENCIES = frozenset(n for n in SPAN_NAMES if n.startswith(("ollama.", "weaviate.")))
+DEPENDENCIES = frozenset(n for n in SPAN_NAMES if n.startswith(("anthropic.", "ollama.", "weaviate.")))
 ENUMS.update({"http.method": frozenset(("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT", "unknown")),
               "rag.dependency": DEPENDENCIES})
 ENUMS["http.status_class"] |= {"unknown"}
@@ -280,17 +280,26 @@ class SafeInstrument:
                 return False
         except Exception:
             return False
+        # Only active gauges need serialization with their ambiguous-failure
+        # suppression state. Other metrics must not queue behind that lock.
+        if self.name in self._health.NAMES:
+            with self._health.lock:
+                if self.name in self._health.snapshot():
+                    return False
+                try:
+                    getattr(self.instrument, method)(value, clean)
+                    return True
+                except Exception:
+                    self._health.suppress(self.name)
+                    return False
         # Input rejection does not taint an instrument. Once the SDK is called,
         # a raised error cannot tell us whether it already changed aggregation.
-        with self._health.lock:
-            if self.name in self._health.snapshot():
-                return False
-            try:
-                getattr(self.instrument, method)(value, clean)
-                return True
-            except Exception:
-                self._health.suppress(self.name)
-                return False
+        try:
+            getattr(self.instrument, method)(value, clean)
+            return True
+        except Exception:
+            self._health.suppress(self.name)
+            return False
 
     def add(self, amount, attributes=None, context=None):
         return self._measure("add", amount, attributes)
@@ -743,6 +752,7 @@ class Operation:
         self.category = "api" if name == "rag.request" else ("job" if name in JOB_NAMES else ("dependency" if name in DEPENDENCIES else None))
         self.attributes = {"rag.outcome": "ok"}
         self.started = time.monotonic()
+        self.duration = None
         self.active = None
         self.closed = False
         if self.category == "job":
@@ -757,7 +767,8 @@ class Operation:
             if self.runtime.meter is not None:
                 kind = METRICS[name][0]
                 instrument = getattr(self.runtime.meter, kind)(name)
-                if name in self.runtime._active_health.snapshot():
+                if (name in self.runtime._active_health.NAMES
+                        and name in self.runtime._active_health.snapshot()):
                     return False
                 if (instrument.record if kind == "create_histogram" else instrument.add)(value, attributes) is not False:
                     return True
@@ -787,7 +798,10 @@ class Operation:
         attrs["rag.outcome"] = "error" if attrs["rag.outcome"] == "partial" else attrs["rag.outcome"]
         count = {"api": ".requests", "job": ".completed", "dependency": ".calls"}[self.category]
         self.measure(prefix + count, 1, attrs)
-        self.measure(prefix + ".duration", max(0, time.monotonic() - self.started), attrs)
+        duration = self.duration
+        if duration is None:
+            duration = max(0, time.monotonic() - self.started)
+        self.measure(prefix + ".duration", duration, attrs)
         if self.category == "dependency" and attrs["rag.outcome"] == "error":
             attrs.setdefault("error.type", "internal")
             self.measure(prefix + ".errors", 1, attrs)
@@ -881,9 +895,23 @@ def admitted(fn):
 
 def error_type(exc):
     import httpx
-    if isinstance(exc, (TimeoutError, httpx.TimeoutException)) or isinstance(exc.__cause__, (TimeoutError, httpx.TimeoutException)):
+    try:
+        from weaviate.exceptions import (WeaviateClosedClientError, WeaviateConnectionError,
+                                         WeaviateGRPCUnavailableError, WeaviateStartUpError,
+                                         WeaviateTimeoutError)
+    except Exception:
+        weaviate_timeout_errors = ()
+        weaviate_connection_errors = ()
+    else:
+        weaviate_timeout_errors = (WeaviateTimeoutError,)
+        weaviate_connection_errors = (WeaviateConnectionError, WeaviateGRPCUnavailableError,
+                                      WeaviateStartUpError, WeaviateClosedClientError)
+    cause = getattr(exc, "__cause__", None)
+    timeout_errors = (TimeoutError, httpx.TimeoutException) + weaviate_timeout_errors
+    connection_errors = (ConnectionError, httpx.TransportError) + weaviate_connection_errors
+    if isinstance(exc, timeout_errors) or isinstance(cause, timeout_errors):
         return "timeout"
-    if isinstance(exc, (ConnectionError, httpx.TransportError)):
+    if isinstance(exc, connection_errors) or isinstance(cause, connection_errors):
         return "connection"
     if isinstance(exc, ValueError):
         return "validation"
@@ -1012,6 +1040,10 @@ def _iterate(snapshot, job_token, fn, args, kwargs):
             except Exception:
                 pass
     state = Operation(runtime, "weaviate.iterate", current) if runtime is not None else None
+    if state is not None:
+        # The iterator is one call, but its duration excludes caller work
+        # between pulls and includes only time inside next().
+        state.duration = 0.0
 
     @contextmanager
     def activate():
@@ -1033,10 +1065,14 @@ def _iterate(snapshot, job_token, fn, args, kwargs):
             iterator = iter(fn(*args, **kwargs))
         while True:
             with activate():
+                started = time.monotonic()
                 try:
                     item = next(iterator)
                 except StopIteration:
                     return
+                finally:
+                    if state is not None:
+                        state.duration += max(0, time.monotonic() - started)
             # Neither tracing nor operational context may escape into caller.
             yield item
     except BaseException as exc:
@@ -1094,6 +1130,10 @@ class RequestTracing:
                             status = message["status"]
                             attribute("http.status_class", str(status // 100) + "xx", request_span)
                             if status >= 400:
+                                # Keep HTTP 4xx in the request outcome metric while
+                                # following OTel HTTP status semantics (no span error).
+                                attribute("rag.outcome", "error", request_span)
+                            if status >= 500:
                                 outcome("error", target=request_span)
                         finally:
                             _operation.reset(state_context)

@@ -298,9 +298,12 @@ export interface SaveRetrievalConfigBody {
 }
 export interface Citation {
   source_file: string; chunk_index: number; score: number | null; excerpt: string
+  // Where the passage comes from (#1108); each is absent when it isn't known.
+  source_date?: string; added_at?: string; page?: number; start_seconds?: number; end_seconds?: number; link?: string; transcript?: boolean
 }
+// `answer` begins with `reference_text`, the text code wrote for the references in the question (#1107).
 export interface QueryResult {
-  answer: string; citations: Citation[] | null; retrieval_latency_ms: number; llm_latency_ms: number; chunks_retrieved: number
+  answer: string; reference_text: string | null; citations: Citation[] | null; retrieval_latency_ms: number; llm_latency_ms: number; chunks_retrieved: number
 }
 export interface GenerateBody { collection: string; sample_size: number; seed?: number }
 export interface GenerateResult { session_id: string; status: string; pairs_total: number; pairs_completed: number }
@@ -427,7 +430,9 @@ export interface HealthResult {
     ollama: {
       // `llm` answers questions; `build_llm` prepares documents and writes gold
       // standard pairs; `same_model` says they are one model (#671).
-      llm: { status: string; latency_ms: number; model: string }
+      // `provider` is there only when a hosted model answers (#1105): it isn't
+      // checked, so it has no latency.
+      llm: { status: string; latency_ms: number | null; model: string; provider?: string }
       build_llm: { status: string; latency_ms: number; model: string }
       embed: { status: string; latency_ms: number; model: string }
       same_model: boolean

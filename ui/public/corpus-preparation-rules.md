@@ -32,8 +32,30 @@ for an installation; the others are fixed in the app.
   `bills-part-b.jsonl.gz`.
 - **Supported types:** PDF (`.pdf`), Word (`.docx`), plain text (`.txt`), Markdown (`.md`),
   CSV (`.csv`), JSON (`.json`, and `.json.gz` inside a ZIP only), JSON Lines (`.jsonl`,
-  `.jsonl.gz`) and ZIP (`.zip`). Other files inside a ZIP are skipped and listed, as are
+  `.jsonl.gz`), subtitles (`.srt`, `.vtt`) and ZIP (`.zip`). Other files inside a ZIP are skipped and listed, as are
   macOS `__MACOSX/` folders and `._*` files.
+
+### Web addresses and dates for citations
+
+A file named `rag-metadata.json` is not stored as a document. It gives the other files their web
+address and date, and answers then show them with each citation:
+
+```
+{
+  "talks/intro.srt": {"url": "https://example.com/v/1", "date": "2026-03-04"},
+  "report.pdf": {"url": "https://example.com/report.pdf", "date": "2025"}
+}
+```
+
+- Upload it beside the documents, or put it in the ZIP. Names are relative to the folder it is
+  in and must match exactly, capital letters included. A name that matches no uploaded file is
+  listed as skipped.
+- The address must start with `http://` or `https://`. The date is a year, a year and month, or
+  a full date, written as above. Either can be left out.
+- If anything in it is wrong, the whole upload is refused (`METADATA_INVALID`) and nothing is
+  stored.
+- A file's address and date are those of its latest upload: upload the file again without them
+  and they are gone.
 
 ## 2. Limits
 
@@ -42,12 +64,13 @@ for an installation; the others are fixed in the app.
 | Limit | Value | When it's exceeded |
 |---|---|---|
 | One upload, all its files together | 512 MB | The upload is refused before it reaches the app |
+| One `rag-metadata.json`, and all of an upload's `rag-metadata.json` files together | 5,000,000 bytes | The upload is refused: `METADATA_INVALID` |
 | All the ZIPs in one upload, once expanded (the output of gzipped members included) | 2 GiB | The upload is refused: `ARCHIVE_TOO_LARGE` |
 | Entries in one ZIP, folders included | 5,000 entries | The upload is refused: `ARCHIVE_TOO_MANY_MEMBERS` |
 | Expansion of one ZIP member of 1 MiB or more | 200 times its compressed size | The upload is refused: `ARCHIVE_RATIO_TOO_HIGH` |
 
-A refused upload imports nothing. These four are the shipped values; an administrator can
-change them.
+A refused upload imports nothing. The limit on `rag-metadata.json` is fixed; the other four
+are the shipped values, and an administrator can change them.
 
 ### Per file
 
@@ -63,6 +86,7 @@ and the other files in the job carry on.
 | Lines | 10,000,000 lines | A JSON Lines file's lines, blank lines included |
 | One `.json` file, or one `.json.gz` once decompressed | 30,000,000 bytes | JSON is read whole; anything bigger should be JSON Lines |
 | One `.jsonl.gz` once decompressed | 2 GiB | `.jsonl.gz` |
+| One subtitle file | 50,000,000 bytes | `.srt` and `.vtt` |
 | Sentences | 100,000 sentences | The `semantic` strategy only |
 | Text across the windows, the overlap counted each time | 10,000,000 characters | The `overlap` strategy only; over it, the file is split |
 
@@ -213,6 +237,7 @@ of being split. A file under these targets stays one document under its own name
 | A `.json` file, or a `.json.gz` once decompressed | under the limit; over it, the file fails and is not split | 30,000,000 bytes |
 | One JSON Lines line | under the limit; over it, the file fails and is not split | 10,000,000 bytes |
 | A `.jsonl.gz` once decompressed | under the limit; over it, the file fails and is not split | 2 GiB |
+| A subtitle file (`.srt`, `.vtt`) | under the limit; over it, the file fails and is not split | 50,000,000 bytes |
 
 The app's parts are cut where the limits fall. Split a file yourself when you want to choose
 where it is cut, or what the parts are called:
@@ -231,8 +256,8 @@ where it is cut, or what the parts are called:
 2. Trim the fields you don't need (section 3).
 3. Decide whether a file over the targets (section 5) may be split by the app, or split it
    yourself. A file over a byte limit fails instead of being split: a `.json` over
-   30,000,000 bytes, a JSON Lines line over 10,000,000 bytes, or a `.jsonl.gz` over 2 GiB
-   once decompressed.
+   30,000,000 bytes, a JSON Lines line over 10,000,000 bytes, a `.jsonl.gz` over 2 GiB
+   once decompressed, or a subtitle file over 50,000,000 bytes.
 4. Give every file a distinct name.
 5. Keep each upload under 512 MB, and its ZIPs under 2 GiB once expanded and 5,000 entries
    each.

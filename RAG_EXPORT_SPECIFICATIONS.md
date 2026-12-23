@@ -49,6 +49,9 @@ Export cannot ship what the system throws away. This MUST land before export.
   no extension.
 - A per-collection index `/app/sources/<collection>/index.json` maps each digest
   to its logical filenames, media type, size and first-seen timestamp.
+- An entry's optional `origins` maps a filename to the URL and date its latest upload gave it and
+  the time of that upload (`{"url": ..., "date": ..., "added": ...}`, `SPECIFICATIONS.md` §3.1.3
+  and §5.1.3, #1108), so a re-chunk keeps them.
 - `index.json` is only ever replaced whole: each save writes a uniquely named
   temporary file in the collection's folder, fsyncs it and atomically replaces
   the index, so a failed or interrupted save leaves the previous index. Blobs
@@ -237,7 +240,9 @@ ragpkg-.../
 ├── manifest.json           §4.4
 ├── collection.json         schema, stored embedding_model, index type, distance metric, HNSW params
 ├── chunks.jsonl            one object per line; §4.5
+├── added_dates.json        present if chunks have an added date (#1108)
 ├── ingest_config.json      present if the collection has one
+├── answer_config.json      present if the collection has answer settings (#1106)
 ├── retrieval_config.json   §3.1
 ├── retrieve.py             generated; §5
 ├── goldstandard/
@@ -259,9 +264,37 @@ it list the package as unreadable, is in §4.4 (#451).
 An export reads the collection's chunks and its retained sources at one point in
 time: it holds the collection's writer guard for its whole run (§6.1, #509), and
 every writer of chunks or retained sources takes that guard. The configuration
-files (`ingest_config.json`, `retrieval_config.json`) and the evaluation sessions
+files (`ingest_config.json`, `answer_config.json`, `retrieval_config.json`) and the evaluation sessions
 are written by routes that don't take it, so each of those files in a package is
 coherent on its own but may be newer than the chunks.
+
+`added_dates.json` holds the date each document was added (`SPECIFICATIONS.md` §5.1.3, #1108), by
+the chunks' `source_file` exactly as stored, so each part of a split file has its own entry:
+
+```json
+{"report.pdf": "2026-12-17T10:00:00Z"}
+```
+
+- A name is in it only when all its chunks have the same date. When they differ, or some have none,
+  it is left out, its chunks import without one, and `warnings` gives the number of such names.
+- There is no file when it would be empty, or over 16 MiB (16,777,216 bytes), which `warnings` says.
+- It is the only place a package has the chunks' added dates: they are never in `properties` (§4.5).
+  With sources, `origins` in `sources/index.json` (§2.1) has the dates a later re-chunk uses; import
+  corrects neither from the other.
+- It doesn't change `package_format` (§4.4). A release from before #1108 ignores the file and
+  imports the package without the dates; it keeps `origins`, so after an upgrade a re-chunk brings
+  them back.
+
+`answer_config.json` holds the collection's answer settings (`SPECIFICATIONS.md`
+§3.1.4, #1106), in the shape `POST /answer/config` takes. A collection with none has
+no such file. Saved settings that can't be used, a file that can't be read or isn't
+JSON included, fail the export before any chunk is read: a package without them would
+import as a collection that answers without its rules. The job error names the fields
+at fault, never their text. It doesn't change `package_format`: an older version imports the
+package and ignores the file. `retrieve.py` asks `POST /query`, so the settings of the
+collection it asks apply to its answers too. A `reference_source` in them (#1107) is the name of a
+file on the exporting machine: the package holds no text of it, and an import saves the name
+without checking that the file is there.
 
 `ingest_config.json` holds the collection's saved chunking settings as import
 check 4c (§6.2) would restore them (#515): checked with the `POST /ingest/config`
@@ -355,6 +388,11 @@ states which they are, so nothing is silently unverified.
 Every other file in the package MUST appear in `files`; an unlisted file is a
 defect, because import verifies only what is listed.
 
+**`package_format` (#1108).** 1, or 2 when any chunk has a `source_url`, `source_date`, `page`,
+`start_seconds` or `end_seconds` (§4.5); the added date (§4.2) doesn't count. Import accepts
+both. A release from before #1108 imports format 1 and refuses format 2
+(`PACKAGE_FORMAT_UNSUPPORTED`), because its collections have no place for those properties.
+
 ### 4.5 `chunks.jsonl`
 
 One JSON object per line:
@@ -367,7 +405,10 @@ One JSON object per line:
  "source_sha256":"…","vector":[0.92,1.23,"…768 floats"]}
 ```
 
-- `properties` carries the eight stored properties, unchanged.
+- `properties` carries the eight standard stored properties, unchanged, and any of these five
+  citation properties the chunk has: `source_url`, `source_date`, `page`, `start_seconds`,
+  `end_seconds` (#1108). One that isn't known is left out, not written as `null`. The sixth,
+  `added_at`, is never in `properties`: it is in `added_dates.json` (§4.2).
 - `source_sha256` links the chunk to its file in `sources/`, and is `null` in
   `chunks-only` packages. It is also `null` when the chunk's file name maps to
   more than one retained digest, or to a blob missing on disk at export. A
@@ -627,7 +668,7 @@ Checks run in this order and stop at the first failure:
 
 | # | Check | On failure |
 |---|---|---|
-| 1 | File exists and is a readable `.tar.gz`; for a `.tar.gz.age` package, it has a valid age passphrase header and decrypts with the passphrase (§4.6) | `PACKAGE_UNREADABLE`; `DECRYPT_FAILED` for a wrong passphrase, damaged or truncated encrypted data, or a work factor above 20; `PACKAGE_TOO_MANY_MEMBERS` or `PACKAGE_TOO_LARGE` over the extraction caps below (#317) |
+| 1 | File exists and is a readable `.tar.gz`; for a `.tar.gz.age` package, it has a valid age header and decrypts with its secret: the key file for a key package (one `X25519` stanza, the default) or the passphrase for a passphrase package (one `scrypt` stanza) (§4.6) | `PACKAGE_UNREADABLE`; `DECRYPT_FAILED` for a wrong key or passphrase, damaged or truncated encrypted data, or a work factor above 20; `PACKAGE_TOO_MANY_MEMBERS` or `PACKAGE_TOO_LARGE` over the extraction caps below (#317) |
 | 2 | `manifest.json` present, `package_format` understood | `PACKAGE_FORMAT_UNSUPPORTED` |
 | 3 | Every `files` key is a normalised relative path inside the package, and every `files` digest matches | `PACKAGE_CORRUPT`, naming the file (`manifest.json` for a key outside the package) |
 | 3a | Retained-source index names only valid digest identities and matching regular blobs; every chunk's `source_sha256` is `null` or a digest of that index (#509) | `PACKAGE_CORRUPT`, naming `sources/index.json`, or `chunks.jsonl` and the line for a chunk's digest |
@@ -635,6 +676,7 @@ Checks run in this order and stop at the first failure:
 | 4a | Every evaluation sidecar has a valid session schema, generated session ID, matching collection and unique identity within the package; the local session storage directory is a regular directory inside the upload directory | `PACKAGE_CORRUPT`, naming the sidecar |
 | 4b | Optional retrieval settings are a JSON object satisfying the API save schema, normalized with its defaults and numeric conversion | `PACKAGE_CORRUPT`, naming `retrieval_config.json` |
 | 4c | Optional ingest settings are a JSON object satisfying the API save schema, except the chunk bounds, normalized with its defaults and numeric conversion | `PACKAGE_CORRUPT`, naming `ingest_config.json` |
+| 4d | Optional answer settings are a JSON object satisfying the API save schema, in a regular file (#1106) | `PACKAGE_CORRUPT`, naming `answer_config.json` |
 | 5 | Collection name collision | resolved per `on_conflict` |
 
 Check 1 for an encrypted package decrypts it as a stream into the tar reader:
@@ -755,6 +797,23 @@ refusals in every conflict mode, with the message `Invalid ingest settings.`.
 Without this check such a package imported as `completed` and left the
 collection's chunking configuration unreadable.
 
+Check 4d does the same for `answer_config.json` (#1106), with the `POST
+/answer/config` save schema and the message `Invalid answer settings.`, which never
+repeats their text. Unlike the other two kinds, the settings are saved when a
+collection is created and before its first chunk, for the staging copy as for the
+target, bound to its name; with no file in the package, any left under that name are
+removed at the same point. So neither ever answers from the package's chunks without
+the package's rules or with an older collection's. Nothing is saved or removed when
+the create fails, and a failed build removes them with the collection it built. A
+completed import's `notes` say that the package brought answer settings, with the
+target's name and never their text (#1158).
+
+The added dates (#1108) are read from `added_dates.json` (§4.2) when the manifest lists it, and set
+on the chunks by `source_file` as they are stored. An `added_at` in a chunk's `properties` is
+ignored. A bad date never refuses the import: an entry that isn't a real time in the exact format is
+left out, and a file over 16 MiB, or that isn't a JSON object, gives no dates; the job's `notes` say
+so. A wrong digest or a missing file is `PACKAGE_CORRUPT`, as for any listed file.
+
 Check 4a runs before bundled-model installation, collection creation/deletion,
 or restoring any sidecar. All sessions MUST be preflighted together, including
 later files, and the validated snapshots used for restoration. Invalid JSON or
@@ -838,7 +897,7 @@ holds that tag. When they name two tags of it, the two models shared the
 folder and one overwrote the other's manifest, so the folder counts as not
 bundled for either. An instance from before #487 that imports a newer package
 doesn't find its models, and gives its "absent, not bundled" outcome.
-`package_format` stays `1`.
+`package_format` didn't change for it.
 
 **The API service must mount the Ollama model volume** (`ollama_models:/ollama`)
 for any of this to work. Installing a model means writing its exact manifest and
@@ -1006,7 +1065,7 @@ first request, which is what makes this safe.
 | Extraction workspace (`import-*`, `rechunk-*` under `UPLOAD_DIR`) | the directory name prefix | delete the abandoned workspace; recovery sidecars are stored outside it |
 | Interrupted export (#377, #423) | the name at the top of the folder: an `export-*` staging directory in `UPLOAD_DIR` (#549); in `EXPORTS_DIR`, a `.build-*` staging directory left by earlier versions and the `.<stem>.tar.gz.partial`, `.<stem>.tar.gz.age.partial` (#27) and `.<stem>.tar.gz.age.key.partial` (#676) temporary files | delete it only when it is the kind its name promises (a real directory, a regular file); a link with such a name is kept and no link is followed; completed packages and look-alike names are kept; a removal that fails is logged, and a sweep that fails as a whole is logged and startup carries on |
 | Interrupted bundled-model install (#945, #969) | a `sha256-<64 hex>.<8 characters>.partial` file at the top of the model store's `models/blobs/`, the name an install's temporary blob copy has, and a `<tag>.<8 characters>.partial` file at the top of a model's folder under `models/manifests/registry.ollama.ai/library/`, the name its temporary manifest copy has (#969), only when rag-docker runs that store's Ollama (not with an external Ollama, #673) and the store is mounted | delete it when it is a regular file (a link is kept, never followed); real blobs, Ollama's other files, look-alike names, anything in a sub-folder and the real manifests are kept; a missing folder is not created; one that can't be removed is logged and kept, a model folder that can't be read is logged and the other folders are still swept (#982), and a sweep that fails is logged and startup carries on; a model tag of the `<tag>.<8 characters>.partial` shape is refused, so rag-docker never installs a manifest this would remove (#982) |
-| Interrupted ingest or retrieval settings save (#488) | a `.<name>.json.<8 random>.tmp` file at the top of `UPLOAD_DIR/ingest_configs/` or `UPLOAD_DIR/retrieval_configs/`, the name a save's temporary file has | delete it (a link is removed, never followed); the saved settings, other names and anything in a sub-folder are kept; one that can't be removed is logged and kept, a missing folder is not created, and a folder's sweep that fails is logged and startup carries on |
+| Interrupted ingest, retrieval or answer settings save (#488, #1106) | a `.<name>.json.<8 random>.tmp` file at the top of `UPLOAD_DIR/ingest_configs/`, `UPLOAD_DIR/retrieval_configs/` or `UPLOAD_DIR/answer_configs/`, the name a save's temporary file has | delete it (a link is removed, never followed); the saved settings, other names and anything in a sub-folder are kept; one that can't be removed is logged and kept, a missing folder is not created, and a folder's sweep that fails is logged and startup carries on |
 | Job record left `queued` or `running` | its file under `UPLOAD_DIR/jobs/<kind>/` | mark it interrupted: export, import and tune `failed` with `INTERRUPTED`, ingest `partial` (a file was stored) or `failed`; keep the newest 200 records per kind, at startup and while the API runs (only finished records are removed, #309). A job record never authorizes or blocks any cleanup above |
 
 Recovery ownership is atomic and flushed before the destructive step. Cleanup
@@ -1165,7 +1224,7 @@ when Weaviate is available.
 
 ## 8. Lifecycle Rules
 
-1. Deleting a collection deletes its sources, its ingest and retrieval configs,
+1. Deleting a collection deletes its sources, its ingest, retrieval and answer configs,
    and leaves its gold-standard sessions orphaned per rule 4 below.
 2. Exports in `./exports` are never deleted automatically.
 3. Import never modifies the package file.
@@ -1291,7 +1350,7 @@ All use the existing envelope, `{"error": {"code", "message", "detail"}}`.
 | E12 | Import refuses `EMBEDDING_MISMATCH` when the target uses a different embedding model, naming both models and both dimension counts, and offers no re-embedding (#390) |
 | E13 | A truncated package fails `PACKAGE_CORRUPT` naming the file |
 | E14 | `on_conflict=abort` fails; `rename` imports under a new name; `replace` succeeds |
-| E49 | One import runs per target collection, whatever either job's `on_conflict`: a second import into a target another import holds, under either first-character spelling, fails `IMPORT_IN_PROGRESS` with `error_detail` `{"collection": "<target>"}` before any bundled model is installed and before the deleting and existence checks, builds and registers nothing, and leaves the holder's claim and in-progress marker in place; a `rename` competes for its new name, not the original; the target is free again once its import ends, completed or failed (#391, #492), by `test_import_guard.py` |
+| E49 | One import runs per target collection, whatever either job's `on_conflict`: a second import into a target another import holds, under either first-character spelling, fails `IMPORT_IN_PROGRESS` with `error_detail` `{"collection": "<target>"}` before any bundled model is installed and before the deleting and existence checks, builds and registers nothing, and leaves the holder's claim and in-progress marker in place; a `rename` competes for its new name, not the original; the target is free again once its import ends, completed or failed (#391, #492); the package and the target are both free before the job's terminal status is written, and only after its cleanup (#1161), by `test_import_guard.py` |
 | E15 | Failed new-target builds remove partial collections; failed destructive replacement retains and names verified recovery data and sidecars |
 | E16 | Re-chunking, re-embedding that rebuilds the collection, and failed destructive cutover mark sessions under both supported first-character collection aliases `stale`; the reported count includes both spellings, and stored provenance is unchanged |
 | E17 | Re-chunking a `chunks-only`, partially retained or ambiguously retained collection (a name retained under more than one digest, or a name with more than one chunk set) fails `SOURCES_REQUIRED` before staging; re-embed with new chunking parameters uses the same coverage guard. A second name for the same retained content is covered: re-chunking emits one chunk set per (digest, name) pair, under the full logical name (#22). Only pairs whose name has stored chunks are rebuilt: a name the index lists without stored chunks is skipped, and the index keeps it (#311). When no listed name has stored chunks there is nothing to rebuild: the tuning options don't offer re-chunking and say why, and the request is refused up front, HTTP 409 `SOURCES_REQUIRED`, with no job (#328); a Weaviate error during that check answers HTTP 503 `SERVICE_UNAVAILABLE`, with no job (#340); the coverage refusal's `error_detail.uncovered_source_files` names at most 10 files, the first in sorted order, and `uncovered_source_files_omitted` counts the rest (#208), by `test_reingest.py`'s `test_the_coverage_refusal_names_at_most_ten_files` and `test_the_coverage_refusal_cap_boundary`, and live by suite 05's `Mixedsources` check |
@@ -1322,7 +1381,7 @@ All use the existing envelope, `{"error": {"code", "message", "detail"}}`.
 | E39 | `POST /import` refuses an encrypted package without a passphrase `400 PASSPHRASE_REQUIRED` and a passphrase for any other package `400 PASSPHRASE_NOT_EXPECTED`, before any job; `POST /export` refuses a passphrase outside 12 to 1024 characters, and both refuse one with no UTF-8 form (a lone surrogate), `422 INVALID_PARAMETER` without echoing it; one bad encrypted file never fails `GET /packages` (#27) |
 | E40 | The age implementation passes every applicable C2SP CCTV age testkit vector, and its output decrypts with an independent decryption written from the age specification (#27), by `test_export_encryption.py` |
 | E41 | A package of more than `max_package_members` entries, directories included, fails `PACKAGE_TOO_MANY_MEMBERS`, folders implied by member paths counting once each (a directory member's own folder as its entry, whether that entry comes before or after a file inside the folder, #599; a name with a `..` component or an absolute name is refused `PACKAGE_UNREADABLE` before its folders are counted), and one whose members add up to more than `max_package_expanded_bytes` fails `PACKAGE_TOO_LARGE`, each with its message and `detail`, for `.tar.gz` and `.tar.gz.age` packages alike; a package exactly at a cap imports; a member with a negative size is refused `PACKAGE_UNREADABLE` before its size is counted, and a sparse file (old GNU type `S`, PAX sparse 0.0, 0.1 or 1.0) is refused `PACKAGE_UNREADABLE`; a path needing more folders at once than extraction can make (`RecursionError`) is refused `PACKAGE_UNREADABLE`, with `reason` starting `RecursionError: `, not `IMPORT_FAILED`, through `open_package` and the job (#599); a `.tar.gz` refusal extracts nothing and reads no header after the refusing member, a `.tar.gz.age` refusal leaves at most the cap's bytes, and the job creates no collection and leaves no work directory (#317); a GNU long-name or PAX record over 65,536 bytes, one declaring 1 GiB in a small archive, and an old GNU or PAX 1.0 sparse map over that bound are refused `PACKAGE_UNREADABLE` unread, header records exactly at the bound open, header records over 2,048 bytes for each entry the member cap allows are refused `PACKAGE_UNREADABLE`, and so is a global PAX header, each with its message and `detail`, for both package kinds (#908), and so are member names over 1,024 bytes for each entry the member cap allows, read in full at that bound (#1050), by `test_package_limits.py` with caps of 1 MiB and 20 entries set through the environment; a member with a `..` component, a file or a directory, one that resolves inside the work directory but names a folder outside it included, and a member with an absolute name are refused `PACKAGE_UNREADABLE` naming the member, for both package kinds, with none of its folders made, and through the import job the #597 case leaves no folder in `upload_dir` (#597, #911), by `test_package_refusals.py` |
-| E42 | A package's `manifest.json` records `answer_llm` and `build_llm` as `{"model": <name>}`, with `llm` the same as `answer_llm`, at `package_format` 1; with a build model that differs from the answer model, `include_models: true` bundles the embedding and answer models only (#671), by `test_retrieval_import.py` and `validate_package.py` on a real export |
+| E42 | A package's `manifest.json` records `answer_llm` and `build_llm` as `{"model": <name>}`, with `llm` the same as `answer_llm`, at `package_format` 1 (2 with one of the five properties in §4.4); with a build model that differs from the answer model, `include_models: true` bundles the embedding and answer models only (#671), by `test_retrieval_import.py` and `validate_package.py` on a real export |
 | E43 | Import checks and installs only this instance's answer model: a build model that differs, absent or not, is neither checked, installed nor noted (#671), by `test_retrieval_import.py` |
 | E44 | A default export is a key export (#676): `<stem>.tar.gz.age` with one `X25519` stanza and `<stem>.tar.gz.age.key` (0600, age's identity layout) beside it, a new key every time, no plaintext archive and nothing left by a failure; the package opens with the key file through import and an independent decryption, every vendored CCTV vector with an X25519 key behaves as its `expect:` says, `KEY_FILE_REQUIRED`, `KEY_FILE_INVALID`, `KEY_FILE_NOT_EXPECTED` and `ENCRYPTION_REQUIRED` refuse before any job, a wrong key fails `DECRYPT_FAILED` (`reason` `key`) touching nothing, and the key file is downloaded once and expired on its own, by `test_export_encryption.py`, `test_package_download.py`, `test_query_only.py` and suites 05, 18 and 24 |
 | E45 | Two exports of one collection whose names would be the same (the same `<id8>` in the same second) get distinct names, the later one `-2`, then `-3` (§4.1, #860): both packages and both key files are kept, no export replaces a file in `./exports`, and a name taken after it was chosen fails the export and leaves that file, by `test_export_encryption.py` (`SameSecondNames`) and suite 05's same-second check |
@@ -1331,6 +1390,8 @@ All use the existing envelope, `{"error": {"code", "message", "detail"}}`.
 | E48 | Re-embedding from stored chunk text and reindexing read and copy the collection a page at a time; a reindex verifies every copy against a disk-backed fingerprint snapshot of the original, removed after the job (#583), by `reindex_cases.py`'s `test_reindex_copies_stream_without_holding_the_collection`, `test_reembed_reads_stored_chunks_lazily_on_every_pass` and `test_record_snapshot_is_removed_after_success_and_failure` |
 | E50 | Two exports of the same chunks, read with their keys and their `properties` keys in different orders, write byte-identical `chunks.jsonl` files whose lines have sorted keys at every level, and get the same `<id8>` (§4.5, #863), by `test_export_encryption.py`'s `SortedChunkKeys` |
 | E51 | Each bundled model has its own `models/<name>/<tag>/` folder, and a name with no tag is bundled and installed as `latest`: two tags of one name (an embedding model `foo:a` and an answer LLM `foo:b`) are both bundled and each installed as itself; a folder serves only the name and tag it holds, so an answer LLM `bar:y` gets the "absent, not bundled" note from a package that bundles `bar:x`, and an embedding model `foo:b` fails `EMBEDDING_MODEL_MISSING` from one that bundles only `foo:a`, with neither tag installed. A `models/<name>/` folder from before #487 holds the one tag of that name the package manifest names, a folder named without a tag included, and counts as not bundled when the manifest names two tags of it (#487), by `test_retrieval_import.py` (`ModelTagFolderTests`) |
+| E55 | A collection's answer settings round-trip: an export holds `answer_config.json` only when some are saved, an import saves them for its target (the renamed one with `rename`) before the first chunk, and a package without them leaves the target with none; the completed job's `notes` say when the package brought some, without their text (#1158); settings the API wouldn't save are refused `PACKAGE_CORRUPT`, naming the file, before live mutation in all conflict modes, and saved ones that can't be used fail the export (#1106), by `test_answer_config.py` |
+| E56 | Added dates (#1108): a package whose chunks have only an added date beside the eight properties is `package_format` 1, with the dates in `added_dates.json` and none in `chunks.jsonl`; an import puts them on the chunks, with and without sources, and a bad, oversized or unlisted file costs only the dates, by `test_citation_metadata.py` |
 
 ---
 

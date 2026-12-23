@@ -85,6 +85,8 @@ import json; d=json.load(open('/tmp/vfy_expjob.json'))
 print(d['filename'], d['fidelity'], d['retrieve_script'])")"
 check_eq "a collection with retained sources exports with-sources" "$fidelity" "with-sources"
 check_eq "a tuned collection ships retrieve.py" "$script" "True"
+check_eq "a completed export reports no error_code or error_detail" \
+  "$(python3 -c "import json; d=json.load(open('/tmp/vfy_expjob.json')); print(d.get('error_code', 'missing'), d.get('error_detail', 'missing'))")" "None None"
 
 python3 ./validate_package.py "$EXPORTS/$PKG" > /tmp/vfy_val.txt 2>&1
 check "package satisfies every §4 clause" $? "$(tail -2 /tmp/vfy_val.txt | head -1)"
@@ -260,7 +262,11 @@ for e30c in "$E30_DRIFT" "$E30_NAMED" "$E30_NONE"; do
   e30err=$(api_get "/export/job/$e30job" | jfield "['error']")
   [ "$e30status" = "failed" ] && [[ "$e30err" == PackageError:*Re-embed* ]]
   check "E30: export of $e30c refuses with the re-embedding remedy" $? "status '$e30status', error '$e30err'"
-  check_eq "E30: refusal exposes EMBEDDING_MISMATCH" "$(api_get "/export/job/$e30job" | jfield "['error_code']")" "EMBEDDING_MISMATCH"
+  check_eq "E30: refusal exposes EMBEDDING_MISMATCH ($e30c)" "$(api_get "/export/job/$e30job" | jfield "['error_code']")" "EMBEDDING_MISMATCH"
+  e30want="None"; [ "$e30c" = "$E30_DRIFT" ] && e30want="${EMBED_MODEL}-e30-other"
+  check_eq "E30: refusal error_detail names the collection, stored and configured models ($e30c)" \
+    "$(api_get "/export/job/$e30job" | python3 -c "import json,sys; d=json.load(sys.stdin).get('error_detail') or {}; print(d.get('collection'), d.get('stored_model'), d.get('configured_model'))")" \
+    "$e30c $e30want $EMBED_MODEL"
   after=$(ls -A "$EXPORTS" | sort)
   [ "$before" = "$after" ]
   check "E30: ... and leaves nothing in the exports folder ($e30c)" $? "$(diff <(echo "$before") <(echo "$after") | tail -3)"

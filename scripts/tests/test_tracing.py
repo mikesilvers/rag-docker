@@ -435,6 +435,7 @@ class TracingTests(unittest.IsolatedAsyncioTestCase):
         self.lineage('rag.import'); self.lineage('rag.tuning')
         for name in ('rag.import','rag.tuning'):
             self.assertEqual(self.spans(name)[0].attributes['rag.outcome'],'error')
+        self.assertEqual(self.spans('rag.tuning')[0].attributes['error.type'], 'validation')
 
     async def test_generation_real_task_and_regeneration_timeout(self):
         session={'session_id':'synthetic','status':'generating','pairs':[], 'pairs_total':1,'pairs_completed':0,'pairs_failed':0,'pairs_attempted':0}

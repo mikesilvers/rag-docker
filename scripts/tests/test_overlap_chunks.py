@@ -112,7 +112,6 @@ class OverlapTests(unittest.TestCase):
                 self.assertLessEqual(sum(len(p['content']) for p in windows),
                                      chunker.MAX_OVERLAP_OUTPUT_CHARACTERS)
 
-
     def test_long_token_has_bounded_windows_and_exact_coverage(self):
         chunks = self.check_windows('x' * 10000)
         self.assertEqual(len(chunks), 13)

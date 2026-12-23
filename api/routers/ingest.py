@@ -4,9 +4,9 @@ import logging
 from fastapi import APIRouter, Form, Request, UploadFile, File
 from pydantic import ValidationError
 
-from models.schemas import (CollectionName, IngestConfig, IngestConfigResponse,
-                            IngestJobEntry, IngestJobList, IngestUploadResponse,
-                            JobStatusResponse)
+from models.schemas import (COLLECTION_NAME_MAX, CollectionName, IngestConfig,
+                            IngestConfigResponse, IngestJobEntry, IngestJobList,
+                            IngestUploadResponse, JobStatusResponse)
 from services import audit, ingest_config, ingest_estimate, job_lists
 from services import ingest_pipeline
 from services import weaviate_client as wc
@@ -24,7 +24,7 @@ class SaveIngestConfigBody(IngestConfig):
 
 @router.post("/upload", response_model=IngestUploadResponse, status_code=202)
 async def ingest_upload(
-    collection: str = Form(...),
+    collection: str = Form(..., max_length=COLLECTION_NAME_MAX),
     strategy: str = Form("overlap"),
     # Strings, so IngestConfig parses them and a non-numeric value is
     # INVALID_SETTINGS like any other invalid setting, not a form error.
@@ -37,7 +37,8 @@ async def ingest_upload(
     request: Request = None,
 ):
     # A form field's default is not validated through CollectionName, so the
-    # stored-name rule is applied here (#372).
+    # stored-name rule is applied here (#372); its length limit is the form
+    # field's own max_length (#1197).
     collection = canonical(collection)
     # The audit record's parameters (#29): the uploaded files' names and sizes,
     # never their content.

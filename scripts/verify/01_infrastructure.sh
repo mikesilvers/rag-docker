@@ -14,6 +14,8 @@ section "§10.5 Infrastructure"
 check "OTel configuration, safe OTLP export and bounded lifecycle" $?
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_tracing.py)
 check "OTel request, worker and dependency trace continuity" $?
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_tracing_review.py)
+check "OTel tracing review regressions (#507)" $?
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_telemetry_operations.py)
 check "OTel operational metrics and sanitized correlated logs" $?
 # Collector evidence and packaging regressions run in both default and enabled
@@ -32,8 +34,20 @@ check "OTel embedded implementation stays synchronized" $?
 # Both distribution scripts in a scratch git repository, docker stubbed (#384).
 python3 "$REPO_ROOT/scripts/tests/test_package_archives.py"
 check "Distribution archives hold only the tracked files of HEAD (#384)" $?
+# Every embedded copy of package-offline.sh and llm_sanity.py (#270).
+python3 "$REPO_ROOT/scripts/tests/test_offline_package_and_llm_sanity.py"
+check "IMPLEMENTATION.md's copies of package-offline.sh and llm_sanity.py match the files (#270)" $?
+# llm_sanity.py's judgement with httpx mocked (#119), in the isolated API image.
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_llm_sanity.py)
+check "llm_sanity.py judges replies and reports an unreachable model (#119)" $?
+# all.sh's LLM pre-check gate (#119) and summary times (#1087), docker stubbed.
+python3 "$REPO_ROOT/scripts/tests/test_verify_all.py"
+check "all.sh runs the LLM pre-check only for LLM suites and times each suite (#119, #1087)" $?
 python3 "$REPO_ROOT/scripts/tests/test_suite_registration.py"
 check "the verify suites run the test files #386 registered" $?
+# The map of what each suite reads, which lets a re-review skip suites (#1088).
+python3 "$REPO_ROOT/scripts/tests/test_suite_inputs.py"
+check "every tracked file and suite is in the suite inputs map, and a doubt gives a full run (#1088)" $?
 python3 "$REPO_ROOT/scripts/tests/test_dependency_floors.py"
 check "pinned dependencies are at or above their patched versions (#522)" $?
 python3 "$REPO_ROOT/scripts/tests/test_ui_dependencies.py"
@@ -42,6 +56,8 @@ python3 "$REPO_ROOT/scripts/tests/test_tailwind_output.py"
 check "the built UI CSS keeps the Tailwind 4 rules the migration relies on (#773)" $?
 python3 "$REPO_ROOT/scripts/tests/test_weaviate_pin.py"
 check "the Weaviate pin is the same everywhere and Dependabot leaves it alone (#530)" $?
+python3 "$REPO_ROOT/scripts/tests/test_proxy_keepalive.py"
+check "the API keeps an idle connection longer than the proxy, in both proxy configurations (#1143)" $?
 python3 "$REPO_ROOT/scripts/tests/test_weaviate_upgrade.py"
 check "the Weaviate upgrade-path helper's host tests pass, with a fake docker (#805)" $?
 python3 "$REPO_ROOT/scripts/tests/test_upgrade_backup.py"
@@ -52,6 +68,10 @@ python3 "$REPO_ROOT/scripts/tests/test_version_agreement.py"
 check "the first-party version strings name the same release (#605)" $?
 python3 "$REPO_ROOT/scripts/tests/test_ci_workflow.py"
 check "the CI workflow runs the verify suite on every pull request (#24)" $?
+python3 "$REPO_ROOT/scripts/tests/test_prepush.py"
+check "the stack-free pre-push gate rejects stale images, skipped checks and empty discovery (#506, #538)" $?
+python3 "$REPO_ROOT/scripts/tests/test_prepush_implementation.py"
+check "pre-push and workflow implementation copies match the checkout" $?
 # Through the app with Weaviate and Ollama mocked, in the same isolated container (#373).
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_error_envelope.py)
 check "API errors answer in the JSON envelope, dependency failures 503 (#373)" $?
@@ -79,6 +99,11 @@ check "the collection registry is written atomically and kept when unreadable (#
 # The Authlib installed in the built API image is the one api/requirements.txt pins (#565).
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_installed_authlib.py)
 check "the Authlib installed in the API image is the version api/requirements.txt pins (#565)" $?
+# The Transfer page's replace text (#385). Suite 05 runs test_retrieval_import.py in the api
+# container, which has no ui/ tree, so this check skips there; here the checkout is mounted,
+# and RAG_TEST_REQUIRE_UI=1 makes a missing page fail rather than skip (#463).
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api -e RAG_TEST_REQUIRE_UI=1 "$(docker compose images -q api)" python scripts/tests/test_retrieval_import.py RetrievalImportTests.test_transfer_page_replace_description_names_the_recovery_collection)
+check "the Transfer page's replace option names the recovery collection (#463)" $?
 
 RAG_INFRA_TMP=$(mktemp -d "${TMPDIR:-/tmp}/rag-infra.XXXXXX") || exit 2
 export RAG_INFRA_TMP
@@ -133,6 +158,37 @@ for path in /api/health /; do
   code=$(command curl -s -o /dev/null -m 10 -w '%{http_code}' -H "Host: rebind.invalid:$EXPECTED_PORT" "${API%/api}$path")
   check_eq "the proxy refuses another Host with 421 at $path (#664)" "$code" "421"
 done
+
+# ── a POST after an idle pause (#1143) ───────────────────────────────────────
+# The API keeps an idle connection longer than the proxy does. With uvicorn's
+# default of 5 s, a POST sent on a connection it was just closing got a 502. The
+# pauses end around 5 s; each POST is sent once, and `{}` is refused before any
+# model call. test_proxy_keepalive.py checks the two values themselves.
+codes=$(api_post_code "/query" '{}')
+for pause in 4.90 4.92 4.94 4.96 4.98 5.00; do
+  sleep "$pause"
+  codes="$codes $(api_post_code "/query" '{}')"
+done
+check_eq "a POST after about 5 s idle reaches the API, never a 502 (#1143)" "$codes" "422 422 422 422 422 422 422"
+
+# The same, without depending on timing: the running API must leave an idle
+# connection open well past uvicorn's default of 5 s. The check above passes
+# whenever a POST misses the few milliseconds of the close; this one can't.
+(cd "$REPO_ROOT" && docker compose exec -T api python - <<'ENDPY'
+import http.client, select, sys
+conn = http.client.HTTPConnection('127.0.0.1', 8000, timeout=10)
+conn.request('GET', '/health')
+conn.getresponse().read()
+sock = conn.sock
+if sock is None:
+    sys.exit('    the API closed the connection after one request')
+if select.select([sock], [], [], 8)[0]:
+    sys.exit('    the API closed an idle connection within 8 s')
+conn.request('GET', '/health')
+conn.getresponse().read()
+ENDPY
+)
+check "the running API keeps an idle connection open for more than 8 s (#1143)" $?
 
 (cd "$REPO_ROOT" && python3 - <<'ENDPY'
 import json, subprocess

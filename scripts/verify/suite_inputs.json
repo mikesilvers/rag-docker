@@ -1,0 +1,329 @@
+{
+  "version": 1,
+  "full_run": [
+    "**/Dockerfile",
+    "**/.dockerignore",
+    "**/.env*",
+    "**/docker-compose*.yml",
+    "**/requirements*",
+    "**/package*.json",
+    "scripts/verify/**",
+    "api/**",
+    "proxy/**",
+    "ollama/**",
+    "telemetry/**",
+    "install-offline.sh",
+    "package-offline.sh",
+    "scripts/check-external-ollama.sh",
+    "scripts/tests/test_llm_split.py"
+  ],
+  "suites": {
+    "01_infrastructure": {
+      "files": [
+        ".claude/skills/rag-pr-review-tests/SKILL.md",
+        ".github/dependabot.yml",
+        ".github/workflows/verify.yml",
+        ".gitignore",
+        "CONTRIBUTING.md",
+        "IMPLEMENTATION.md",
+        "README.md",
+        "SECURITY.md",
+        "SPECIFICATIONS.md",
+        "exports/.gitkeep",
+        "ingest-inbox/.gitkeep",
+        "mcp/**",
+        "package.sh",
+        "references/.gitkeep",
+        "scripts/backup-common.sh",
+        "scripts/backup.sh",
+        "scripts/collector_offline.py",
+        "scripts/restore.sh",
+        "scripts/tests/test_api_paths.py",
+        "scripts/tests/test_backup_scripts.py",
+        "scripts/tests/test_chunk_limits.py",
+        "scripts/tests/test_ci_workflow.py",
+        "scripts/tests/test_collection_registry.py",
+        "scripts/tests/test_collector.py",
+        "scripts/tests/test_corpus_rules.py",
+        "scripts/tests/test_corpus_rules_estimates.py",
+        "scripts/tests/test_dependency_floors.py",
+        "scripts/tests/test_embed_batching.py",
+        "scripts/tests/test_error_envelope.py",
+        "scripts/tests/test_export_encryption.py",
+        "scripts/tests/test_external_ollama.py",
+        "scripts/tests/test_health.py",
+        "scripts/tests/test_ingest_estimate.py",
+        "scripts/tests/test_insert_chunks.py",
+        "scripts/tests/test_installed_authlib.py",
+        "scripts/tests/test_large_corpus.py",
+        "scripts/tests/test_llm_sanity.py",
+        "scripts/tests/test_memory_override.py",
+        "scripts/tests/test_model_bundle.py",
+        "scripts/tests/test_offline_ingest.py",
+        "scripts/tests/test_offline_package_and_llm_sanity.py",
+        "scripts/tests/test_ollama_entrypoint.py",
+        "scripts/tests/test_package_archives.py",
+        "scripts/tests/test_package_download.py",
+        "scripts/tests/test_prepare.py",
+        "scripts/tests/test_prepush.py",
+        "scripts/tests/test_prepush_implementation.py",
+        "scripts/tests/test_proxy_keepalive.py",
+        "scripts/tests/test_retrieval_controls.py",
+        "scripts/tests/test_retrieval_import.py",
+        "scripts/tests/test_scanned_pdf_ocr.py",
+        "scripts/tests/test_service_inventory.py",
+        "scripts/tests/test_settings_validation.py",
+        "scripts/tests/test_suite_inputs.py",
+        "scripts/tests/test_suite_registration.py",
+        "scripts/tests/test_tailwind_output.py",
+        "scripts/tests/test_telemetry.py",
+        "scripts/tests/test_telemetry_capture.py",
+        "scripts/tests/test_telemetry_implementation.py",
+        "scripts/tests/test_telemetry_operations.py",
+        "scripts/tests/test_tracing.py",
+        "scripts/tests/test_tracing_review.py",
+        "scripts/tests/test_ui_dependencies.py",
+        "scripts/tests/test_upgrade_backup.py",
+        "scripts/tests/test_verify_all.py",
+        "scripts/tests/test_version_agreement.py",
+        "scripts/tests/test_weaviate_pin.py",
+        "scripts/tests/test_weaviate_upgrade.py",
+        "ui/**"
+      ],
+      "also": [
+        "scripts/tests/**"
+      ]
+    },
+    "02_ingest": {
+      "files": [
+        "IMPLEMENTATION.md",
+        "exports/.gitkeep",
+        "mcp/**",
+        "scripts/backup-common.sh",
+        "scripts/tests/test_chunk_limits.py",
+        "scripts/tests/test_citation_metadata.py",
+        "scripts/tests/test_collection_spelling.py",
+        "scripts/tests/test_corpus_rules.py",
+        "scripts/tests/test_corpus_rules_estimates.py",
+        "scripts/tests/test_delete_busy.py",
+        "scripts/tests/test_embed_batching.py",
+        "scripts/tests/test_ingest_errors.py",
+        "scripts/tests/test_ingest_estimate.py",
+        "scripts/tests/test_insert_chunks.py",
+        "scripts/tests/test_installed_authlib.py",
+        "scripts/tests/test_job_lists.py",
+        "scripts/tests/test_jobstore.py",
+        "scripts/tests/test_json_ingest.py",
+        "scripts/tests/test_jsonl_ingest.py",
+        "scripts/tests/test_large_corpus.py",
+        "scripts/tests/test_mcp_delete.py",
+        "scripts/tests/test_overlap_chunks.py",
+        "scripts/tests/test_reingest.py",
+        "scripts/tests/test_scanned_pdf_ocr.py",
+        "scripts/tests/test_split_parts.py",
+        "scripts/tests/test_startup_sweep.py",
+        "scripts/tests/test_write_counts.py",
+        "scripts/tests/test_zip_expansion.py",
+        "scripts/tests/test_zip_limits.py",
+        "ui/public/corpus-preparation-rules.md",
+        "ui/src/api/client.ts"
+      ]
+    },
+    "03_query": {
+      "files": [
+        "IMPLEMENTATION.md",
+        "scripts/tests/test_citation_score.py",
+        "scripts/tests/test_metrics.py",
+        "scripts/tests/test_retrieval_controls.py",
+        "ui/src/api/client.ts",
+        "ui/src/components/CitationsPanel.tsx",
+        "ui/src/pages/QAPage.tsx",
+        "ui/src/pages/RetrievalPage.tsx"
+      ]
+    },
+    "04_goldstandard": {
+      "files": [
+        "IMPLEMENTATION.md",
+        "MCP_SPECIFICATIONS.md",
+        "README.md",
+        "mcp/tools/goldstandard.py",
+        "scripts/tests/test_chunk_sampling.py",
+        "scripts/tests/test_goldstandard_api_paths.py",
+        "scripts/tests/test_goldstandard_review.py",
+        "scripts/tests/test_session_persistence.py",
+        "ui/src/api/client.ts",
+        "ui/src/pages/HealthPage.tsx"
+      ]
+    },
+    "05_transfer": {
+      "files": [
+        "IMPLEMENTATION.md",
+        "README.md",
+        "exports/.gitkeep",
+        "ingest-inbox/.gitkeep",
+        "package.sh",
+        "scripts/tests/fixtures/age-testkit/**",
+        "scripts/tests/test_batch_implementation.py",
+        "scripts/tests/test_batch_recovery.py",
+        "scripts/tests/test_batch_recovery_fixture.py",
+        "scripts/tests/test_collection_writes.py",
+        "scripts/tests/test_distribution.py",
+        "scripts/tests/test_export_encryption.py",
+        "scripts/tests/test_export_snapshot.py",
+        "scripts/tests/test_goldstandard_exports.py",
+        "scripts/tests/test_import_embedding.py",
+        "scripts/tests/test_import_guard.py",
+        "scripts/tests/test_model_bundle.py",
+        "scripts/tests/test_package_download.py",
+        "scripts/tests/test_package_limits.py",
+        "scripts/tests/test_package_listing.py",
+        "scripts/tests/test_package_refusals.py",
+        "scripts/tests/test_reindex_preservation.py",
+        "scripts/tests/test_retrieval_import.py",
+        "scripts/tests/test_retrieve_script.py",
+        "scripts/tests/test_session_identity.py",
+        "scripts/tests/test_session_implementation.py",
+        "scripts/tests/test_session_import.py",
+        "scripts/tests/test_session_validity.py",
+        "scripts/tests/test_source_index_boundary.py",
+        "scripts/tests/test_transfer_paths.py",
+        "ui/**"
+      ],
+      "also": [
+        "**"
+      ]
+    },
+    "06_ui": {
+      "files": [
+        "ui/**"
+      ]
+    },
+    "07_settings": {
+      "files": [
+        ".gitignore",
+        "IMPLEMENTATION.md",
+        "SPECIFICATIONS.md",
+        "exports/.gitkeep",
+        "ingest-inbox/.gitkeep",
+        "references/.gitkeep",
+        "scripts/tests/test_answer_config.py",
+        "scripts/tests/test_anthropic_answer.py",
+        "scripts/tests/test_batch_recovery.py",
+        "scripts/tests/test_chunk_sampling.py",
+        "scripts/tests/test_collection_writes.py",
+        "scripts/tests/test_insert_chunks.py",
+        "scripts/tests/test_model_bundle.py",
+        "scripts/tests/test_overlap_chunks.py",
+        "scripts/tests/test_reference_lookup.py",
+        "scripts/tests/test_retrieval_controls.py",
+        "scripts/tests/test_session_validity.py",
+        "scripts/tests/test_settings_implementation.py",
+        "scripts/tests/test_settings_persistence.py",
+        "scripts/tests/test_settings_validation.py"
+      ],
+      "also": [
+        "scripts/tests/**"
+      ]
+    },
+    "15_telemetry": {
+      "files": []
+    },
+    "17_auth": {
+      "files": [
+        "IMPLEMENTATION.md",
+        "scripts/tests/test_anonymous_qa.py",
+        "scripts/tests/test_auth.py",
+        "scripts/tests/test_auth_enforcement.py",
+        "scripts/tests/test_collection_access.py",
+        "scripts/tests/test_verify_auth.py",
+        "ui/src/pages/AccountPage.tsx",
+        "ui/src/pages/AuditPage.tsx",
+        "ui/src/pages/GroupsPage.tsx",
+        "ui/src/pages/ServiceKeysPage.tsx",
+        "ui/src/pages/UsersPage.tsx"
+      ]
+    },
+    "18_lan": {
+      "files": [
+        "IMPLEMENTATION.md",
+        "scripts/tests/test_lan_mode.py"
+      ]
+    },
+    "19_audit": {
+      "files": [
+        "IMPLEMENTATION.md",
+        "exports/.gitkeep",
+        "scripts/tests/test_audit.py",
+        "ui/src/pages/AuditPage.tsx"
+      ]
+    },
+    "20_offline_model": {
+      "files": [
+        "scripts/tests/test_offline_ingest.py"
+      ]
+    },
+    "21_prepare": {
+      "files": [
+        "scripts/tests/test_prepare.py",
+        "ui/src/pages/AuditPage.tsx"
+      ]
+    },
+    "22_ui_ingest": {
+      "files": [
+        "ui/**"
+      ]
+    },
+    "23_llm_split": {
+      "files": []
+    },
+    "24_query_only": {
+      "files": [
+        "scripts/tests/test_query_only.py"
+      ]
+    },
+    "25_weaviate_upgrade": {
+      "files": [],
+      "refs": [
+        "origin/main:docker-compose.yml"
+      ]
+    },
+    "26_external_ollama": {
+      "files": [
+        "README.md",
+        "scripts/tests/test_check_external_ollama.py",
+        "scripts/tests/test_external_ollama.py"
+      ]
+    }
+  },
+  "no_suite": [
+    "docs/**",
+    ".claude/skills/rag-fix/**",
+    ".claude/skills/rag-jira/**",
+    ".claude/skills/rag-pr-review/**",
+    ".claude/skills/rag-pr-review-coding/**",
+    ".claude/skills/rag-pr-review-security/**",
+    ".claude/skills/rag-release-plan/**",
+    "AGENTS.md",
+    "ANALYSIS.md",
+    "CLAUDE.md",
+    "CODE_OF_CONDUCT.md",
+    "FEATURES.md",
+    "LICENSE",
+    "MCP_ANALYSIS.md",
+    "MCP_IMPLEMENTATION.md",
+    "OVERVIEW.md",
+    "RAG_EXPORT_ANALYSIS.md",
+    "RAG_EXPORT_IMPLEMENTATION.md",
+    "RAG_EXPORT_SPECIFICATIONS.md",
+    "ROADMAP.md",
+    ".github/ISSUE_TEMPLATE/bug_report.yml",
+    ".github/ISSUE_TEMPLATE/config.yml",
+    ".github/ISSUE_TEMPLATE/feature_request.yml",
+    ".github/pull_request_template.md",
+    ".github/CODEOWNERS",
+    ".github/workflows/triage-label.yml",
+    "scripts/tests/test_loopback_verification.py",
+    "scripts/tests/test_verify_lock.sh",
+    "scripts/tests/test_verify_stack.py"
+  ]
+}

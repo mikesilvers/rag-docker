@@ -15,6 +15,7 @@ is unlisted, the chunks.jsonl record shape, source content-addressing, and the
 generated README and retrieve.py.
 """
 import ast, hashlib, json, os, re, sys, tarfile, tempfile
+from datetime import datetime
 from pathlib import Path
 
 archive = Path(sys.argv[1])
@@ -23,6 +24,14 @@ fails = []
 def check(name, ok, detail=""):
     print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  — {detail}" if detail else ""))
     if not ok: fails.append(name)
+
+def is_time(value):
+    """A real time written YYYY-MM-DDTHH:MM:SSZ."""
+    try:
+        return (re.fullmatch(r"[0-9]{4}(-[0-9]{2}){2}T[0-9]{2}(:[0-9]{2}){2}Z", value) is not None
+                and datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ") is not None)
+    except (TypeError, ValueError):
+        return False
 
 # E5 — filename (§4.1)
 NAME_RE = re.compile(r"^ragpkg-([a-z0-9]+(?:-[a-z0-9]+)*)-(\d{8}T\d{6}Z)-([0-9a-f]{8})(?:-([1-9][0-9]*))?\.tar\.gz(?:\.age)?$")
@@ -99,7 +108,8 @@ with tempfile.TemporaryDirectory() as td:
     for key in ("package_format", "created_at", "produced_by", "collection",
                 "embedding", "llm", "chunking", "fidelity", "models_bundled", "files"):
         check(f"§4.4 manifest has {key}", key in manifest)
-    check("package_format is 1", manifest.get("package_format") == 1)
+    # 2 when a chunk has one of the five in CITATION below, else 1 (#1108).
+    check("package_format is 1 or 2", manifest.get("package_format") in (1, 2))
     # #671: both LLMs are recorded with llm's shape; llm stays the answer model.
     for key in ("answer_llm", "build_llm"):
         check(f"manifest has {key} as {{'model': name}}",
@@ -128,19 +138,40 @@ with tempfile.TemporaryDirectory() as td:
           f"{len(lines)} lines vs {manifest['collection']['chunk_count']}")
     EIGHT = {"content","source_file","source_type","chunk_index",
              "chunk_strategy","chunk_size","chunk_overlap","created_at"}
+    # Format 2 only: never null, and at least one chunk has one (#1108).
+    CITATION = {"source_url","source_date","page","start_seconds","end_seconds"}
+    allowed = CITATION if manifest.get("package_format") == 2 else set()
+    cited = False
+    names = set()
     probs = []
     for i, line in enumerate(lines):
         rec = json.loads(line)
         if set(rec) != {"id","vector","properties","source_sha256"}:
             probs.append(f"line {i+1}: keys {sorted(rec)}")
-        elif set(rec["properties"]) != EIGHT:
+        elif set(rec["properties"]) - allowed != EIGHT:
             probs.append(f"line {i+1}: properties {sorted(rec['properties'])}")
+        elif nulls := sorted(k for k in allowed if rec["properties"].get(k, 0) is None):
+            probs.append(f"line {i+1}: null {nulls}")
         elif len(rec["vector"]) != manifest["embedding"]["dimensions"]:
             probs.append(f"line {i+1}: vector len {len(rec['vector'])}")
         elif not all(isinstance(v,(int,float)) for v in rec["vector"]):
             probs.append(f"line {i+1}: vector not all numbers")
-    check("§4.5 every chunk has the 4 fields, 8 properties and a full vector",
+        names.add((rec.get("properties") or {}).get("source_file"))
+        cited = cited or bool(allowed & set(rec.get("properties") or ()))
+    check("§4.5 every chunk has the 4 fields, its properties and a full vector",
           not probs, "; ".join(probs[:3]))
+    if allowed:
+        check("§4.5 a format 2 package has a chunk with a citation property", cited)
+
+    # §4.2 — the added dates, in either format (#1108)
+    if (pkg / "added_dates.json").is_file():
+        dates = json.loads((pkg / "added_dates.json").read_text())
+        check("§4.2 added_dates.json is an object, not empty", isinstance(dates, dict) and bool(dates))
+        dates = dates if isinstance(dates, dict) else {}
+        strange = sorted(set(dates) - names)
+        check("§4.2 every added date names a chunk's source_file", not strange, str(strange[:3]))
+        bad = [name for name, value in dates.items() if not is_time(value)]
+        check("§4.2 every added date is a real time in UTC", not bad, str(bad[:3]))
 
     if fid == "with-sources":
         idx = json.loads((pkg / "sources" / "index.json").read_text())

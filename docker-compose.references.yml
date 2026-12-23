@@ -1,0 +1,17 @@
+# Reference sources (#1107): the folder of text files from which the API shows a
+# text asked for by its reference ("Rivers 4:8", "Example Code § 12-301"), word
+# for word. Opt-in, and only together with the base file (and any other overlay
+# you use, in the same command):
+#
+#   docker compose -f docker-compose.yml -f docker-compose.references.yml up -d
+#
+# What this changes: ./references is mounted into the API, read-only. Nothing is
+# looked up until a collection names a source in its answer settings. No text
+# comes with rag-docker: you supply the files, and you are responsible for the
+# right to use and show them.
+#
+# See README "Exact references".
+services:
+  api:
+    volumes:
+      - ./references:/app/references:ro

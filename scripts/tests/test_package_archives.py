@@ -22,9 +22,20 @@ REFUSAL = 'not the top level of a git checkout'
 COMMITTED_README = 'Scratch project.\n'
 GIT = ['git', '-c', 'user.name=Package Test', '-c', 'user.email=package-test@example.invalid',
        '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=develop']
-# The scratch repository and both scripts read no system or global (or XDG) git
-# config, so a user's core.hooksPath or attributes can't change the result (#447).
-GIT_ISOLATION = {'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull}
+
+
+def isolated_git_environment(source, root):
+    """Keep user and system Git config, attributes and ignores out of archive fixtures."""
+    env = dict(source)
+    for key in tuple(env):
+        if key.startswith('GIT_CONFIG_'):
+            env.pop(key)
+    home, xdg = root / 'home', root / 'xdg'
+    home.mkdir(parents=True, exist_ok=True)
+    xdg.mkdir(parents=True, exist_ok=True)
+    env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_ATTR_NOSYSTEM='1', HOME=str(home), XDG_CONFIG_HOME=str(xdg))
+    return env
 
 # Answers what package-offline.sh asks of docker, and logs each call.
 STUB_DOCKER = r'''#!/usr/bin/env bash
@@ -62,19 +73,22 @@ class PackageArchiveTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.tmp = Path(temp.name).resolve()
-        self.git_env = dict(os.environ, **GIT_ISOLATION)
-        self.repo = self.tmp / 'project'
+        self._setup_project('project', os.environ)
+
+    def _setup_project(self, project_name, source_env):
+        self.git_env = isolated_git_environment(source_env, self.tmp)
+        self.repo = self.tmp / project_name
         self.repo.mkdir()
-        for name in SCRIPTS + ('.gitignore',):
-            shutil.copy(ROOT / name, self.repo / name)
+        for script_name in SCRIPTS + ('.gitignore',):
+            shutil.copy(ROOT / script_name, self.repo / script_name)
         # package-offline.sh reads the model names the entrypoint pulls (#647), resolved
         # from the compose settings by these two scripts (#671).
-        for name in ('entrypoint.sh', 'models.sh', 'compose-models.sh'):
-            write(self.repo / 'ollama' / name, (ROOT / 'ollama' / name).read_text())
+        for script_name in ('entrypoint.sh', 'models.sh', 'compose-models.sh'):
+            write(self.repo / 'ollama' / script_name, (ROOT / 'ollama' / script_name).read_text())
         write(self.repo / 'install-offline.sh', '#!/usr/bin/env bash\necho install\n', 0o755)
         # package-offline.sh tags and saves the age image of the backup scripts (#852).
-        for name in ('scripts/backup-common.sh', 'scripts/age/Dockerfile'):
-            write(self.repo / name, (ROOT / name).read_text())
+        for script_name in ('scripts/backup-common.sh', 'scripts/age/Dockerfile'):
+            write(self.repo / script_name, (ROOT / script_name).read_text())
         write(self.repo / 'README.md', COMMITTED_README)
         write(self.repo / 'ingest-inbox' / '.gitkeep', '')
         write(self.repo / 'exports' / '.gitkeep', '')
@@ -90,9 +104,9 @@ class PackageArchiveTests(unittest.TestCase):
         with open(self.repo / 'README.md', 'a') as handle:
             handle.write('UNCOMMITTED EDIT\n')
         self.assertEqual(set(self.git('ls-files').split()), self.tracked)
-        bin_dir = self.tmp / 'bin'
+        bin_dir = self.tmp / f'bin-{project_name}'
         write(bin_dir / 'docker', STUB_DOCKER, 0o755)
-        self.log = self.tmp / 'docker.log'
+        self.log = self.tmp / f'{project_name}-docker.log'
         self.env = dict(self.git_env, PATH=f'{bin_dir}{os.pathsep}{os.environ["PATH"]}',
                         STUB_DOCKER_LOG=str(self.log))
 
@@ -173,11 +187,28 @@ class PackageArchiveTests(unittest.TestCase):
         marker = hostile / 'hook-ran'
         write(hostile / 'hooks' / 'pre-commit', f'#!/bin/sh\ntouch "{marker}"\nexit 1\n', 0o755)
         write(hostile / 'attributes', 'README.md export-ignore\n')
+        write(hostile / '.config' / 'git' / 'attributes', 'README.md export-ignore\n')
+        write(hostile / 'xdg' / 'git' / 'attributes', 'README.md export-ignore\n')
         write(hostile / 'gitconfig', f'[core]\n\thooksPath = {hostile / "hooks"}\n'
-                                     f'\tattributesFile = {hostile / "attributes"}\n')
-        with mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(hostile / 'gitconfig')):
-            # A fresh scratch repository, built while the caller's global config is hostile.
-            self.setUp()
+                                     f'\tattributesFile = {hostile / "attributes"}\n'
+                                     f'\texcludesFile = {hostile / "ignore"}\n')
+        write(hostile / 'ignore', 'README.md\n')
+        hostile_env = {
+            'HOME': str(hostile),
+            'XDG_CONFIG_HOME': str(hostile / 'xdg'),
+            'GIT_CONFIG_GLOBAL': str(hostile / 'gitconfig'),
+            'GIT_CONFIG_COUNT': '1',
+            'GIT_CONFIG_KEY_0': 'core.attributesFile',
+            'GIT_CONFIG_VALUE_0': str(hostile / 'attributes'),
+            'GIT_CONFIG_PARAMETERS': f"'core.hooksPath={hostile / 'hooks'}'",
+        }
+        with mock.patch.dict(os.environ, hostile_env):
+            # Rebuild through the fixture helper while every user config channel is hostile.
+            self._setup_project('isolated-project', os.environ)
+            self.assertEqual(self.git_env['HOME'], str(self.tmp / 'home'))
+            self.assertEqual(self.git_env['XDG_CONFIG_HOME'], str(self.tmp / 'xdg'))
+            self.assertEqual({k for k in self.git_env if k.startswith('GIT_CONFIG_')},
+                             {'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL'})
             self.assert_archives_hold_the_tracked_files(self.repo)
         self.assertIn('README.md', self.tracked)
         self.assertFalse(marker.exists(), 'the global pre-commit hook ran')

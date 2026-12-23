@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import threading
+import time
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
@@ -115,6 +116,33 @@ class OperationsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn({'http.route':'POST /query','http.method':'POST','http.status_class':'unknown','rag.outcome':'error'},labels)
         self.assertTrue(any(p['http.method']=='unknown' for p in labels))
         self.assertTrue(any(p['rag.outcome']=='cancelled' for p in labels))
+        self.assertNotIn(SECRET,str(labels))
+
+    async def test_error_after_2xx_stream_start_keeps_observed_class_and_counts_once(self):
+        # Reviewer (#508 item 2): an exception after a 200 stream has started
+        # keeps the observed 2xx class, records the error once, and releases
+        # the active-request gauge.
+        app=FastAPI()
+        app.state.telemetry=self.runtime
+        app.add_middleware(ot.RequestTracing)
+        from fastapi.responses import StreamingResponse
+        @app.get('/health')
+        async def broken_stream():
+            async def chunks():
+                yield b'a'
+                raise ValueError(SECRET)
+            return StreamingResponse(chunks())
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app,raise_app_exceptions=False),base_url='http://test') as client:
+            try:
+                response=await client.get('/health')
+                self.assertEqual(response.status_code,200)
+            except httpx.HTTPError:
+                pass
+        self.assertEqual(self.total('rag.api.requests'),1)
+        self.assertEqual(self.total('rag.api.duration','count'),1)
+        self.assertEqual(self.total('rag.api.active'),0)
+        labels=[dict(p.attributes) for p in self.metrics()['rag.api.requests'].data.data_points]
+        self.assertEqual(labels,[{'http.route':'GET /health','http.method':'GET','http.status_class':'2xx','rag.outcome':'error'}])
         self.assertNotIn(SECRET,str(labels))
 
     async def test_cardinality_before_aggregation_and_concurrent_job_tokens(self):
@@ -456,6 +484,30 @@ class OperationsTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('rag.job.active',{m.name for m in metrics})
             self.assertTrue({'rag.job.completed','rag.job.duration'}<={m.name for m in metrics})
 
+    async def test_unrelated_metric_update_does_not_wait_for_active_health_lock(self):
+        self.runtime.meter.create_counter('rag.dependency.calls')
+        operation = ot.Operation(self.runtime, 'weaviate.query')
+        started = threading.Event()
+        finished = threading.Event()
+        result = []
+        def update():
+            started.set()
+            result.append(operation.measure('rag.dependency.calls', 1,
+                {'rag.dependency':'weaviate.query','rag.outcome':'ok'}))
+            finished.set()
+        self.runtime._active_health.lock.acquire()
+        worker = threading.Thread(target=update)
+        try:
+            worker.start()
+            self.assertTrue(started.wait(5))
+            completed_without_active_lock = finished.wait(.5)
+        finally:
+            self.runtime._active_health.lock.release()
+            worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(completed_without_active_lock)
+        self.assertEqual(result, [True])
+
     async def test_operation_local_rejection_keeps_active_instruments_available(self):
         from unittest.mock import Mock
         from opentelemetry.exporter.otlp.proto.common.metrics_encoder import encode_metrics
@@ -530,6 +582,9 @@ class ProducerOperationsTests(unittest.IsolatedAsyncioTestCase):
     wire = tracing_fixture.TracingTests.wire
     until = tracing_fixture.TracingTests.until
     lineage = tracing_fixture.TracingTests.lineage
+    # Reviewer: the iterator duration test reads these (#508 item 4).
+    metrics = OperationsTests.metrics
+    total = OperationsTests.total
 
     async def asyncSetUp(self):
         await tracing_fixture.TracingTests.asyncSetUp(self)
@@ -610,8 +665,51 @@ class ProducerOperationsTests(unittest.IsolatedAsyncioTestCase):
         errors=[p for p in metrics['rag.dependency.errors'].data.data_points
                 if p.attributes['rag.dependency']=='weaviate.config']
         self.assertEqual(sum(p.value for p in errors),1)
+        # Reviewer: the failing fetch raises ValueError, a validation error.
+        self.assertEqual({p.attributes['error.type']:p.value for p in errors},{'validation':1})
         self.assertEqual(len([r for r in self.logs
             if r['attributes'].get('rag.dependency')=='weaviate.config']),2)
+
+    async def test_iterator_duration_excludes_caller_delay_but_span_covers_lifetime(self):
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+        exporter = InMemorySpanExporter()
+        tracer_provider = TracerProvider()
+        tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+        self.runtime.tracer = tracer_provider.get_tracer('iterator-duration-test')
+        clock = [0.0]
+        class Pulls:
+            def __init__(self):
+                self.values = iter((1,2))
+            def __iter__(self):
+                return self
+            def __next__(self):
+                clock[0] += .02
+                return next(self.values)
+        monotonic = lambda: clock[0]
+        try:
+            # Give telemetry a deterministic pull clock; real caller sleeps below
+            # still make the trace span cover the iterator's full lifetime.
+            with patch.object(ot, 'time', NS(monotonic=monotonic)):
+                with ot.bind((self.runtime,None)), ot.span('rag.export'):
+                    iterator = ot.iterate(Pulls)
+                    self.assertEqual(next(iterator),1)
+                    # Reviewer: caller work between yields advances the
+                    # telemetry clock too, so counting it would show.
+                    time.sleep(.2); clock[0] += 1
+                    self.assertEqual(next(iterator),2)
+                    time.sleep(.2); clock[0] += 1
+                    with self.assertRaises(StopIteration):
+                        next(iterator)
+        finally:
+            tracer_provider.shutdown()
+        spans = [span for span in exporter.get_finished_spans() if span.name == 'weaviate.iterate']
+        self.assertEqual(len(spans),1)
+        self.assertGreater(spans[0].end_time - spans[0].start_time,300_000_000)
+        self.assertEqual(self.total('rag.dependency.calls'),1)
+        duration_points = self.metrics()['rag.dependency.duration'].data.data_points
+        self.assertEqual(sum(point.count for point in duration_points),1)
+        self.assertAlmostEqual(sum(point.sum for point in duration_points),.06,places=6)
 
     async def test_real_iterator_terminal_cancellation_metrics(self):
         await tracing_fixture.TracingTests.test_iterator_terminal_outcomes_and_context(self)

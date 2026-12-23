@@ -250,7 +250,20 @@ async function runQueryConfigTests(browser, base, reporter) {
     await setValue(page, '() => document.querySelector("input[type=range]")', '19');
     await release(page, '/api/retrieval/config', A, { method: 'POST' });
     await assertSettings(page, { ...A, top_k: 19 });
-    assert.equal(await page.evaluate(() => document.body.innerText.includes('Saved!')), false);
+    assert.equal(await shows(page, 'Saved!'), false, 'the late older save showed "Saved!"');
+    assert.equal(await shows(page, 'Newest failed'), true, "the newest save's error was cleared by the older saves");
+  }]);
+  // Testing reviewer case (#229): a published save is not republished when the next save fails.
+  cases.push(['a newest failure after a published save keeps the failed draft and the saved query settings', async page => {
+    await save(page);
+    await release(page, '/api/retrieval/config', A, { method: 'POST' });
+    assert.equal(await shows(page, 'Saved!'), true, 'the first save showed no "Saved!"');
+    await setValue(page, '() => document.querySelector("input[type=range]")', '17');
+    await save(page);
+    await release(page, '/api/retrieval/config', { error: { message: 'Second save failed' } }, { method: 'POST', status: 500 });
+    assert.equal(await shows(page, 'Second save failed'), true, 'the newest save failure was not shown');
+    await assertSettings(page, { ...A, top_k: 17 });
+    await assertQuery(page, A);
   }]);
   // #376: a citation's score is a number (higher is better) or null when Weaviate gave none.
   cases.push(['citations show a numeric score and n/a for a null score', async page => {

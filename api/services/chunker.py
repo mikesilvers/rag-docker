@@ -50,6 +50,19 @@ def _get_semantic_model():
     return _semantic_model
 
 
+class Merged(str):
+    """Chunks joined by _enforce_min_chunk_size. Their text can overlap in the
+    file, so each piece's own position is looked up (#1108, positions.locate)."""
+
+    pieces: list[str]
+
+
+def _join(first: str, second: str) -> Merged:
+    joined = Merged(first + " " + second)
+    joined.pieces = [*getattr(first, "pieces", [first]), second]
+    return joined
+
+
 def _enforce_min_chunk_size(chunks: list[str], min_size: int) -> list[str]:
     if not chunks or min_size <= 0:
         return chunks
@@ -58,7 +71,7 @@ def _enforce_min_chunk_size(chunks: list[str], min_size: int) -> list[str]:
         # Merge a short chunk into the previous one, unless that would take the
         # previous one over the ceiling: then it stays short rather than long.
         if len(chunk) < min_size and result and len(result[-1]) + 1 + len(chunk) <= MAX_CHUNK_CHARACTERS:
-            result[-1] = result[-1] + " " + chunk
+            result[-1] = _join(result[-1], chunk)
         else:
             result.append(chunk)
     return [c for c in result if c.strip()] or chunks
@@ -72,6 +85,10 @@ def _cap_chunk_length(chunks: list[str]) -> list[str]:
     """
     capped: list[str] = []
     for chunk in chunks:
+        if len(chunk) <= MAX_CHUNK_CHARACTERS:
+            if chunk:
+                capped.append(chunk)                # as it is: it may be a Merged
+            continue
         start, end = 0, len(chunk)
         while end - start > MAX_CHUNK_CHARACTERS:
             limit = start + MAX_CHUNK_CHARACTERS

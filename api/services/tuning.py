@@ -38,10 +38,10 @@ from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
-from services import collection_writes, jobstore
+from services import answer_config, collection_writes, jobstore
 from config import settings
 from services import goldstandard
-from services import parts, sources, splitter
+from services import origins, parts, positions, sources, splitter
 from services import weaviate_client as wc
 from services import batch_write, collection_recovery
 from services.chunker import chunk as do_chunk
@@ -314,8 +314,8 @@ def _has_stored_listed_name(collection: str, documents: dict) -> bool:
     """Whether any name the index lists has stored chunks; stops at the first."""
     names = _listed_names(documents)
     # Only the property the check reads, not each chunk's text (#888, as #258).
-    for obj in wc.get_client().collections.get(collection).iterator(
-            include_vector=False, return_properties=["source_file"]):
+    for obj in telemetry.iterate(wc.get_client().collections.get(collection).iterator,
+                                 include_vector=False, return_properties=["source_file"]):
         filename = (obj.properties or {}).get("source_file")
         # A part counts for its original (#621).
         if isinstance(filename, str) and parts.resolve(filename, names) is not None:
@@ -523,6 +523,9 @@ class _SourceChunks:
                     shutil.copyfile(blob, staged)
 
                     source_type = source_type_of(staged)
+                    stored = entry.get("origins")
+                    origin = origins.properties(origins.clean(
+                        stored.get(filename) if isinstance(stored, dict) else None))
                     # Split as ingest splits it (#621): a file over the per-file
                     # limits under the new settings is rebuilt as parts, however
                     # many parts it had before.
@@ -533,7 +536,7 @@ class _SourceChunks:
                             number += 1
                             source = filename if kind == "whole" else parts.part_name(filename, number)
                             part = [{
-                                "content": c,
+                                "content": str(c),
                                 "source_file": source,
                                 "source_type": source_type,
                                 "chunk_index": i,
@@ -541,6 +544,8 @@ class _SourceChunks:
                                 "chunk_size": split_settings.chunk_size,
                                 "chunk_overlap": split_settings.chunk_overlap,
                                 "created_at": self.now,
+                                **origin,
+                                **positions.of(c),
                             } for i, c in enumerate(chunks)]
                             del chunks
                             if part:
@@ -834,6 +839,10 @@ def _run(job_id: str, collection: str, operation: str, params: dict, *, source_c
         telemetry.outcome("error", exc)
         finish(status="failed", error_code=exc.code, error=exc.message,
                error_detail=exc.detail)
+    except answer_config.InvalidAnswerSettings as exc:
+        # Found before the collection is replaced, so it is unchanged (#1106).
+        telemetry.outcome("error", exc)
+        finish(status="failed", error_code="TUNE_FAILED", error=str(exc))
     except Exception as exc:                          # noqa: BLE001
         telemetry.outcome("error", exc)
         _log.exception("Tuning %r on %r failed", operation, collection)

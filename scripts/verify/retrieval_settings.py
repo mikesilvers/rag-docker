@@ -7,6 +7,7 @@ import tarfile
 import tempfile
 import time
 import os
+import urllib.error
 import urllib.request
 import uuid
 
@@ -20,8 +21,14 @@ def run(api, collection, package):
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(api.rstrip('/') + path, data=data,
                                      headers={'Content-Type': 'application/json', **auth_headers.headers()})
-        with urllib.request.urlopen(req, timeout=60) as response:
-            return json.load(response)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            # The refusal says which request and why (#1161); it is not sent again.
+            print(f"{req.get_method()} {path}: HTTP {exc.code}: {exc.read().decode(errors='replace')}",
+                  file=sys.stderr)
+            raise
 
     def collections():
         return sorted((c['name'], c['object_count'])

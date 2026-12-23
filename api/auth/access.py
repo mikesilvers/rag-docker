@@ -29,11 +29,12 @@ or the original (`package_source`; services/importer.py, routers/transfer.py).
 from __future__ import annotations
 
 import asyncio
-import re
 
 from . import store
 
-_STAGING = re.compile(r"(.+)__(?:tuning|importing)_[0-9a-f]{32}")
+_MARKERS = ("__tuning_", "__importing_")       # collection_recovery.begin's markers
+_TOKEN = 32                                    # its token, uuid.uuid4().hex
+_HEX = frozenset("0123456789abcdef")
 
 
 def canonical(name: str) -> str:
@@ -41,10 +42,18 @@ def canonical(name: str) -> str:
 
 
 def target_of(name: str) -> str:
-    """The target of a staging or recovery copy's name; any other name, canonical."""
+    """The target of a staging or recovery copy's name; any other name, canonical.
+    A copy's name is its target (one character or more, no newline), a marker
+    and a 32-character lowercase hex token. Only the fixed-length end is
+    checked, with string operations, so the time is linear in the name's
+    length whatever the input (#1195)."""
     name = canonical(name)
-    found = _STAGING.fullmatch(name)
-    return found.group(1) if found else name
+    for marker in _MARKERS:
+        cut = len(name) - len(marker) - _TOKEN
+        if (cut > 0 and name.startswith(marker, cut) and _HEX.issuperset(name[-_TOKEN:])
+                and name.find("\n", 0, cut) == -1):
+            return name[:cut]
+    return name
 
 
 def chain(name: str) -> tuple[str, ...]:

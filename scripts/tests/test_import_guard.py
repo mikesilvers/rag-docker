@@ -656,5 +656,141 @@ class ImportGuardTests(unittest.TestCase):
         self.assertNotIn(job_id, importer._abandoned)
         self.assertFalse(importer.package_busy("c.tar.gz"))
 
+    # The end of an import: cleanup, then the claims, then the status (#1161)
+
+    def ending(self, name):
+        """Arrange an import that ends as `name` says; returns its package, its
+        target and the (status, error_code) it must end with."""
+        package, target = f"{name}.tar.gz", name.capitalize()
+        self.packages[package] = target
+        self.release.set()
+        if name == "refused":
+            self.backend.add(target)         # `abort` refuses it, after claiming the target
+            return package, target, ("failed", "COLLECTION_EXISTS")
+        if name == "failed":
+            self.fail_build.add(target)
+            return package, target, ("failed", "IMPORT_FAILED")
+        if name == "cancelled":
+            change = patch.object(importer, "_build", side_effect=asyncio.CancelledError)
+            change.start()
+            self.addCleanup(change.stop)
+            return package, target, ("failed", "IMPORT_FAILED")
+        return package, target, ("completed", None)
+
+    def on_work_removal(self, action):
+        """Run `action()` whenever an import is about to remove its work folder."""
+        remove = importer.shutil.rmtree
+
+        def rmtree(path, *args, **kwargs):
+            if Path(path).name.startswith("import-"):
+                action()
+            return remove(path, *args, **kwargs)
+        change = patch.object(importer.shutil, "rmtree", rmtree)
+        change.start()
+        self.addCleanup(change.stop)
+
+    def check_cleanup_is_not_reported_as_the_end(self, name):
+        package, target, end = self.ending(name)
+        loop = self.new_loop()
+        reached, proceed = threading.Event(), threading.Event()
+        self.addCleanup(proceed.set)
+
+        def hold():
+            reached.set()
+            proceed.wait(10)
+        self.on_work_removal(hold)
+
+        job_id = self.start(loop, package, "abort")
+        self.assertTrue(loop.run_until_complete(loop.run_in_executor(None, reached.wait, 10)))
+        # The cleanup is held open: the import isn't over, and nothing can race it.
+        self.assertEqual(self.job(job_id)["status"], "running", self.job(job_id))
+        self.assertTrue(importer.package_busy(package))
+        with self.assertRaises(importer.ImportInProgressError):
+            self.start(loop, package, "abort")
+        self.assertEqual(importer._targets, {writes.canonical(target): job_id})
+
+        proceed.set()
+        self.assertTrue(self.wait_finished(loop, job_id), self.job(job_id))
+        # The status is terminal, so the same package and target are free at once.
+        next_id = self.start(loop, package, "abort")
+        self.assertTrue(self.wait_finished(loop, next_id), self.job(next_id))
+        self.assertNotEqual(self.job(next_id)["error_code"], "IMPORT_IN_PROGRESS")
+        job = self.job(job_id)
+        self.assertEqual((job["status"], job["error_code"]), end, job)
+
+    def test_a_completed_import_ends_after_its_cleanup(self):
+        self.check_cleanup_is_not_reported_as_the_end("completed")
+
+    def test_a_refused_import_ends_after_its_cleanup(self):
+        self.check_cleanup_is_not_reported_as_the_end("refused")
+
+    def test_a_failed_import_ends_after_its_cleanup(self):
+        self.check_cleanup_is_not_reported_as_the_end("failed")
+
+    def test_a_cancelled_import_ends_after_its_cleanup(self):
+        self.check_cleanup_is_not_reported_as_the_end("cancelled")
+
+    def check_claims_are_free_at_the_terminal_write(self, name):
+        package, _, end = self.ending(name)
+        loop = self.new_loop()
+        seen = []
+
+        class Record(dict):
+            # What is still claimed whenever a terminal status is written.
+            def update(self, *args, **kwargs):
+                self.note(dict(*args, **kwargs).get("status"))
+                dict.update(self, *args, **kwargs)
+
+            def __setitem__(self, field, value):
+                self.note(value if field == "status" else None)
+                dict.__setitem__(self, field, value)
+
+            def note(self, status):
+                if status in ("completed", "failed"):
+                    seen.append((status, importer.package_busy(package),
+                                 dict(importer._targets), dict(writes._active_jobs)))
+
+        async def start():
+            job_id = await importer.start_import_job(package, "abort")
+            # Swapped before the loop runs the job's task, so the worker opens it.
+            importer._jobs[job_id] = Record(importer._jobs[job_id])
+            return job_id
+
+        job_id = loop.run_until_complete(start())
+        self.assertTrue(self.wait_finished(loop, job_id), self.job(job_id))
+        self.assertEqual(seen, [(end[0], False, {}, {})])
+
+    def test_a_completed_import_frees_its_claims_before_its_status(self):
+        self.check_claims_are_free_at_the_terminal_write("completed")
+
+    def test_a_refused_import_frees_its_claims_before_its_status(self):
+        self.check_claims_are_free_at_the_terminal_write("refused")
+
+    def test_a_failed_import_frees_its_claims_before_its_status(self):
+        self.check_claims_are_free_at_the_terminal_write("failed")
+
+    def test_a_cancelled_import_frees_its_claims_before_its_status(self):
+        self.check_claims_are_free_at_the_terminal_write("cancelled")
+
+    def test_a_failing_cleanup_still_frees_the_claims_and_ends_the_job(self):
+        def fail():
+            raise OSError("work folder")
+        self.on_work_removal(fail)
+        # A claim this leaves behind must not fail the tests after it.
+        for claims in (importer._active, importer._targets, writes._active_jobs):
+            self.addCleanup(claims.clear)
+        for name in ("completed", "failed"):
+            with self.subTest(ending=name):
+                package, _, end = self.ending(name)
+                loop = self.new_loop()
+                job_id = self.start(loop, package, "abort")
+                self.assertTrue(self.wait_finished(loop, job_id), self.job(job_id))
+                job = self.job(job_id)
+                self.assertEqual((job["status"], job["error_code"]), end, job)
+                self.assertFalse(importer.package_busy(package))
+                self.assertEqual(importer._targets, {})
+                self.assertEqual(writes._active_jobs, {})
+
+
 if __name__ == "__main__":
     unittest.main()

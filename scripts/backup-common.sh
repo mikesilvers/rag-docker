@@ -101,15 +101,22 @@ rb_show_error() {
   return 0
 }
 
-# Sets RB_PREFIX: --prefix, else COMPOSE_PROJECT_NAME, else the checkout
-# folder's name as compose derives a project name from it.
+# Sets RB_PREFIX: --prefix, else the project name Docker Compose itself uses in
+# the checkout (a `name:` in a compose file, COMPOSE_PROJECT_NAME, COMPOSE_FILE
+# and the folder name all count, #1121). Never a guess: when Compose can't say,
+# the script stops. Nothing else Compose prints is shown, errors included: the
+# resolved configuration and its messages can hold values from .env.
 rb_prefix() {
+  local out
   if [ -n "$1" ]; then
     RB_PREFIX=$1
-  elif [ -n "${COMPOSE_PROJECT_NAME:-}" ]; then
-    RB_PREFIX=$COMPOSE_PROJECT_NAME
   else
-    RB_PREFIX=$(basename "$RB_ROOT" | tr 'A-Z' 'a-z' | LC_ALL=C tr -cd 'a-z0-9_-')
+    out=$(cd "$RB_ROOT" && docker compose config 2>/dev/null) || out=
+    RB_PREFIX=$(printf '%s\n' "$out" | sed -n 's/^name:[[:space:]]*//p' | tr -d "\"'")
+    [ -n "$RB_PREFIX" ] || rb_die "could not get the project name from Docker Compose; pass --prefix <name>.
+To see why, run this in $RB_ROOT:
+  docker compose config -q
+Nothing was changed."
   fi
   printf '%s\n' "$RB_PREFIX" | grep -Eq '^[a-z0-9][a-z0-9_-]*$' ||
     rb_die "'$RB_PREFIX' is not a compose project name (lower-case letters, digits, '_' and '-'); pass --prefix <name>"
@@ -152,11 +159,16 @@ rb_confirm() {
   esac
 }
 
+# The IDs of the project's running containers.
+rb_running() {
+  docker ps -q --filter "label=com.docker.compose.project=$RB_PREFIX"
+}
+
 # Stops the project's running containers, whichever compose files started them.
 # Never removes a container or a volume.
 rb_stop() {
   local ids count
-  ids=$(docker ps -q --filter "label=com.docker.compose.project=$RB_PREFIX")
+  ids=$(rb_running)
   if [ -z "$ids" ]; then
     echo "No container of project '$RB_PREFIX' is running."
     return 0
@@ -167,8 +179,61 @@ rb_stop() {
   docker stop $ids >/dev/null || rb_die "could not stop the containers of project '$RB_PREFIX'"
 }
 
+# How the stack was started, from the labels Compose puts on its containers (the
+# running ones, else the stopped ones): RB_START_DIR is the project folder and
+# RB_START_FILES the compose files, separated by commas. Fails, with both empty,
+# when there is no container, a label is missing or the containers disagree.
+# Call it before rb_stop.
+RB_START_DIR=
+RB_START_FILES=
+rb_start_info() {
+  local ids labels tab
+  RB_START_DIR=
+  RB_START_FILES=
+  tab=$(printf '\t')
+  ids=$(rb_running)
+  [ -n "$ids" ] || ids=$(docker ps -aq --filter "label=com.docker.compose.project=$RB_PREFIX")
+  [ -n "$ids" ] || return 1
+  # shellcheck disable=SC2086
+  labels=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}{{"\t"}}{{index .Config.Labels "com.docker.compose.project.config_files"}}' $ids 2>/dev/null) || return 1
+  labels=$(printf '%s\n' "$labels" | sort -u)
+  case "$labels" in
+    *$'\n'*|"$tab"*|*"$tab") return 1 ;;
+  esac
+  RB_START_DIR=${labels%%"$tab"*}
+  RB_START_FILES=${labels#*"$tab"}
+}
+
+# Splits RB_START_FILES into the array RB_FILES.
+rb_compose_files() {
+  IFS=, read -r -a RB_FILES <<<"$RB_START_FILES"
+}
+
+# Prints the docker compose command, to run in RB_START_DIR, for the stack as it
+# was started. Compose takes the first file's folder as the project folder, so
+# --project-directory is added when that is another one.
+rb_compose_command() {
+  local f cmd
+  rb_compose_files
+  cmd="docker compose -p $RB_PREFIX"
+  [ "$(dirname "${RB_FILES[0]}")" = "$RB_START_DIR" ] || cmd="$cmd --project-directory ."
+  for f in "${RB_FILES[@]}"; do
+    case "$f" in
+      "$RB_START_DIR"/*) f=${f#"$RB_START_DIR"/} ;;
+    esac
+    cmd="$cmd -f $(printf '%q' "$f")"
+  done
+  printf '%s\n' "$cmd $*"
+}
+
 rb_start_hint() {
-  echo "The stack is stopped. To start it again, in $RB_ROOT:"
+  if [ -n "$RB_START_DIR" ]; then
+    echo "The stack is stopped. To start it again, in $RB_START_DIR:"
+    echo "  $(rb_compose_command up -d)"
+    return 0
+  fi
+  echo "The stack is stopped. To start it again, in $RB_ROOT, use the same -f files it was"
+  echo "started with. For example, with none:"
   echo "  docker compose up -d"
   echo "In LAN mode:"
   echo "  docker compose -f docker-compose.yml -f docker-compose.lan.yml up -d"

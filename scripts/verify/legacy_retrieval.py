@@ -143,6 +143,9 @@ def run(api, collection, exports, repo_root):
                                                             'include_models': False})['job_id'])
             error = job.get('error') or ''
             expect(f'invalid saved settings {value!r}: export fails', job['status'] == 'failed', job)
+            expect(f'invalid saved settings {value!r}: an untyped failure has no error_code',
+                   'error_code' in job and job['error_code'] is None
+                   and job.get('error_detail') is None, job)
             expect(f'invalid saved settings {value!r}: the error is actionable',
                    all(n in error for n in needles) and 'Retrieval page' in error
                    and f"'{collection}'" in error, error)

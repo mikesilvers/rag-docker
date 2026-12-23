@@ -3,7 +3,8 @@
 Each file below used to exist with no suite running it, or (test_corpus_rules.py
 and test_corpus_rules_estimates.py, #615; test_offline_ingest.py, #695;
 ui_ingest_weaviate.py, #641; test_large_corpus.py, #312;
-test_ingest_estimate.py, #614; test_external_ollama.py, #673; query_embedding.py, #936)
+test_ingest_estimate.py, #614; test_external_ollama.py, #673; query_embedding.py, #936;
+test_llm_sanity.py, #119; test_citation_metadata.py and citation_fields.py, #1108; test_retrieval_import.py's Transfer page check, #463)
 is run the same way. This reads the suite scripts and checks that a command line runs
 the file and that its exit status goes straight to `check`. Standard library
 only; no Docker or stack needed.
@@ -20,10 +21,15 @@ VERIFY = ROOT / 'scripts/verify'
 # (file, suite that runs it, run in the isolated container with the checkout mounted)
 REGISTERED = (
     ('scripts/tests/test_settings_validation.py', '07_settings.sh', True),
+    ('scripts/tests/test_anthropic_answer.py', '07_settings.sh', True),
+    ('scripts/tests/test_answer_config.py', '07_settings.sh', True),
+    ('scripts/tests/test_reference_lookup.py', '07_settings.sh', True),
     ('scripts/tests/test_model_bundle.py', '05_transfer.sh', True),
     ('scripts/verify/model_integrity.py', '05_transfer.sh', False),
     ('scripts/tests/test_chunk_limits.py', '02_ingest.sh', True),
     ('scripts/tests/test_insert_chunks.py', '02_ingest.sh', True),
+    ('scripts/tests/test_citation_metadata.py', '02_ingest.sh', True),
+    ('scripts/verify/citation_fields.py', '02_ingest.sh', False),
     ('scripts/tests/test_embed_batching.py', '02_ingest.sh', True),
     ('scripts/tests/test_corpus_rules.py', '02_ingest.sh', True),
     ('scripts/tests/test_corpus_rules_estimates.py', '02_ingest.sh', True),
@@ -39,6 +45,9 @@ REGISTERED = (
     ('scripts/tests/test_ingest_estimate.py', '02_ingest.sh', True),
     ('scripts/tests/test_external_ollama.py', '26_external_ollama.sh', True),
     ('scripts/verify/query_embedding.py', '03_query.sh', False),
+    ('scripts/tests/test_llm_sanity.py', '01_infrastructure.sh', True),
+    ('scripts/tests/test_retrieval_import.py', '01_infrastructure.sh', True),
+    ('scripts/tests/test_anonymous_qa.py', '17_auth.sh', True),
 )
 
 
@@ -73,7 +82,7 @@ class SuiteRegistrationTests(unittest.TestCase):
                     self.assertIn('python ' + name, line)
                 else:
                     # Environment options (`-e NAME=value`) may come before the service.
-                    self.assertRegex(line, r'docker compose exec -T (-e \S+ )*api python - < '
+                    self.assertRegex(line, r'docker compose exec -T (-e \S+ )*api python - ("\$PREFIX" )?< '
                                      + re.escape(name))
 
 

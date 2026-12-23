@@ -291,7 +291,7 @@ class UploadErrorTests(unittest.TestCase):
             "other.txt.gz (unsupported type '.gz')"]))
         self.assertFalse(any("#291" in s or "JSON Lines" in s for s in job["skipped"]))
         # The worker's arguments end with labels, then logical names (#22).
-        paths, labels, names = started["args"][1], started["args"][-2], started["args"][-1]
+        paths, (labels, names) = started["args"][1], started["args"][-3:-1]
         self.assertTrue(all(p.is_file() for p in paths))
         self.assertEqual(sorted(labels[p] for p in paths), sorted([
             "batch.zip:docs/a.json", "batch.zip:docs/b.json.gz", "batch.zip:docs/d.jsonl",
@@ -462,7 +462,7 @@ class MediaTypeTests(JobStoreTests):
         # The retained bytes are gzip, so the index says so (#298).
         stored = {}
 
-        def store(_collection, name, _data, media_type, replace=False):
+        def store(_collection, name, _data, media_type, replace=False, origin=None):
             stored[name] = media_type
 
         job = self.run_job([("a.json.gz", gzip.compress(JSON_DOC.encode())),

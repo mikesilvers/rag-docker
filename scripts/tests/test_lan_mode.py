@@ -511,9 +511,9 @@ class NginxTests(unittest.TestCase):
         lines = directives(self.locations)
         self.assertEqual([l for l in lines if l.startswith("location")],
                          ["location = /api/goldstandard/regenerate {", "location = /api/auth/login {",
-                          "location = /api/auth/login/mfa {", "location @login_rate_limited {", "location /api/ {",
-                          "location / {"])
-        self.assertEqual(lines.count("proxy_set_header Host $http_host;"), 4)
+                          "location = /api/auth/login/mfa {", "location @login_rate_limited {",
+                          "location = /api/anonymous-qa/query {", "location /api/ {", "location / {"])
+        self.assertEqual(lines.count("proxy_set_header Host $http_host;"), 5)
 
     def test_only_listed_hosts_are_served(self):
         # #664: a map of the accepted hosts, and a server-level 421 for any other.

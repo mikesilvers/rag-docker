@@ -36,6 +36,25 @@ IMPORT_NOTE = ("the package's retrieval setting ef={} is outside 16-512 and was 
 
 
 class RetrievalImportTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.pkg = self.root / 'package'
+        self.pkg.mkdir()
+        self.uploads = self.root / 'uploads'
+        self.uploads.mkdir()
+        self.exports = self.root / 'exports'
+        self.exports.mkdir()
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        for key, value in [('upload_dir', self.uploads), ('exports_dir', self.exports),
+                           ('sources_dir', self.root / 'sources')]:
+            self.stack.enter_context(patch.object(settings, key, str(value)))
+        self.stack.enter_context(patch.object(retrieval_config, '_DIR', None))
+        self.stack.enter_context(patch.dict(importer._jobs, {}, clear=True))
+        self.stack.enter_context(patch.object(importer, '_log'))
+
     def test_export_job_preserves_package_refusal_through_response_schema(self):
         from services import exporter
         from models.schemas import ExportJobStatusResponse
@@ -56,25 +75,6 @@ class RetrievalImportTests(unittest.TestCase):
             self.assertIn('Re-embed', result['error'])
             traceback.assert_not_called()
             self.assertNotIn('Owned', exporter._active)
-
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.pkg = self.root / 'package'
-        self.pkg.mkdir()
-        self.uploads = self.root / 'uploads'
-        self.uploads.mkdir()
-        self.exports = self.root / 'exports'
-        self.exports.mkdir()
-        self.stack = ExitStack()
-        self.addCleanup(self.stack.close)
-        for key, value in [('upload_dir', self.uploads), ('exports_dir', self.exports),
-                           ('sources_dir', self.root / 'sources')]:
-            self.stack.enter_context(patch.object(settings, key, str(value)))
-        self.stack.enter_context(patch.object(retrieval_config, '_DIR', None))
-        self.stack.enter_context(patch.dict(importer._jobs, {}, clear=True))
-        self.stack.enter_context(patch.object(importer, '_log'))
 
     def archive(self, data):
         (self.pkg / 'retrieval_config.json').write_text(data)
@@ -535,9 +535,13 @@ class RetrievalImportTests(unittest.TestCase):
         self.assertIn('recovered_as', tuning)
 
     def test_transfer_page_replace_description_names_the_recovery_collection(self):
-        root = Path(os.environ.get('RAG_TEST_API_DIR') or '.').resolve().parent  # repo root on the host
+        api_dir = os.environ.get('RAG_TEST_API_DIR')
+        # The repo root: the API directory's parent when it is set, else this checkout (#463).
+        root = Path(api_dir).resolve().parent if api_dir else Path(__file__).resolve().parents[2]
         page = root / 'ui' / 'src' / 'pages' / 'TransferPage.tsx'
         if not page.is_file():  # the api container has no ui/ tree
+            if os.environ.get('RAG_TEST_REQUIRE_UI') == '1':  # suite 01 mounts it (#463)
+                self.fail(f'{page} is missing, but RAG_TEST_REQUIRE_UI=1 says the ui source is mounted')
             self.skipTest('ui source not mounted')
         line = next(l for l in page.read_text(encoding='utf-8').splitlines() if "id: 'replace'" in l)
         self.assertNotIn('leaves it intact', line)

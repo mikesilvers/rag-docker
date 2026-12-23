@@ -148,7 +148,7 @@ refused() {   # refused <method> <path>: the Engineer's answer, as "status code"
 }
 bad=""
 for route in "POST /collections" "DELETE /collections/$C" "POST /ingest/upload" "POST /ingest/config" \
-             "POST /retrieval/config" "POST /goldstandard/generate" "POST /goldstandard/regenerate" \
+             "POST /retrieval/config" "POST /answer/config" "POST /goldstandard/generate" "POST /goldstandard/regenerate" \
              "PATCH /goldstandard/session/vfy-s/pair/vfy-p" "POST /goldstandard/save" "POST /import" \
              "POST /prepare/upload" "DELETE /prepare/documents/vfy-d" "DELETE /prepare/documents/vfy-d/prepared" \
              "POST /prepare/jobs" "POST /prepare/job/vfy-j/cancel" "POST /prepare/import" \
@@ -157,7 +157,7 @@ for route in "POST /collections" "DELETE /collections/$C" "POST /ingest/upload" 
   [ "$got" = "403 QUERY_ONLY" ] || bad="$bad; $route: $got"
 done
 [ -z "$bad" ]
-check "each of the 19 data-changing routes answers the Engineer 403 QUERY_ONLY" $? "${bad#; }"
+check "each of the 20 data-changing routes answers the Engineer 403 QUERY_ONLY" $? "${bad#; }"
 dev=$(auth_jar developer) || dev=""
 got=$(command curl -s -m 60 -b "$dev" -H "Origin: $RAG_AUTH_ORIGIN" -X DELETE "$API/collections/$C?confirm=true" | jfield "['error']['code']")
 check_eq "a Developer deleting a collection is still refused FORBIDDEN" "$got" "FORBIDDEN"

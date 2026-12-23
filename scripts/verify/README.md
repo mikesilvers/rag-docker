@@ -17,6 +17,49 @@ RAG_VERIFY_OLLAMA_PORT=11435 bash scripts/verify/stack.sh run --external-ollama 
 
 Exits non-zero if any check fails.
 
+## Stack-free pre-push gate (#506)
+
+Before pushing, run the repository-wide settings and embedded-copy checks without
+starting the live or verify stack:
+
+~~~bash
+bash scripts/verify/prepush.sh
+~~~
+
+The script hashes the effective api/ Docker build context after applying
+`api/.dockerignore`, along with the Dockerfile and ignore rules that control the
+image. Changes to excluded caches such as `__pycache__/` do not rebuild the image.
+It uses the digest to name and label its own `rag-prepush-api` image, rebuilding
+when an included input changes and reusing the image only when its label matches
+the checkout. Old content-addressed images are left in place. List them with
+`docker image ls --filter=reference='rag-prepush-api:*'`; remove a particular
+stale tag with `docker image rm rag-prepush-api:old-digest`, substituting its
+exact tag from the listing. The repository-wide settings test runs in that image with
+--network none, the checkout mounted read-only at /repo, and
+RAG_TEST_API_DIR=/repo/api. The runner treats skipped tests and empty test
+discovery as failures. It then discovers and runs every
+test_*_implementation.py file on the host, so newly added embedded-copy checks
+are included automatically. Every check reports PASS or FAIL, and any failure
+makes the command exit non-zero.
+
+The gate uses only its content-addressed image and short-lived --rm container;
+it makes no Compose calls and does not create, start, stop or remove any other
+container, network or volume. A warm image avoids rebuilding the API dependency
+layers. A cold build may take longer. This gate complements the full stack-based
+verification suite above; it does not replace it.
+
+Before the suites, when a selected suite calls the LLM and `RAG_SKIP_SLOW` isn't 1, `all.sh`
+asks the answer LLM one question with a known answer (`llm_sanity.py`) and stops with restart
+advice if the Ollama runner is degraded (#119). The run ends with a summary: the total time, then
+one line per suite with that suite's own time (#1087), for example:
+
+```
+  Summary  (63m12s)
+  ok    01_infrastructure  (2m31s)
+  ok    02_ingest  (16m40s)
+  FAIL  03_query  (4m05s)
+```
+
 ## Test accounts (#25)
 
 Every API route but `/health` and the login needs a session, so the suites log in.
@@ -166,7 +209,7 @@ starts the project again in query-only mode with empty volumes and only that pac
 second machine). There, after the test accounts are made again, it checks `GET /auth/me`'s `query_only`, a load
 with `EMBED_MODEL` set to another model for that process (refused `EMBEDDING_MISMATCH`, no collection), the load
 (exit 0, the exported chunk count, an `operator.load` record), a second load (`COLLECTION_EXISTS`), that the End
-User doesn't see the loaded collection until the Engineer opens it (`PUT .../access`, kept), each of the 19 refused
+User doesn't see the loaded collection until the Engineer opens it (`PUT .../access`, kept), each of the 20 refused
 routes (`403 QUERY_ONLY`), a Developer's delete (`FORBIDDEN`) and no session (`401`), outside `RAG_SKIP_SLOW=1` an
 End User's question with an answer and citations, and an export and the package list. The project is removed when
 the run ends. Two stacks never run at once, so Docker's memory holds one answer model.
@@ -208,7 +251,7 @@ against" below).
 | Command | What it does |
 |---|---|
 | `stack.sh run [--checkout DIR] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama] [suite ...]` | `up`, then that checkout's `all.sh` (only the named suites, if given; `RAG_SKIP_SLOW` and `RAG_ALLOW_RESTART` pass through), then `down`, always, even on failure or Ctrl-C. With `--external-ollama`, no suite names runs `26_external_ollama` only and the one name `all` runs every suite (#954); `all` is refused anywhere else. Exits with `all.sh`'s status, or 2 if the project didn't come up. |
-| `stack.sh up [--checkout DIR] [--pull] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama]` | Brings the project up and leaves it running, then prints the `export` lines that point `docker compose` and the suites at it. `--pull` pulls newer base images for the build. `--telemetry` brings it up in the same telemetry configuration as `run --telemetry` (see "Optional Collector acceptance") and also prints `COMPOSE_PROFILES`, `RAG_VERIFY_HARNESS`, `RAG_VERIFY_CHECKOUT`, `RAG_VERIFY_OTEL_ENABLED` and `RAG_VERIFY_TELEMETRY_PIN`. `--telemetry-pin FILE` supplies a reviewed collector pin (see "Evaluating a collector pin change"). `--external-ollama` also prints `RAG_VERIFY_OLLAMA_PORT`, the native Ollama's port (#954). |
+| `stack.sh up [--checkout DIR] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama]` | Brings the project up and leaves it running, then prints the `export` lines that point `docker compose` and the suites at it. `--telemetry` brings it up in the same telemetry configuration as `run --telemetry` (see "Optional Collector acceptance") and also prints `COMPOSE_PROFILES`, `RAG_VERIFY_HARNESS`, `RAG_VERIFY_CHECKOUT`, `RAG_VERIFY_OTEL_ENABLED` and `RAG_VERIFY_TELEMETRY_PIN`. `--telemetry-pin FILE` supplies a reviewed collector pin (see "Evaluating a collector pin change"). `--external-ollama` also prints `RAG_VERIFY_OLLAMA_PORT`, the native Ollama's port (#954). |
 | `stack.sh down` | Removes the project: its containers, network, volumes, images and exports folder. |
 | `stack.sh query-only-mode --package NAME [--checkout DIR]` | Only for `24_query_only.sh`, under the inherited lock of a `run --query-only` (#670): keeps package NAME aside, removes the project's containers, network and volumes (not its images or the model copy), puts the package back alone in an empty exports folder, and starts the project again from the checkout's `docker-compose.query-only.yml`, after the configuration check and without a build, as a second instance on another machine would be. |
 
@@ -236,7 +279,8 @@ What makes it separate from the live stack:
 - **A copy of the models.** The Ollama models are copied once from the live
   `rag-docker_ollama_models` into the volume `rag-verify-ollama-models` (about
   2.5 GB). Every `up` checks the copy against the live store by sha256 and
-  repairs any difference. The live volume is mounted read-only, in a throwaway
+  repairs any difference. Symlinks in the copy are deleted first, never
+  followed (#156). The live volume is mounted read-only, in a throwaway
   container with no network, and only for that copy. The copy is kept by
   `down`, so later runs don't copy again. With no live model volume, the copy
   is skipped and the verify project's Ollama pulls the models into it, which
@@ -253,8 +297,16 @@ What makes it separate from the live stack:
   copy; anything but the proxy published, on loopback at the verify port; a
   mount other than a volume or a read-only bind from inside the checkout
   (never its `exports` folder), apart from the api's own exports folder; and
-  the Docker socket. It can't see `env_file`, which compose merges into the
-  environment.
+  the Docker socket. `env_file`, which compose merges into the environment,
+  is read from `docker compose config --no-env-resolution` and refused; a
+  Compose that can't run that fails the check (#156). Two more ways to load a
+  host file don't show there, so they are checked on disk (#1144). A top-level
+  `include` in a compose file `stack.sh` loads is refused, and so is a
+  top-level line there that isn't a plainly written key (a merge key, an
+  escaped name, flow style), which could hide one. A `.env` in the checkout
+  that resolves outside it is refused. What the caller sets is not checked:
+  shell variables, `COMPOSE_ENV_FILES`, and a `.env` in the folder `stack.sh`
+  runs from when that isn't the checkout.
 - **Start-up.** `up` tears down anything left from an earlier run first, then
   builds, then starts with `up --wait` (15 minutes), and tries once more if that
   fails (Weaviate can be slow to report healthy, #130). If it still fails, it
@@ -328,10 +380,30 @@ VM. With 12 GB allocated, both fit while one LLM is loaded; when both stacks
 answer LLM questions at once, each loads its own model (about 3 GB), so
 expect slower answers or a reload rather than a failure.
 
+**Other rag-docker projects (#608).** `stack.sh run` checks once, after the
+verify lock and before anything is built, for other Compose projects of
+rag-docker that are running: a running container counts when its
+`com.docker.compose.project.config_files` label lists a `docker-compose.yml`
+whose folder holds `scripts/verify/stack.sh` (a checkout or an offline
+package). The verify project `rag-verify` never counts. They share Docker's
+memory with the verify project, so an LLM check can fail or time out for that
+reason. By default `run` names them in a warning, with the command to stop one
+(`docker compose -p <name> stop`), and goes on: on the maintainer's Mac the
+live `rag-docker` stack runs beside the verify project. With
+`RAG_VERIFY_REFUSE_OTHER_PROJECTS=1` it refuses instead, exit 2, before
+anything is built or removed; with any value other than unset, empty, `0` or
+`1`, `run` exits 2 like a bad argument. A project whose checkout has moved or
+can't be read, or a failed `docker ps`, means nothing is seen. `up` doesn't
+check.
+
 **What it doesn't protect against.** The suites, and anything else a checkout
 runs on the host, have full access to Docker. The verify project keeps
 verification away from the live stack by accident, not from hostile code:
-reviewing what a branch runs is the security review's job.
+reviewing what a branch runs is the security review's job. The verify
+containers can also reach the host's ports through `host.docker.internal`,
+the live stack's 8080 included. That is an accepted residual risk (#156):
+the suites already have full access to Docker, and external-Ollama mode
+needs that path to reach the host's Ollama.
 
 ### The live stack is refused
 
@@ -472,7 +544,7 @@ sweep removes only the `.<name>.json.<8 random>.tmp` files of interrupted saves 
 link without following it), keeps the saved settings, look-alike names and
 sub-folders, logs and keeps one it can't remove and doesn't create a missing
 folder; and that a real lifespan run (in a child process, backend sweeps mocked)
-removes them in both `ingest_configs/` and `retrieval_configs/`. The test also
+removes them in `ingest_configs/`, `retrieval_configs/` and `answer_configs/`. The test also
 checks affected embedded sources against `IMPLEMENTATION.md`. It uses disposable
 directories and does not connect to Weaviate or Ollama.
 
@@ -538,7 +610,9 @@ valid ones as validated, pre-#53 sizes unchanged, and leaves out a file that isn
 JSON. Run it with the same API dependencies as the session import test.
 `05_transfer.sh` registers it and `retrieval_settings.py` (E28), which submits
 15 malformed settings imports across abort/rename/replace and verifies live
-collection counts and saved settings are unchanged. The normal rename import
+collection counts and saved settings are unchanged. A request the API refuses
+prints its method, path, status and response body, and fails the check without
+being sent again (#1161, tested by `test_verify_stack.py`). The normal rename import
 also checks all saved retrieval fields round-trip. `legacy_retrieval.py` (E28,
 #184) writes a legacy `ef` and other invalid saved settings into the API
 container, then checks through the real API that a legacy `ef` exports and
@@ -680,7 +754,10 @@ is cancelled before its worker runs frees the package name, then reads `failed`
 `IMPORT_FAILED` with the cancelled message and logs a warning, a worker that starts late
 runs nothing, and one that started is left to settle its own job (#871); one whose task
 fails before its worker runs frees the package name, then reads `failed` `IMPORT_FAILED`
-with the error's own type and message, logged with its traceback (#932). `05_transfer.sh` runs it
+with the error's own type and message, logged with its traceback (#932). With an import's
+cleanup held open, a completed, refused, failed or cancelled job still reads `running` and
+its package and target stay claimed; when its terminal status is written, they and its
+registration are free, also when a cleanup step raises (#1161). `05_transfer.sh` runs it
 in the verify project's API container.
 
 `scripts/tests/test_ingest_errors.py` (#290) checks that damaged or unreadable ZIPs are
@@ -1035,7 +1112,7 @@ sent, and nothing run, created or saved; a collection Weaviate reports missing i
 `COLLECTION_NOT_FOUND` there, and one it reports present is still 409 `COLLECTION_EXISTS` at
 create (#366).
 Each of those 503s, the tune ones included, is also checked over HTTP through the app, so
-the JSON 503 reaches the client (#369), also the tune starts' re-chunk check one (#409).
+the JSON 503 reaches the client (#369), and so does the 503 from the tune starts' re-chunk coverage check (#409).
 Weaviate and sessions are mocked.
 `02_ingest.sh` runs it in the API container, then, through the proxy, ingests a file twice
 (one chunk set, `chunks_replaced`), a changed version (only its text remains, one digest
@@ -1058,6 +1135,19 @@ all deleted, in batches.
 `browser/ui_criteria.js` (suite 06) stubs the job response and checks that the Import
 page shows "Replaced N chunk(s) from a previous version" only when `chunks_replaced` is above
 0, and the plain "N file(s) skipped:" heading with each entry's own reason.
+
+`scripts/tests/test_citation_metadata.py` (#1108) checks a citation's date, page, time and link
+with Weaviate replaced by fakes: `rag-metadata.json` loose, in a ZIP, nested, wrong, conflicting
+and naming files that aren't there; `.srt` and `.vtt` parsing and its errors; the page or time of
+each passage under every strategy; links for pages, YouTube and media files, and unsafe URLs
+refused; a response without the new fields unchanged; a re-chunk keeping the URL and date; the
+date a document was added, through uploads, failed uploads, re-chunks, re-embeds and packages; the
+package format; and adding the properties to a collection that lacks them. `citation_fields.py`
+then uses the real Weaviate, on a scratch collection made without the six properties: the three
+queries answer before and after the upgrade, the upgrade adds exactly six properties and changes
+no record or vector, an insert with them reads back, and a reindex completes. It also prints,
+without judging it, what Weaviate answers when an insert or a query names a property the
+collection lacks.
 
 `scripts/tests/test_split_parts.py` (#621) checks that a file over the per-file limits is
 stored as parts `<name> (part N)` instead of failing, with Weaviate replaced by an in-memory
@@ -1170,20 +1260,27 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | File | Covers |
 |---|---|
 | `all.sh` | entry point; runs the suites and aggregates |
+| `llm_sanity.py` | the LLM pre-check (#119): `all.sh` pipes it into the api container before the suites when a selected suite is in its `LLM_SUITES` (the suites that make real model calls; `15_telemetry` only with `RAG_VERIFY_TELEMETRY=1`) and `RAG_SKIP_SLOW` isn't 1. It asks one question with a known answer and calls the reply degraded when it is empty, over 600 characters, mostly non-ASCII, holds prompt-template fragments (a `#` heading named Instruction, Solution, Response or Input, a `<\|...\|>` token), runs over 3 lines or lacks the word "manager"; a degraded reply stops the run with the restart advice. Tested by `../tests/test_llm_sanity.py` |
 | `lib.sh` | shared helpers: checks, job polling, cleanup |
 | `07_settings.sh` | registered live settings validation suite; invokes the standalone helper |
 | `settings_validation.py` | standalone, on the verify project after `stack.sh up`: `RAG_API=http://localhost:8081/api python3 scripts/verify/settings_validation.py`; invalid settings, valid defaults and saved round trips on a unique disposable collection; no LLM work |
 | `lock.sh` | one verify run at a time: a second `all.sh` or suite exits 3 while another is running, because runs share collection names, scratch files and fixtures. An inherited lock is trusted only while its holder is an ancestor, so a suite orphaned by a dead run exits 3 instead of acting on a later run's project (#184). Tested by `scripts/tests/test_verify_lock.sh` |
 | `fixtures.py` | the test corpus — six file types plus edge cases, stdlib only; `ui_ingest/` holds the files and `manifest.json` of suite 22 (#641) |
-| `01_infrastructure.sh` | §10.5 — ports, health, config lifecycle, startup sweeps; the proxy answers `Host` localhost and 127.0.0.1 and refuses another with 421 (#664) |
+| `01_infrastructure.sh` | §10.5 — ports, health, config lifecycle, startup sweeps; the proxy answers `Host` localhost and 127.0.0.1 and refuses another with 421 (#664); six `POST`s, each sent once after about 5 s idle, never get a 502, and the running API keeps an idle connection open for more than 8 s (#1143, about 40 s); registers the pre-push helper regressions and embedded-copy synchronization check (#506) |
+| `prepush.sh` | stack-free pre-push settings validation in a content-addressed API image plus automatic discovery of every embedded-copy check; no Compose or volume operations (#506) |
+| `prepush_cache.py` / `prepush_runner.py` | API context digest and fail-closed unittest execution helpers for the pre-push gate (#506) |
 | `../tests/test_error_envelope.py` | controlled JSON error envelope and dependency-failure 503 regressions through the app (#373), registered by suite 01 |
 | `../tests/test_package_archives.py` | host-side: `package.sh` and `package-offline.sh` in a scratch git repository with `docker` stubbed hold exactly the tracked files of `HEAD`, and refuse outside a git top level (#384), run in a checkout reached through a symlink, and ignore the user's system and global git config (#447); embedded copies; registered by suite 01 |
+| `../tests/test_offline_package_and_llm_sanity.py` | host-side: every embedded copy of `package-offline.sh` and `llm_sanity.py` in `IMPLEMENTATION.md` matches the file (#270); registered by suite 01 |
+| `../tests/test_llm_sanity.py` | `llm_sanity.py`'s judgement and exit codes with `httpx` mocked (#119), in a container from the API image with the repository mounted read-only and no network; registered by suite 01 |
+| `../tests/test_verify_all.py` | host-side, `docker` and `curl` stubbed: `all.sh` runs the LLM pre-check only when a selected suite calls the LLM and `RAG_SKIP_SLOW` isn't 1, stops before the fixtures when it fails (#119), and gives each suite's time in the summary (#1087); registered by suite 01 |
 | `../tests/test_health.py` | controlled `/health/details` 503 body for a missing model and an unreachable Ollama or Weaviate, alone or together (#375, #415), and advisory memory (#415); the public `/health`'s status-only body and who may read the details (#750), registered by suite 01 |
 | `../tests/test_installed_authlib.py` | the Authlib installed in the built API image is the version `api/requirements.txt` pins (#565), run in the image with no network; registered by suite 01 |
+| `../tests/test_retrieval_import.py` (Transfer page check) | the Transfer page's `replace` option names the recovery collection (#385), in a container from the API image with the repository mounted read-only and no network, with `RAG_TEST_REQUIRE_UI=1` so a missing page fails; registered by suite 01 (#463), since suite 05 runs the file in the api container, which has no `ui/` tree |
 | `../tests/test_collection_registry.py` | controlled collection-registry regressions (#388, #445): atomic save, a failed save keeps the old file, an unreadable registry is kept and logged, the folder is fsynced after the replace, startup removes interrupted saves' temporary files, and a failed startup sweep is logged and startup carries on (#488); registered by suite 01 |
 | `memory_override.py` | helper for suite 01, on the host: the in-process `RECOMMENDED_MEMORY_GB` its memory checks raise past the allocation, derived from the `allocated_gb` `/health/details` reports (in external-Ollama mode, which reports none, from the API container's own `system_info.memory_info()` report, #981), so the status flips to `below_recommended` on any host (#536) |
 | `../tests/test_memory_override.py` | host-side, standard library: the derived override makes `system_info.memory_info` report `below_recommended` with a note for allocations below and above the 12.35 GB a fixed 13 GB could flip, and no override without a usable allocation (#536); embedded copies; registered by suite 01 |
-| `17_auth.sh` | §10.6 — authentication (#25): the endpoint/role matrix, sessions, origin rules, throttling, the operator command, account administration, service API keys, two-step verification (#607), per-collection access (#606); registers `../tests/test_auth.py`, `../tests/test_collection_access.py`, `../tests/test_auth_enforcement.py` and `../tests/test_verify_auth.py`; opt-in restart check |
+| `17_auth.sh` | §10.6 — authentication (#25): the endpoint/role matrix, sessions, origin rules, throttling, the operator command, account administration, service API keys, two-step verification (#607), per-collection access (#606), anonymous questions to one collection (#1109); registers `../tests/test_auth.py`, `../tests/test_collection_access.py`, `../tests/test_anonymous_qa.py`, `../tests/test_auth_enforcement.py` and `../tests/test_verify_auth.py`; opt-in restart check |
 | `auth_setup.py` | the test accounts and their credentials file, and a role's login into a cookie jar; run by `lib.sh` (#25) |
 | `auth_stack.py` | the stack checks of `17_auth.sh`, one per subcommand (#25) |
 | `auth_headers.py` | the suite's session as `Cookie` and `Origin` headers, for the host-side Python helpers (#25) |
@@ -1209,6 +1306,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `overlap_chunks.py` | helper for suite08; asserts nonempty text/windows, exact coverage/overlap, tail bounds, and a file over the output limits stored as parts inside them (#621) |
 | `../tests/test_overlap_chunks.py` | controlled overlap-window, per-file limit, ingest-worker and tuning-budget (parts, #621) regressions and the `IMPLEMENTATION.md` mirror check, registered by suite08 (#340) |
 | `04_goldstandard.sh` | §10.3 — generation, the 409 and 422 guards, review 404 codes and empty-edit refusal (#381), export schema, export name refusals (#370) |
+| `../tests/test_session_persistence.py` | host-side: the `IMPLEMENTATION.md` copies of the files it names (the session-persistence sources, `04_goldstandard.sh`, `12_persistence.sh`, this README and others) match them, registered by `12_persistence.sh` (#267) |
 | `../tests/test_goldstandard_review.py` | controlled PATCH/regenerate 404 codes for unknown sessions and pairs, and the empty-edit refusal (#381), registered by `04_goldstandard.sh` outside the slow gate |
 | `../tests/test_goldstandard_exports.py` | controlled gold-standard export folder, name rule, overwrite and refusal regressions (#370), exports-folder refusal and replace-not-follow write (#402), registered by `10_validity.sh` |
 | `../tests/test_session_validity.py` | controlled retained-session validity, historical export guard, durable pre-replacement stale markers, their rollback on abort and the real tuning abort branch (#93, #275), registered by `10_validity.sh` |
@@ -1236,6 +1334,8 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_package_download.py` | controlled package download and expiry regressions (#677): the record of exported packages, `expires_at`, `GET /packages/{filename}` (deletion after a complete download only, HEAD, names, roles, access, busy), an interrupted download, the sweep and the audit records; registered by suite 05 |
 | `../tests/test_session_implementation.py` | exact embedded source checks, registered by transfer |
 | `../tests/test_batch_implementation.py` | host-side: exact embedded source checks for `api/main.py`, the Weaviate client, the batch-write, recovery, import and tuning services and their verify scripts, and the restart-recovery block of `05_transfer.sh` with stubbed commands (refused-prefix skip, `RAG_ALLOW_RESTART`, the #152 refusal), registered by transfer |
+| `../tests/test_citation_metadata.py` | controlled regressions for a citation's date, page, time and link (#1108): the metadata file, subtitles, positions, links, response shape, re-chunk, the added date, package format and the schema upgrade, registered by ingest in the API image with the repository mounted |
+| `citation_fields.py` | helper for ingest (#1108), run in the API container: on a scratch collection made without the six citation properties in the real Weaviate, the queries before and after the upgrade, records and vectors unchanged by it, an insert with the properties, and a reindex; the collection is removed afterwards |
 | `../tests/test_chunk_limits.py` / `../tests/test_insert_chunks.py` | controlled chunker per-file limits, chunk ceiling and semantic floor (#111) / insert batching and the "index not ready" retry, registered by ingest in the API image with the repository mounted (#386) |
 | `../tests/test_embed_batching.py` | controlled embedding writes (#613): a write that leaves vectors to Weaviate's `text2vec-ollama` uses `fixed_size(10, 1)` batches and one with every vector `dynamic()`; only objects whose embed request timed out in Weaviate are sent again, at most twice, with the write counts and rollback unchanged, and no other failure is retried. Registered by ingest in the API image with the repository mounted, after which ingest writes 45 vectorless chunks to a scratch `<prefix>EmbedBatch` collection on the real Weaviate and Ollama and checks they are all stored, through `fixed_size(10, 1)` and never `dynamic()`; the collection is removed afterwards |
 | `../tests/test_corpus_rules.py` | controlled: the corpus preparation rules the Import page offers (`ui/public/corpus-preparation-rules.md`) state every ingest limit as the chunker, the ingest pipeline, the settings defaults, the chunk-setting bounds, `docker-compose.yml` and the proxy define it, and no other number (#615), registered by ingest in the API image with the repository mounted |
@@ -1243,6 +1343,10 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_scanned_pdf_ocr.py` | an image-only (scanned) PDF is read by OCR through the ingest pipeline's own parser, and the installed Pillow is the version `api/requirements.txt` pins (#522, #524); run in the built API image with no network, registered by suite 02 |
 | `../tests/test_model_bundle.py` | controlled bundled-model install safety, E21 and E22 with a temporary store, registered by transfer in the API image with the repository mounted (#386) |
 | `../tests/test_settings_validation.py` | controlled settings refusals before work, registered by settings in the API image with the repository mounted (#386) |
+| `../tests/test_anthropic_answer.py` | controlled: the optional hosted answer model (#1105): its settings and refusals, the exact request, each failure, the key and question kept out of logs, a collection's answer settings (#1106) giving both providers the same prompt, the health and model checks, and the overlay; the Anthropic API mocked at the HTTP transport; registered by settings in the API image with the repository mounted |
+| `anthropic_config.py` | host-side, standard library, run by suite 07: `docker-compose.yml`, alone and with each other mode file, with and without `docker-compose.anthropic.yml` as `docker compose config` resolves them; only the api's three settings and the key file's secret may differ, and Compose refuses the overlay without `ANTHROPIC_API_KEY_FILE` (#1105) |
+| `../tests/test_answer_config.py` | controlled: a collection's answer settings (#1106): validation, the exact request sent to Ollama with and without them, isolation between collections, roles and access, damaged files and failed lookups (#1158), and delete, create, export, import and rebuild; Weaviate and Ollama faked; registered by settings in the API image with the repository mounted |
+| `../tests/test_reference_lookup.py` | controlled: exact text for references in a question (#1107): the source file's rules, what is and isn't recognized, exact insertion, not-found replies with no model call, a hosted answer model (#1105) that never gets the text, unusable sources and the overlay, with invented texts; Weaviate, Ollama and the Anthropic API faked; registered by settings in the API image with the repository mounted |
 | `../tests/test_retrieval_controls.py` | controlled collection list rows and retrieval-mode dispatch, registered by retrieval (suite 11) in the API image with the repository mounted (#386) |
 | `20_offline_model.sh` | the Hugging Face libraries run offline in the api container (#618): the pre-cached sentence-transformers model loads with no Hugging Face call; `DO_NOT_TRACK` is `1` in the running api container (#695); registers `../tests/test_offline_ingest.py` (#695, #640) |
 | `../tests/test_offline_ingest.py` | API image, no network: real ingest jobs of every supported type (`.txt`, `.md`, and `.pdf`, `.docx`, `.csv`, `.json` from `fixtures.py`; backends faked) complete with every name lookup and non-Unix connect refused and recorded from before the API is imported, so nothing may dial out; `DO_NOT_TRACK` is set and the bundled spaCy model `en_core_web_sm` is the version `unstructured` expects (#695); a `.txt` and a `.md` are also prepared with a stub LLM, their parts checked by the real parser (#640); registered by `20_offline_model.sh` |
@@ -1258,14 +1362,21 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_check_external_ollama.py` | host-side, standard library, run by suite 26 in every run: `scripts/check-external-ollama.sh` with stub `uname`, `lsof`, `ss`, `ip` and `docker`: loopback and docker0 pass, a wildcard or LAN address warns (exit 3), nothing listening fails (exit 1), `--host-only` skips the container check (#673), `--host-only --port N` checks another port and a bad one is a usage error (#954) |
 | `query_only_config.py` | host-side, standard library: `docker-compose.yml` with and without `docker-compose.query-only.yml` as `docker compose config` resolves them; only the api's `RAG_QUERY_ONLY` may differ (#670) |
 | `../tests/test_query_only.py` | API image, no network (also on the host): `RAG_QUERY_ONLY` parsing, the refused and kept routes, the refusals through the app and their order, `query_only` in the user answers, `lan_mode` in the user answers (#676), the loader (usage, refusals, lock, passphrase, a key package's key file on standard input with `KEY_FILE_REQUIRED` and `KEY_FILE_INVALID` (#676), results `success`/`refused`/`failed`/`interrupted`, the Ctrl-C handler) and the access of a collection it creates (#670) |
+| `../tests/test_anonymous_qa.py` | API image, no network (also on the host), from `17_auth.sh`: anonymous questions to one collection (#1109): `RAG_ANONYMOUS_QA` and the limits' ranges, the hosted-model daily cap, the overlay, the routes' policy, opening and closing with each refusal in order, the scope (no other collection, restricted, deleted, a damaged setting), the pipeline's arguments and failures, each limit with `Retry-After` and the daily count on disk, cross-site refusals, no question, answer or address kept, the proxy location, and that exports and copies don't carry the folder |
 | `25_weaviate_upgrade.sh` | the Weaviate upgrade path (#805), full runs only: the previous Weaviate (`RAG_WEAVIATE_FROM`, else `origin/main`'s pin) writes data on a throwaway volume, the checkout's reads it back, and again after a Raft snapshot and a restart; only on the verify project |
 | `weaviate_upgrade.py` | helper for suite 25, on the host with the docker CLI: the throwaway container, volume and internal network of the verify project, the steps and their checks; its client part runs in one-off api-image containers (#805) |
 | `../tests/test_suite_registration.py` | host-only: the suites above run the files #386 registered and `check` their status, registered by infrastructure |
-| `../tests/test_ci_workflow.py` | host-only: the CI workflow's trigger, permissions, action pins, verify-project sequence, logs artifact and model cache, the README badge and the embedded copies (#24), registered by infrastructure |
+| `suite_inputs.json` | the map of what each suite reads (#1088): `full_run` (files every suite depends on), each suite's `files`, `also` and `refs`, and `no_suite` (files no suite reads) |
+| `suite_inputs.py` | host-side, standard library only: `plan` decides which suites a re-review runs and which carry over, and `record` writes the record for the recap; used by `rag-pr-review-tests`, not by `all.sh`. See "Suites carried over on a re-review" |
+| `../tests/test_suite_inputs.py` | host-only, needs a git checkout: each reason for a full run, each refusal to write a record, and the map covers every suite, every tracked file and what each suite's tests name; registered by suite 01 |
+| `../tests/test_ci_workflow.py` | host-only: the CI workflow's trigger, permissions, action pins, verify-project sequence, logs artifact, model cache, per-PR/push concurrency, the README badge and embedded copies (#24, #538), registered by infrastructure |
+| `../tests/test_prepush.py` | host-only: content-addressed API context cache, skipped/empty unittest rejection, and isolation/discovery guardrails (#506), registered by infrastructure |
+| `../tests/test_prepush_implementation.py` | host-only: exact `IMPLEMENTATION.md` copies of the pre-push gate, contributing guidance, infrastructure runner and workflow checks; registered by infrastructure and auto-discovered by the pre-push gate |
 | `../tests/test_weaviate_pin.py` | host-only: the Weaviate image is a plain release tag, stated the same in the offline packaging list, README, SPECIFICATIONS.md and the embedded copies, and Dependabot ignores its updates (#530); the nginx tag in SPECIFICATIONS.md's compose copy and 11.3 image list matches docker-compose.yml (#665), registered by infrastructure |
+| `../tests/test_proxy_keepalive.py` | host-only: uvicorn's `--timeout-keep-alive` (`api/Dockerfile`) is longer than nginx's `keepalive_timeout` for the API in `proxy/nginx.conf` and `proxy/nginx.lan.conf`, both are set, no compose file replaces the api's command, and the embedded copies match (#1143); registered by `01_infrastructure.sh` |
 | `../tests/test_weaviate_upgrade.py` | host-only: suite 25's helper with a fake `docker`: the tags it upgrades between and its refusals, the read-back comparison, the labels, no published port, the internal network, the snapshot settings, the step order, stopping at a failure, removal after a pass and a failure, never an image; the embedded copies (#805), registered by infrastructure |
 | `../tests/test_upgrade_backup.py` | host-only: the README's 1.1.0 → 1.2.0 upgrade blocks, run as written under bash, `zsh -c` and interactive zsh with comments off, against stub `docker`, `git` and `curl`; the stub docker accepts only mounts inside its temp directory and only the README's two container commands: no block holds a `#` comment line; the backup skips a missing volume (a wrong prefix) and counts only existing volumes' archives, and writes each copy to a `.tmp` file that replaces the archive only once `gzip -t` passes, so a failed or corrupt copy prints `backup FAILED` and keeps an earlier archive; the rollback is gated on `git checkout v1.1.0` and checks every archive (`gzip -t`, `tar tzf`) and volume before it empties any, and a failed restore stops before `compose up`; alpine is pinned by version and digest; git ignores `backups/` (#679, #693), registered by infrastructure |
-| `../tests/test_backup_scripts.py` | runs from the host, standard library plus the docker CLI: `scripts/backup.sh` and `scripts/restore.sh` (#848) on throwaway volumes of a random project of their own (`rd848t<hex>`, with compose's labels, removed afterwards), run from a scratch git checkout with their own `HOME`: a backup then a restore gives back every file, folder, link, mode and owner; every volume gets its own key, and no two keys match over two runs; the backup folder (0700) holds only `.tgz.age` archives and `.key` files (0600), with no unencrypted archive and no key in the output; a missing volume is skipped and a running container of the project is stopped, not removed; a wrong key, a missing key file and a damaged or cut archive change nothing and stop nothing, and a wrong key or a Docker error in the check shows what age or Docker said; an extraction that fails after the check (a damaged copy fed by a docker wrapper) leaves the volume unchanged, its root's mode and owner included; a Docker error in the key step is shown, with no line holding a secret key; the prefix and location refusals, and the checkout named in another case refused where the filesystem ignores case; the age image pins (the README's alpine, an exact `age` package), its tag following the whole Dockerfile and the age folder (a stub docker: a new digest, an added instruction, an added or changed parser directive, or a file added to or changed in `scripts/age` gives a new tag, a comment, a blank line or a `# key=value` comment after the first comment doesn't, and removing the added file gives the tag back, #852, #856, #862; with no `sha256sum` the same tag from `shasum`, and with neither a refusal before any build; an unreadable entry in `scripts/age` stops `rb_image` before any docker call, and the listing leaves `pipefail` off in the scripts that source it, #937), a volume holding an interrupted restore's `.rag-docker-restore.*` folder backed up without it, the folder left in place, and restored without it (#856), and `*.key` in `.gitignore`. Skipped, with a message, only when the docker CLI is missing; it builds the age image (`scripts/age`) if this machine doesn't have it, which needs the network. Registered by infrastructure |
+| `../tests/test_backup_scripts.py` | runs from the host, standard library plus the docker CLI: `scripts/backup.sh` and `scripts/restore.sh` (#848) on throwaway volumes of a random project of their own (`rd848t<hex>`, with compose's labels, removed afterwards), run from a scratch git checkout with their own `HOME`: a backup then a restore gives back every file, folder, link, mode and owner; every volume gets its own key, and no two keys match over two runs; the backup folder (0700) holds only `.tgz.age` archives and `.key` files (0600), with no unencrypted archive and no key in the output; a missing volume is skipped and a running container of the project is stopped, not removed; a wrong key, a missing key file and a damaged or cut archive change nothing and stop nothing, and a wrong key or a Docker error in the check shows what age or Docker said; an extraction that fails after the check (a damaged copy fed by a docker wrapper) leaves the volume unchanged, its root's mode and owner included; a Docker error in the key step is shown, with no line holding a secret key; the prefix and location refusals, and the checkout named in another case refused where the filesystem ignores case; both scripts use the project name Compose gives in the checkout (an override `name:`, with `COMPOSE_PROJECT_NAME` from the environment or `.env` winning, and the files in `COMPOSE_FILE`), and stop, printing no value from `.env`, when Compose refuses the configuration (#1121); the closing hint gives the command the stack was started with, or general examples when the containers' labels are missing or differ (#1131); `--restart` starts again only the service that ran, in the same container, also after a failed volume, a stop that fails and a SIGTERM (one that cuts the stop short included), with the project folder the stack was started in, reports a failing start, and refuses before stopping anything when the labels differ, Compose can't read the files or the containers can't be listed (#1122); the README's restore example restores the five volumes every install has (#1123); the age image pins (the README's alpine, an exact `age` package), its tag following the whole Dockerfile and the age folder (a stub docker: a new digest, an added instruction, an added or changed parser directive, or a file added to or changed in `scripts/age` gives a new tag, a comment, a blank line or a `# key=value` comment after the first comment doesn't, and removing the added file gives the tag back, #852, #856, #862; with no `sha256sum` the same tag from `shasum`, and with neither a refusal before any build; an unreadable entry in `scripts/age` stops `rb_image` before any docker call, and the listing leaves `pipefail` off in the scripts that source it, #937), a volume holding an interrupted restore's `.rag-docker-restore.*` folder backed up without it, the folder left in place, and restored without it (#856), and `*.key` in `.gitignore`. Skipped, with a message, only when the docker CLI is missing; it builds the age image (`scripts/age`) if this machine doesn't have it, which needs the network. Registered by infrastructure |
 | `../tests/test_version_agreement.py` | host-only: the first-party version strings agree with each other, not with a fixed version: `ui/package.json`, the root versions in `ui/package-lock.json`, `mcp/mcpapp.py`, the two `service.version` defaults in `api/services/telemetry.py` and `RAG_OTEL_SERVICE_VERSION` in `docker-compose.telemetry.yml` and `docker-compose.telemetry.verify.yml` (#605, #656), registered by infrastructure |
 | `../tests/test_ui_dependencies.py` | host-only: the copy of `ui/package.json` embedded in `IMPLEMENTATION.md` (`### ui/package.json`) is the file, exactly, so a UI dependency bump that misses the copy fails (#532), registered by infrastructure |
 | `../tests/test_tailwind_output.py` | runs from the host, standard library plus the docker CLI: the built UI CSS keeps what the Tailwind 4 migration relies on (RD-157, #773): the `prose` and `prose-sm` rules, `relative`, `hover` on every device with no `@media (hover: hover)`, and the `@source` globs with automatic detection off (a sentinel `.jsx` file under `ui/src/` is scanned, a sentinel `.md` file is not). It builds a scratch copy of `ui/` with `npm ci --ignore-scripts` from the lock file and `vite build` in a throwaway container of the image `ui/Dockerfile` builds with (its `builder` stage), not on the host (#826), so it needs the network unless the image and the npm cache are present, and is skipped, with a message, only when the docker CLI is missing (a docker or build failure fails it); a second class reads `ui/src/index.css`, `NavBar.tsx` and `ui/Dockerfile` directly, and checks that the builder image is an image reference with a tag or a digest (a `--platform` flag, a digest pin and a registry with a port are accepted; a token starting with `-` is refused before it reaches `docker run`); a third checks, with a stub in place of docker, that a build step that times out has its named container removed (#841). Registered by infrastructure |
@@ -1299,6 +1410,7 @@ through the proxy that download refuses other upload state with 400 (#370).
 | Variable | Default | Effect |
 |---|---|---|
 | `RAG_VERIFY_PORT` | `8081` | `stack.sh`: the verify project's host port; 8080 is refused |
+| `RAG_VERIFY_REFUSE_OTHER_PROJECTS` | `0` | `stack.sh run`: `1` refuses to start while another rag-docker Compose project is running; `0` warns and runs (#608) |
 | `RAG_EXPECTED_PROXY_PORT` | `8080` | expected resolved/live proxy host port; `stack.sh` sets it to the verify port |
 | `RAG_API` | `http://localhost:8080/api` | where the API is; `stack.sh` sets it to the verify project. Port 8080, the default, is refused as the live stack unless `RAG_VERIFY_LIVE=1` |
 | `RAG_EXPORTS_DIR` | `<checkout>/exports` | the host folder behind the API's `/app/exports`; `stack.sh` sets it to the verify project's own folder |
@@ -1308,7 +1420,7 @@ through the proxy that download refuses other upload state with 400 (#370).
 | `RAG_ALLOW_RESTART` | `0` | `1` allows suites to restart the stack (persistence checks, job status across a restart in `02_ingest.sh` and `05_transfer.sh`, the query metrics reload in `03_query.sh`, the batch recovery acceptance in `05_transfer.sh`, retrieval settings and metrics across a restart and the first start from empty volumes in `16_api_paths.sh`, a session and a login lockout across a restart in `17_auth.sh`, and audit records across a restart in `19_audit.sh`); never the `rag-docker` project |
 | `RAG_RESTART_LIMIT_S` | `240` | seconds `01_infrastructure.sh`'s restart check allows from `down` to a healthy `/health`: Weaviate's `start_period` plus 60. The result line reports the measured time on a pass and on a fail (#130) |
 | `RAG_GS_SAMPLE` | `3` | gold-standard pairs to generate |
-| `RAG_FORMAT_TRIALS` | `3` | paired trials for the answer-length comparison |
+| `RAG_FORMAT_TRIALS` | `9` | paired trials for the answer-length comparison |
 | `RAG_UI_BASE` | `http://localhost` | the address `06_ui.sh`'s browser opens. The browser runs in the proxy container's network namespace, so `localhost` is the proxy and the `Host` is one the proxy answers for (#664); `RAG_NETWORK` is no longer used |
 | `RAG_AUTH_DIR` | `${TMPDIR:-/tmp}/rag-verify-auth-<uid>` | the folder of the test accounts' credentials and cookie jars (#25) |
 
@@ -1336,6 +1448,54 @@ Two rules the hard way:
   strings passes and proves nothing. Several early versions of these tests
   passed vacuously — asserting on a selector that matched nothing, or comparing
   a count to itself.
+
+## Suites carried over on a re-review
+
+When a pull request is evaluated again, a suite whose inputs haven't changed
+since it last passed on that PR isn't run again: its result carries over, and
+the recap names the run it came from (#1088). `suite_inputs.py` decides this.
+CI, `all.sh`, `stack.sh` and the run before a release don't use it.
+
+**The map,** `suite_inputs.json`, places every tracked file:
+
+- `full_run`: files every suite depends on. A change to one reruns everything.
+- `suites`: for each suite of `all.sh`, `files` (what it runs or reads), `also`
+  (files it reads that still need a place elsewhere in the map, such as a whole
+  folder it only lists) and `refs` (files it reads from another git ref).
+- `no_suite`: files no suite reads.
+
+A pattern is a path in which `*` matches within one folder, with `**/` at the
+start for any folder and `/**` at the end for everything below one.
+
+**The decision.** `plan` hashes each suite's files and compares them with the
+record in the PR's latest recap. A suite runs again when its hash changed, or it
+failed last time or in this evaluation's targeted stage. Every suite runs when a
+`full_run` file changed, a file isn't in the map, the suites, the mode, the tool
+or the map changed, git ignores a `.env*` or `docker-compose*.yml` file in the
+checkout, or anything is missing, invalid or unreadable. The tool and the map come
+from the main checkout. The PR's own map can add inputs to it and never remove one.
+
+**The record.** `record` writes one only when the log shows exactly the planned
+suites and the checkout is still the one planned. A full run with a failure
+leaves none, and with no record the next head gets a full run.
+
+**Adding a file or a suite.** `test_suite_inputs.py` fails until it is in the map.
+Add a file to every suite that runs, reads or exercises it. Use `no_suite` only
+when no suite does, and `full_run` when in doubt. A new suite gets an entry under
+`suites`, in the order of `all.sh`.
+
+**Limits:**
+
+- An `api/` change reruns every suite.
+- `IMPLEMENTATION.md` is an input of most suites, so a change that also updates
+  a copy embedded there reruns those suites.
+- The hashes don't cover the machine: Docker's version, the model copy or the
+  host's Ollama.
+- The test finds the files that a suite's scripts and tests name in their text.
+  It can't find a name put together while the test runs, or a file only the
+  running service reads: whoever adds such a check adds its files to the map.
+- When the reviewer added a test file to the checkout, the next head gets a full
+  run unless that file is in it.
 
 ## Bundled-model integrity
 
@@ -1446,14 +1606,30 @@ make no backend calls; like the other modules, the file runs standalone with
 ## Q&A page answer checks
 
 `browser/qa_page.js` (#511), registered in `06_ui.sh` through `ui_criteria.js`, stubs every
-API call the Q&A page makes and holds each query's answer until the check releases it. Eight
-cases: an answer, and a failure, for collection A released after the switch to B show nothing
+API call the Q&A page makes and holds each query's answer until the check releases it. Eleven
+cases for that: an answer, and a failure, for collection A released after the switch to B show nothing
 under B; an answer released after A→B→A is not shown; with a query on A and a newer one on B
 in flight, A's answer arriving last does not replace B's; a second Ctrl+Enter while a question
 is being answered sends no query; changing the collection clears an answer (with its citations
-and latency) and an error already shown; and after the switch Ask is enabled at once and asks
-B. All eight fail on the code before #511. Like the other modules, it runs on its own against
-a UI with no backend:
+and latency) and an error already shown; after the switch Ask is enabled at once and asks B;
+an answer, and a failure, for A that arrive while B's query is in flight show nothing and leave
+B awaited; and changing the collection keeps the question and the citations toggle. All but the
+last fail on the code before #511.
+
+One more checks that the exact text for references (#1107) is shown as written, with its line
+breaks and without reading it as Markdown or HTML, and that a reply no model wrote shows no latency
+and no sources.
+
+Three more cases cover an account that can use no collection (#1128): an empty list shows "No
+collections yet: import documents, or ask an AI Engineer for access.", not as an error; the
+message is not shown while the list is loading or once it has collections; and a failed list
+shows only its alert, until a **Retry** that loads an empty list shows the message instead.
+
+One more checks that an answer loads no image (#1158): with two images at another site in the
+answer, the browser sends that site no request, and the page shows the image's description and
+the rest of the answer. It fails on the code before #1158.
+
+Like the other modules, it runs on its own against a UI with no backend:
 
 ```bash
 RAG_UI_BASE=http://127.0.0.1:3000 RAG_CHROMIUM_PATH=/path/to/chromium node scripts/verify/browser/qa_page.js
@@ -1810,8 +1986,10 @@ mode's scores for the same chunks (within 1e-3). Its collections are deleted at 
 `n/a` for a `null` score.
 
 Retrieval deferred cases also cover superseded success/error notices, notice timer
-ownership, both orders of an acknowledged success and newer failure, and a
-three-save race that must not republish the same result over new edits.
+ownership, both orders of an acknowledged success and newer failure, a
+three-save race that must not republish the same result over new edits, and a
+failure after a published save, which keeps the failed draft while queries use
+the saved settings.
 
 ### Optional telemetry foundation (#282)
 

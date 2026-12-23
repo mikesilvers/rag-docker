@@ -30,6 +30,7 @@ from pydantic import ValidationError
 from config import settings
 from models.schemas import SEARCH_EF_MAX, SEARCH_EF_MIN
 from services import age_stream
+from services import answer_config
 from services import goldstandard
 from services import ingest_config
 # One copy of the cap text, shared with the ZIP caps (#599).
@@ -42,7 +43,14 @@ from services import weaviate_client as wc
 
 _log = logging.getLogger(__name__)
 
-PACKAGE_FORMAT = 1
+# The highest format this version reads. A package is written as 1 unless a chunk
+# has a source_url, source_date, page, start_seconds or end_seconds (#1108), so a
+# version from before them can import it.
+PACKAGE_FORMAT = 2
+# The chunks' added dates by source_file (#1108). A file of their own, which a
+# version from before them ignores, so they don't change the format.
+ADDED_DATES = "added_dates.json"
+ADDED_DATES_MAX_BYTES = 16 * 1024 * 1024
 _TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "templates"
 
 # Files generated *from* the manifest, so they cannot appear in its `files` map:
@@ -252,9 +260,12 @@ def read_chunks(collection: str, documents: dict | None = None,
         if isinstance(vector, dict):
             vector = vector.get("default") or next(iter(vector.values()), None)
 
-        props = dict(obj.properties or {})
+        # Every chunk has the eight standard properties; a citation property only
+        # when it is known (#1108).
+        props = {name: value for name, value in (obj.properties or {}).items()
+                 if value is not None or name not in wc.CITATION_FIELDS}
         # source_sha256 is a sibling field, not a stored property: spec §4.5
-        # keeps the eight chunk properties unchanged. Resolve it from retention.
+        # keeps the chunk properties unchanged. Resolve it from retention.
         # A part `<name> (part N)` links to its original `<name>` (#621).
         source_file = props.get("source_file")
         listed = parts.resolve(source_file, by_filename) if isinstance(source_file, str) else None
@@ -414,6 +425,19 @@ def _ingest_config(collection: str) -> dict | None:
                      "then export again.") from cause
 
 
+def _answer_config(collection: str) -> dict | None:
+    """The collection's answer settings (#1106), or None when it has none saved.
+
+    Runs before any chunk is read, like the others. Settings that can't be used
+    fail the export: a package without them would answer without its rules.
+    """
+    try:
+        return answer_config.load(collection)
+    except answer_config.InvalidAnswerSettings as exc:
+        raise ValueError(f"Saved answer settings for '{collection}' are invalid: {exc.problems}. "
+                         "Save this collection's answer settings again, then export again.") from None
+
+
 def _goldstandard_sessions(collection: str) -> list[dict]:
     # Preserve export's detached on-disk snapshots. The cache contains live
     # generation/edit objects, which must not change during JSON serialization.
@@ -541,6 +565,7 @@ def build(
         # Settings first: a bad config fails before any chunk is streamed.
         retrieval_cfg, is_default = _export_retrieval_settings(collection, warnings)
         ingest_cfg = _ingest_config(collection)
+        answer_cfg = _answer_config(collection)
 
         collection_cfg = wc._collection_config_sync(collection)
         stored_model = collection_cfg.get("embedding_model")
@@ -575,15 +600,24 @@ def build(
         dimensions: int | None = None
         first_props: dict | None = None
         unresolved = 0
+        package_format = 1
+        added_dates: dict[str, str | None] = {}
+        differing: set[str] = set()
 
         def write_chunks(path: Path) -> None:
-            nonlocal chunk_count, dimensions, first_props, unresolved
+            nonlocal chunk_count, dimensions, first_props, unresolved, package_format
             with path.open("w", encoding="utf-8") as fh:
                 for record in read_chunks(collection, index["documents"], shipped):
                     if dimensions is None and record["vector"]:
                         dimensions = len(record["vector"])
                     if first_props is None:
                         first_props = record["properties"]
+                    added_at = record["properties"].pop("added_at", None)
+                    name = record["properties"].get("source_file")
+                    if isinstance(name, str) and added_dates.setdefault(name, added_at) != added_at:
+                        differing.add(name)
+                    if not record["properties"].keys().isdisjoint(wc.CITATION_FIELDS):
+                        package_format = 2
                     if record["source_sha256"] is None:
                         unresolved += 1
                     fh.write(json.dumps(record, sort_keys=True, default=_json_default))
@@ -596,12 +630,25 @@ def build(
         if progress:
             progress(chunk_count)
 
+        # 1b. the added date of each name whose chunks all have the same one
+        dates = {name: added_at for name, added_at in added_dates.items()
+                 if added_at is not None and name not in differing}
+        if differing:
+            warnings.append(f"{len(differing)} document name(s) have chunks with different added "
+                            "dates, or some without one; the package has no added date for them")
+        if dates and b.add_json(ADDED_DATES, dates).stat().st_size > ADDED_DATES_MAX_BYTES:
+            b.discard([ADDED_DATES])
+            warnings.append(f"the added dates are over {ADDED_DATES_MAX_BYTES:,} bytes; "
+                            "the package was built without them")
+
         # 2. collection.json
         b.add_json("collection.json", collection_cfg)
 
         # 3. configs, checked before the chunks were read
         if ingest_cfg is not None:
             b.add_json("ingest_config.json", ingest_cfg)
+        if answer_cfg is not None:
+            b.add_json("answer_config.json", answer_cfg)
 
         has_saved_retrieval = not is_default
         b.add_json("retrieval_config.json", retrieval_cfg)
@@ -678,7 +725,7 @@ def build(
             }
 
         manifest = {
-            "package_format": PACKAGE_FORMAT,
+            "package_format": package_format,
             "created_at": created_at,
             "produced_by": {
                 "platform": "rag-docker",

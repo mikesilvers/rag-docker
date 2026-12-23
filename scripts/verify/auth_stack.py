@@ -38,6 +38,7 @@ MATRIX = (
     ("GET", "/collections", None, "end_user"),
     ("POST", "/query", {}, "end_user"),
     ("GET", "/retrieval/config/" + X, None, "end_user"),
+    ("GET", "/answer/config/" + X, None, "developer"),
     ("POST", "/collections", {}, "developer"),
     ("POST", "/ingest/upload", {}, "developer"),
     ("GET", "/ingest/job/vfy-no-such-job", None, "developer"),
@@ -45,6 +46,7 @@ MATRIX = (
     ("GET", "/ingest/config/" + X, None, "developer"),
     ("POST", "/ingest/config", {}, "developer"),
     ("POST", "/retrieval/config", {}, "developer"),
+    ("POST", "/answer/config", {}, "developer"),
     ("POST", "/goldstandard/generate", {}, "developer"),
     ("GET", "/goldstandard/session/gs_vfynosuch", None, "developer"),
     ("GET", "/goldstandard/sessions", None, "developer"),
@@ -68,6 +70,10 @@ MATRIX = (
     # Per-collection access (#606): a 404 for no such collection, a 422 for no value.
     ("GET", "/collections/" + X + "/access", None, "engineer"),
     ("PUT", "/collections/" + X + "/access", {}, "engineer"),
+    # Anonymous questions (#1109): which collection is open to them. An allowed
+    # PUT is a 422 for an unknown field; nothing is opened or closed.
+    ("GET", "/anonymous-qa/settings", None, "engineer"),
+    ("PUT", "/anonymous-qa/settings", {"vfy_unknown": 1}, "engineer"),
     ("POST", "/tune/rechunk", {}, "engineer"),
     ("POST", "/tune/reembed", {}, "engineer"),
     ("POST", "/tune/reindex", {}, "engineer"),
@@ -110,9 +116,9 @@ MATRIX = (
 )
 # Routes an API key can't use whatever its role (S5 of PR 3): every account,
 # principal and key route, logout and the password change; the audit log (#29);
-# and groups (#784).
+# groups (#784); and the anonymous Q&A setting (#1109).
 KEY_REFUSED = ("/auth/users", "/auth/service-principals", "/auth/logout", "/auth/password", "/audit", "/auth/mfa",
-               "/auth/groups")
+               "/auth/groups", "/anonymous-qa/settings")
 # And per-collection access (#606), by its path's end.
 KEY_REFUSED_SUFFIX = "/access"
 SESSION_ROUTES = (("GET", "/auth/me", None), ("POST", "/auth/logout", None), ("POST", "/auth/password", {}))
@@ -582,6 +588,45 @@ def check_login_body_limit(operator_ok):
     status, raw, _ = code("POST", "/auth/login", {"username": name, "password": "y" * 1024})
     expect(status == 401 and error_code(raw) == "LOGIN_FAILED",
            "a login at the field limits answered {} {}".format(status, error_code(raw)))
+
+
+def check_anonymous_qa_off(operator_ok):
+    """#1109 on the stack as it starts by default, without
+    docker-compose.anonymous-qa.yml: the question route is public, so it answers
+    without a session, but 404 NOT_FOUND, and nothing can be opened. nginx gives
+    it its own 64k body limit, refused with nginx's own 413 before the API."""
+    question = "vfy anonymous question " + secrets.token_hex(3)
+    for headers in ({}, {"Origin": auth_setup.origin()}):
+        status, raw, _ = code("POST", "/anonymous-qa/query", {"question": question}, headers=headers)
+        try:
+            message = json.loads(raw)["error"]["message"]
+        except (ValueError, KeyError, TypeError):
+            message = None
+        expect(status == 404 and error_code(raw) == "NOT_FOUND"
+               and message == "Anonymous questions aren't available here.",
+               "a question without a session ({}) answered {} {!r}".format(headers or "no Origin", status, raw[:200]))
+    status, raw, headers = code("POST", "/anonymous-qa/query", {"question": "x" * 70000}, headers={})
+    expect(status == 413 and error_code(raw) is None
+           and not headers.get("Content-Type", "").startswith("application/json"),
+           "a 70k question body answered {} {} (not nginx's 413)".format(status, error_code(raw)))
+    status, raw, _ = code("POST", "/anonymous-qa/query", {"question": "y" * 60000}, headers={})
+    expect(status == 404 and error_code(raw) == "NOT_FOUND",
+           "a 60k question body answered {} {}: it should reach the API".format(status, error_code(raw)))
+    admin = role_token("engineer")
+    try:
+        status, raw, _ = code("GET", "/anonymous-qa/settings", token=admin)
+        found = json.loads(raw) if status == 200 else {}
+        expect((found.get("enabled"), found.get("collection"), found.get("state")) == (False, None, "closed"),
+               "GET /anonymous-qa/settings answered {} {!r}".format(status, raw[:300]))
+        expect(found.get("limits") == {"per_address_per_minute": 5, "per_minute": 20, "per_day": 500,
+                                       "max_running": 2, "max_question_chars": 1000},
+               "the default limits are {}".format(found.get("limits")))
+        status, raw, _ = code("PUT", "/anonymous-qa/settings", {"collection": X, "confirm_public": True},
+                              token=admin)
+        expect(status == 409 and error_code(raw) == "ANONYMOUS_QA_OFF",
+               "opening a collection with the feature off answered {} {}".format(status, error_code(raw)))
+    finally:
+        request("POST", "/auth/logout", token=admin)
 
 
 def check_throttle(operator_ok):

@@ -26,7 +26,7 @@ sys.path.insert(0, os.environ.get('RAG_TEST_API_DIR') or str(ROOT / 'api'))
 
 import config  # noqa: E402
 from models import schemas  # noqa: E402
-from services import chunker, ingest_pipeline  # noqa: E402
+from services import chunker, ingest_pipeline, origins, subtitles  # noqa: E402
 
 RULES = ROOT / 'ui/public/corpus-preparation-rules.md'
 MIB = 1024 * 1024
@@ -133,6 +133,8 @@ def expected():
         f'{ingest_pipeline.MAX_JSONL_LINES:,} lines': [ingest_pipeline.MAX_JSONL_LINES],
         f'{ingest_pipeline.MAX_JSONL_LINE_BYTES:,} bytes': [ingest_pipeline.MAX_JSONL_LINE_BYTES],
         f'{ingest_pipeline.MAX_JSON_INPUT_BYTES:,} bytes': [ingest_pipeline.MAX_JSON_INPUT_BYTES],
+        f'{subtitles.MAX_SUBTITLE_BYTES:,} bytes': [subtitles.MAX_SUBTITLE_BYTES],
+        f'{origins.MAX_METADATA_BYTES:,} bytes': [origins.MAX_METADATA_BYTES],
         f'{chunker.MAX_SEMANTIC_SENTENCES:,} sentences': [chunker.MAX_SEMANTIC_SENTENCES],
         f'{chunker.MAX_CHUNK_CHARACTERS:,} characters': [chunker.MAX_CHUNK_CHARACTERS],
         f'{size_min:,} to {size_max:,}': [size_min, size_max],
@@ -174,6 +176,7 @@ def byte_limits():
         ('`.json`', f'{ingest_pipeline.MAX_JSON_INPUT_BYTES:,} bytes'),
         ('JSON Lines line', f'{ingest_pipeline.MAX_JSONL_LINE_BYTES:,} bytes'),
         ('`.jsonl.gz`', f'{ingest_pipeline.MAX_GZIP_DECOMPRESSED_BYTES // GIB} GiB'),
+        ('subtitle file', f'{subtitles.MAX_SUBTITLE_BYTES:,} bytes'),
     ]
 
 
@@ -245,12 +248,15 @@ class CorpusRulesTests(unittest.TestCase):
                 self.assertEqual(compose.get(name), zip_default(name))
         # The upload limit (/api/) is the UI's. The login location has its own
         # 16k limit (#663, also asserted in test_lan_mode.py), and so does the
-        # login's code step (#607); no other location sets one.
+        # login's code step (#607), and the anonymous question (#1109, 64k); no
+        # other location sets one.
         limits = proxy_body_limits()
-        self.assertEqual(set(limits), {'/api/', '= /api/auth/login', '= /api/auth/login/mfa'}, limits)
+        self.assertEqual(set(limits), {'/api/', '= /api/auth/login', '= /api/auth/login/mfa',
+                                       '= /api/anonymous-qa/query'}, limits)
         self.assertEqual(proxy_upload_mb(), client_upload_mb(), limits)
         self.assertEqual(limits['= /api/auth/login'], '16k', limits)
         self.assertEqual(limits['= /api/auth/login/mfa'], '16k', limits)
+        self.assertEqual(limits['= /api/anonymous-qa/query'], '64k', limits)
 
 
 def language_count(text, size, overlap):

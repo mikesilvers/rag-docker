@@ -29,6 +29,20 @@ def collection_not_found(name: str) -> JSONResponse:
     return api_error(404, "COLLECTION_NOT_FOUND", f"Collection '{name}' not found.")
 
 
+def answer_settings_invalid(name: str, outcome: str) -> JSONResponse:
+    """A collection's saved answer settings can't be used (#1106). Answering without
+    them would drop the rules its owner set, so the request is refused."""
+    return api_error(409, "ANSWER_SETTINGS_INVALID",
+                     f"The saved answer settings of '{name}' can't be used. {outcome}. "
+                     "Saving this collection's answer settings again repairs them.",
+                     detail={"collection": name})
+
+
+def reference_source_invalid(name: str, message: str) -> JSONResponse:
+    """The reference source a collection names, or is to name, can't be used (#1107)."""
+    return api_error(409, "REFERENCE_SOURCE_INVALID", message, detail={"collection": name})
+
+
 async def usable_collection(request, name: str, outcome: str) -> JSONResponse | None:
     """For the settings routes (#606): None when the caller may use the
     collection and it exists; otherwise the answer to send, the same 404 for a

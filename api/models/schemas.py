@@ -1,4 +1,5 @@
 from __future__ import annotations
+import unicodedata
 from typing import Any, Optional, Annotated, Literal
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, BeforeValidator, ValidationError, field_validator, model_validator, SecretStr, StrictInt
 
@@ -34,8 +35,13 @@ SearchEf = Annotated[int, BeforeValidator(_numeric), Field(ge=SEARCH_EF_MIN, le=
 OVERLAP_RULE = "chunk_overlap must be smaller than chunk_size for overlap/language"
 # A collection name as a caller sends it, replaced by the name Weaviate stores
 # (first character upper-cased), so every file, registry entry, session, metric
-# and guard is keyed by one spelling (#372).
-CollectionName = Annotated[str, AfterValidator(canonical)]
+# and guard is keyed by one spelling (#372). At most COLLECTION_NAME_MAX
+# characters, checked before that: Weaviate's longest class name
+# (ClassNameMaxLength in its entities/schema/validation.go), so a longer one
+# can't be a collection and is refused, 422 INVALID_PARAMETER, before it reaches
+# access.chain, whose work grows with the name's length (#1197).
+COLLECTION_NAME_MAX = 255
+CollectionName = Annotated[str, Field(max_length=COLLECTION_NAME_MAX), AfterValidator(canonical)]
 
 
 # ── Collections ──────────────────────────────────────────────────────────────
@@ -228,6 +234,82 @@ class RetrievalConfigResponse(BaseModel):
     is_default: bool
 
 
+# ── Answer settings (#1106) ───────────────────────────────────────────────────
+
+ANSWER_TOPICS_MAX = 10
+ANSWER_TOPIC_MAX = 100
+
+
+def _answer_text(value):
+    """Cleaned before its length is checked: one kind of line end, no control
+    characters, no lone surrogates (they can't be sent to the model), trimmed.
+    A value that isn't text goes on to the type check, which refuses it. No
+    message repeats the text."""
+    if not isinstance(value, str):
+        return value
+    value = value.replace("\r\n", "\n").replace("\r", "\n")
+    for char in value:
+        category = unicodedata.category(char)
+        if category == "Cs" or (category == "Cc" and char not in "\n\t"):
+            raise ValueError("must not hold control characters or lone surrogates")
+    return value.strip()
+
+
+def _optional_answer_text(value):
+    """Empty text turns the setting off, like null."""
+    value = _answer_text(value)
+    return None if value == "" else value
+
+
+def _answer_topic(value):
+    value = _answer_text(value)
+    if isinstance(value, str) and ("\n" in value or "\t" in value):
+        raise ValueError("must be one line, without tabs")
+    return value
+
+
+AnswerRules = Annotated[Optional[Annotated[str, Field(max_length=2000)]], BeforeValidator(_optional_answer_text)]
+AnswerText = Annotated[Optional[Annotated[str, Field(max_length=500)]], BeforeValidator(_optional_answer_text)]
+AnswerTopic = Annotated[str, BeforeValidator(_answer_topic), Field(min_length=1, max_length=ANSWER_TOPIC_MAX)]
+# The file <name>.json in the references folder (#1107). Whether it is there and
+# usable is checked when it is saved and used, not here: a package can name one.
+ReferenceSourceName = Annotated[
+    Optional[Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")]], BeforeValidator(_optional_answer_text)]
+AnswerTemperature = Annotated[float, BeforeValidator(_numeric), Field(ge=0, le=0.2, allow_inf_nan=False)]
+
+
+class SaveAnswerConfigBody(BaseModel):
+    """How one collection's questions are answered. Every setting is optional;
+    a save replaces the whole set, so one left out is off."""
+    # An error about these settings never repeats their text.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    collection: CollectionName
+    rules: AnswerRules = None
+    scope: AnswerText = None
+    out_of_scope_reply: AnswerText = None
+    no_answer_reply: AnswerText = None
+    handoff_topics: Annotated[list[AnswerTopic], Field(max_length=ANSWER_TOPICS_MAX)] = []
+    handoff_reply: AnswerText = None
+    temperature: Optional[AnswerTemperature] = None
+    reference_source: ReferenceSourceName = None
+
+    @model_validator(mode="after")
+    def _settings_that_work_together(self):
+        # Each of these alone would be saved and then do nothing.
+        if self.out_of_scope_reply is not None and self.scope is None:
+            raise ValueError("out_of_scope_reply needs scope")
+        if self.handoff_topics and self.handoff_reply is None:
+            raise ValueError("handoff_topics needs handoff_reply")
+        if self.handoff_reply is not None and not self.handoff_topics:
+            raise ValueError("handoff_reply needs handoff_topics")
+        return self
+
+
+class AnswerConfigResponse(SaveAnswerConfigBody):
+    is_default: bool
+
+
 class HelpResponse(BaseModel):
     topic: str
     markdown: str
@@ -313,12 +395,12 @@ class ExportJobStatusResponse(BaseModel):
     # it is still in ./exports (it is deleted by its own full download).
     key_filename: Optional[str] = None
     key_on_server: bool = False
-
     error_code: Optional[str] = None
     error_detail: Optional[dict] = None
     # When the package expires (UTC, #677): set for a completed export whose
     # package is still recorded, null once it is downloaded or swept.
     expires_at: Optional[str] = None
+
 
 class ImportRequest(BaseModel):
     filename: str
@@ -520,6 +602,14 @@ class Citation(BaseModel):
     chunk_index: int
     score: Optional[float]  # higher is better in every mode; null when missing (#376)
     excerpt: str
+    # Where the passage comes from (#1108); each is left out when it isn't known.
+    source_date: Optional[str] = None  # YYYY, YYYY-MM or YYYY-MM-DD
+    added_at: Optional[str] = None  # the document's latest upload, UTC; only without a source_date
+    page: Optional[int] = None  # a PDF's, from 1
+    start_seconds: Optional[float] = None  # a subtitle file's times
+    end_seconds: Optional[float] = None
+    link: Optional[str] = None  # the document's URL, at the page or time where the site allows it
+    transcript: Optional[bool] = None  # true when the passage is from a subtitle file
 
 
 class QueryResponse(BaseModel):
@@ -528,6 +618,51 @@ class QueryResponse(BaseModel):
     retrieval_latency_ms: int
     llm_latency_ms: int
     chunks_retrieved: int
+    # The start of `answer` that code wrote from the collection's reference
+    # source (#1107), to show as it is. None when no reference was asked for.
+    reference_text: Optional[str] = None
+
+
+# ── Anonymous questions (#1109) ───────────────────────────────────────────────
+
+class AnonymousQaSettingsRequest(BaseModel):
+    """The one collection open to anonymous questions; null closes it."""
+    model_config = ConfigDict(extra="forbid")
+    collection: Optional[CollectionName] = None
+    show_sources: bool = False
+    confirm_public: bool = False
+
+
+class AnonymousQaSettingsResponse(BaseModel):
+    enabled: bool
+    collection: Optional[str]
+    show_sources: bool
+    state: Literal["closed", "open", "unavailable"]
+    limits: dict[str, int]
+    today: dict[str, Any]
+
+
+class AnonymousQuestion(BaseModel):
+    """A question without an account: no collection, mode or format to choose."""
+    model_config = ConfigDict(extra="forbid")
+    question: str
+
+
+class AnonymousCitation(BaseModel):
+    """A source shown to a visitor without an account: its file, place and
+    excerpt only. Where it comes from (#1108: dates, page, times, link,
+    transcript) stays out (maintainer decision, 2026-12-22)."""
+    model_config = ConfigDict(extra="ignore")
+    source_file: str
+    chunk_index: int
+    score: Optional[float]
+    excerpt: str
+
+
+class AnonymousAnswer(BaseModel):
+    answer: str
+    reference_text: Optional[str] = None
+    citations: Optional[list[AnonymousCitation]] = None
 
 
 # ── Gold Standard ─────────────────────────────────────────────────────────────

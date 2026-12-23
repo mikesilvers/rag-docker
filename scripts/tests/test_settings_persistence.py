@@ -357,7 +357,7 @@ class SettingsPersistenceTests(unittest.TestCase):
 
     def test_startup_removes_interrupted_settings_saves(self):
         # #488: a real lifespan run, in a child process with the backend sweeps
-        # mocked, removes leftovers in both settings folders and keeps the saves.
+        # mocked, removes leftovers in every settings folder and keeps the saves.
         script = """
 import asyncio, sys
 from unittest.mock import AsyncMock, patch
@@ -377,7 +377,7 @@ asyncio.run(run())
         with tempfile.TemporaryDirectory() as directory:
             uploads = Path(directory) / 'uploads'
             saved, leftovers = [], []
-            for name in ('ingest_configs', 'retrieval_configs'):
+            for name in ('ingest_configs', 'retrieval_configs', 'answer_configs'):
                 folder = uploads / name
                 folder.mkdir(parents=True)
                 (folder / 'Kept.json').write_text('{"collection": "Kept"}')
@@ -392,11 +392,11 @@ asyncio.run(run())
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('SERVING', result.stdout, result.stderr)
             self.assertEqual([p for p in leftovers if p.exists()], [], result.stderr)
-            self.assertEqual([p.read_text() for p in saved], ['{"collection": "Kept"}'] * 2)
+            self.assertEqual([p.read_text() for p in saved], ['{"collection": "Kept"}'] * 3)
 
     def test_a_failed_settings_sweep_is_logged_and_startup_carries_on(self):
         # Reviewer-added (#488): each folder's sweep failing is logged alone; the
-        # other folder's sweep, the later sweeps and startup carry on.
+        # other folders' sweeps, the later sweeps and startup carry on.
         script = """
 import asyncio, logging, sys
 from unittest.mock import AsyncMock, patch
@@ -405,8 +405,9 @@ sys.path.insert(0, sys.argv[1])
 failing = sys.argv[2]
 from main import app, lifespan
 from services import importer, packager, weaviate_client as wc
-from services import ingest_config, retrieval_config
-module = {'ingest_configs': ingest_config, 'retrieval_configs': retrieval_config}[failing]
+from services import answer_config, ingest_config, retrieval_config
+module = {'ingest_configs': ingest_config, 'retrieval_configs': retrieval_config,
+          'answer_configs': answer_config}[failing]
 staging = AsyncMock(return_value=[])
 async def run():
     with patch.object(module, 'remove_interrupted_saves',
@@ -422,13 +423,14 @@ async def run():
 asyncio.run(run())
 """
         messages = {'ingest_configs': 'Startup sweep of interrupted ingest settings writes failed',
-                    'retrieval_configs': 'Startup sweep of interrupted retrieval settings writes failed'}
-        for failing, other in (('ingest_configs', 'retrieval_configs'),
-                               ('retrieval_configs', 'ingest_configs')):
+                    'retrieval_configs': 'Startup sweep of interrupted retrieval settings writes failed',
+                    'answer_configs': 'Startup sweep of interrupted answer settings writes failed'}
+        for failing in messages:
+            others = [name for name in messages if name != failing]
             with self.subTest(failing=failing), tempfile.TemporaryDirectory() as directory:
                 uploads = Path(directory) / 'uploads'
                 leftovers = {}
-                for name in (failing, other):
+                for name in messages:
                     folder = uploads / name
                     folder.mkdir(parents=True)
                     leftovers[name] = folder / '.Kept.json.k1x9_q2z.tmp'
@@ -443,10 +445,11 @@ asyncio.run(run())
                 self.assertIn('SERVING', result.stdout, result.stderr)
                 self.assertIn('LATER SWEEPS RAN', result.stdout, result.stderr)
                 self.assertIn(messages[failing], result.stderr)
-                self.assertNotIn(messages[other], result.stderr)
+                for other in others:
+                    self.assertNotIn(messages[other], result.stderr)
+                    self.assertFalse(leftovers[other].exists(), result.stderr)
                 self.assertIn('injected settings sweep fault', result.stderr)
                 self.assertTrue(leftovers[failing].exists(), result.stderr)
-                self.assertFalse(leftovers[other].exists(), result.stderr)
 
 
 if __name__ == '__main__':

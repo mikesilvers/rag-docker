@@ -514,7 +514,7 @@ class PolicyTests(unittest.TestCase):
         counts = {}
         for access in policy.ACCESS.values():
             counts[access] = counts.get(access, 0) + 1
-        self.assertEqual(counts, {"public": 4, "session": 3, "mfa": 5, "end_user": 3, "developer": 37, "engineer": 35})
+        self.assertEqual(counts, {"public": 5, "session": 3, "mfa": 5, "end_user": 3, "developer": 39, "engineer": 37})
         self.assertEqual(policy.ACCESS[("GET", "/health")], "public")
         self.assertEqual(policy.ACCESS[("GET", "/health/details")], "developer")   # #750
         self.assertEqual(policy.ACCESS[("DELETE", "/collections/{name}")], "engineer")
@@ -568,7 +568,7 @@ class PolicyTests(unittest.TestCase):
                  if path.startswith(("/auth/users", "/auth/service-principals", "/auth/mfa", "/auth/groups"))}
         self.assertTrue({"/auth/groups", "/auth/groups/{name}/members"} <= admin)
         self.assertEqual(policy.HUMAN_ONLY, admin | {"/auth/logout", "/auth/password", "/audit", "/audit.csv",
-                                                     "/collections/{name}/access"})
+                                                     "/collections/{name}/access", "/anonymous-qa/settings"})
         self.assertNotIn("/auth/me", policy.HUMAN_ONLY)
 
     def test_each_template_resolves_to_itself(self):

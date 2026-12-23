@@ -72,7 +72,7 @@ class AdmissionTests(unittest.TestCase):
         self.assertFalse(hasattr(response, "status_code"), getattr(response, "body", b""))
         job = ingest_pipeline.get_job(response.job_id)
         self.addCleanup(ingest_pipeline._jobs.pop, response.job_id, None)
-        paths, labels, names = started["args"][1], started["args"][-2], started["args"][-1]
+        paths, (labels, names) = started["args"][1], started["args"][-3:-1]
         queued = [(names[p], labels[p], p.read_text()) for p in paths]
         return job, queued, paths
 
@@ -301,7 +301,7 @@ class WorkerTests(unittest.TestCase):
             backend.calls.append(("mark", reason))
             return 1
 
-        def default_store(collection, name, data, media_type=None, *, replace=False):
+        def default_store(collection, name, data, media_type=None, *, replace=False, origin=None):
             self.stored.append((name, data, replace))
 
         with patch.object(wc, "_source_has_chunks_sync", side_effect=backend.has), \

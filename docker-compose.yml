@@ -168,6 +168,9 @@ services:
       # loaded with `python -m loader` and can't change them. Exactly true or
       # false; the overlay docker-compose.query-only.yml sets it true.
       RAG_QUERY_ONLY: "false"
+      # Anonymous questions to one collection (#1109). Exactly true or false;
+      # the overlay docker-compose.anonymous-qa.yml sets it true, with its limits.
+      RAG_ANONYMOUS_QA: "false"
       # The audit log (#29), in the ingest_uploads volume under audit/ and read
       # on the AI Engineer's Audit page. Whether a query's question text is
       # recorded: exactly true or false, off by default. audit.jsonl is rotated
