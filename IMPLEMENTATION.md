@@ -64942,7 +64942,8 @@ documentation improvements are all welcome.
 
 The maintainer merges pull requests. When the maintainer's own agents may merge a
 PR is in [CLAUDE.md](CLAUDE.md#merging-into-develop).
-Workflows on pull requests from forks run after the maintainer approves them.
+Workflows on pull requests from forks run after the maintainer approves them; for
+`joefeser`'s fork, the maintainer's coordinating session approves them.
 
 ## How releases are worked
 
