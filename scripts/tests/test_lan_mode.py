@@ -187,6 +187,28 @@ class MainImportTests(unittest.TestCase):
             "Settings refused: MAX_PREPARATION_BYTES: Input should be a valid integer, unable to parse string as an integer"])
         self.assertNotIn("vfy-secret-9c1d", result.stderr)
 
+    def import_in(self, env_text):
+        # `import config` from a folder whose .env holds env_text, as the verify
+        # suites import it from a checkout's root (#1203).
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / ".env").write_text(env_text)
+            full = {k: v for k, v in os.environ.items()
+                    if not k.upper().startswith("COMPOSE_") and k.upper() != "WEAVIATE_HOTS"}
+            full["PYTHONDONTWRITEBYTECODE"] = "1"
+            return subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import config",
+                                   API_DIR], cwd=folder, env=full, capture_output=True, text=True, timeout=300)
+
+    def test_composes_own_keys_in_env_are_left_to_compose(self):
+        # A second install's .env (README) sets Compose's own keys (#1203).
+        compose = "COMPOSE_PROJECT_NAME=rag-docker-second\nCOMPOSE_FILE=docker-compose.yml:docker-compose.lan.yml\n"
+        result = self.import_in(compose)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        # A mistyped API setting beside them is still refused, alone.
+        result = self.import_in(compose + "WEAVIATE_HOTS=weaviate\n")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr.splitlines(), ["Settings refused: WEAVIATE_HOTS: Extra inputs are not permitted"])
+
     def test_settings_itself_still_raises_validation_error(self):
         with self.assertRaises(ValidationError):
             config.Settings(rag_lan_mode="yes")
