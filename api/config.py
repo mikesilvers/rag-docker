@@ -54,6 +54,10 @@ class Settings(BaseSettings):
     # contained stack's results don't change.
     ollama_num_ctx: int = 2048
     ollama_keep_alive: str = "5m"
+    # Ollama's `think` option (#1214), sent with the LLM chat requests only
+    # when set: `true` or `false`. Empty sends nothing, so an Ollama that
+    # doesn't know the option (the bundled 0.3.14) gets the request it gets today.
+    ollama_think: str = ""
     # Two LLMs (#671): the build model prepares documents and writes gold
     # standard pairs; the answer model answers questions. Each is its own
     # setting when set and not empty, else LLM_MODEL, else DEFAULT_LLM_MODEL.
@@ -190,6 +194,14 @@ class Settings(BaseSettings):
         if not (re.fullmatch(r"-?[0-9]+", value)
                 or re.fullmatch(r"-?([0-9]+(\.[0-9]+)?(ms|s|m|h))+", value)):
             raise ValueError("OLLAMA_KEEP_ALIVE must be a duration such as 5m, 1h30m, 300 or -1")
+        return value
+
+    @field_validator("ollama_think")
+    @classmethod
+    def _think(cls, value):
+        # Exact values, as for the true/false settings: a typo stops the API.
+        if value not in ("", "true", "false"):
+            raise ValueError("OLLAMA_THINK must be empty, true or false")
         return value
 
     @field_validator("audit_log_max_bytes")

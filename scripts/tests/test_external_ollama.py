@@ -1,8 +1,8 @@
 """External-Ollama mode (#673): SPECIFICATIONS.md §2.7, RAG_EXPORT_SPECIFICATIONS.md §6.3.
 
-The settings (RAG_EXTERNAL_OLLAMA, OLLAMA_NUM_CTX, OLLAMA_KEEP_ALIVE), the bodies
-of rag-docker's own Ollama requests in both modes (num_ctx on chat only,
-keep_alive everywhere) and the embedding endpoint (`/api/embed` only, #936),
+The settings (RAG_EXTERNAL_OLLAMA, OLLAMA_NUM_CTX, OLLAMA_KEEP_ALIVE, OLLAMA_THINK),
+the bodies of rag-docker's own Ollama requests in both modes (num_ctx on chat
+only, think on chat only when set, keep_alive everywhere) and the embedding endpoint (`/api/embed` only, #936),
 the tag-exact model check, the version and, in external
 mode, the memory report and what Ollama has loaded in /health/details, the
 start-up lines for missing models, import's check-only path and the refused
@@ -41,7 +41,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 import ollama_check
-from config import Settings, settings
+from config import Settings, refusal_lines, settings
 from main import app
 from auth import testing as auth_testing
 from services import importer, model_bundle, ollama_client, ollama_startup, system_info, telemetry
@@ -130,7 +130,7 @@ class SettingsTests(unittest.TestCase):
         self.env = patch.dict(os.environ, {}, clear=False)
         self.env.start()
         self.addCleanup(self.env.stop)
-        for key in ("RAG_EXTERNAL_OLLAMA", "OLLAMA_NUM_CTX", "OLLAMA_KEEP_ALIVE"):
+        for key in ("RAG_EXTERNAL_OLLAMA", "OLLAMA_NUM_CTX", "OLLAMA_KEEP_ALIVE", "OLLAMA_THINK"):
             os.environ.pop(key, None)
 
     def test_defaults(self):
@@ -138,6 +138,7 @@ class SettingsTests(unittest.TestCase):
         self.assertIs(s.rag_external_ollama, False)
         self.assertEqual(s.ollama_num_ctx, 2048)
         self.assertEqual(s.ollama_keep_alive, "5m")
+        self.assertEqual(s.ollama_think, "")
 
     def test_external_is_exactly_true_or_false(self):
         for value, want in (("true", True), ("false", False)):
@@ -173,6 +174,21 @@ class SettingsTests(unittest.TestCase):
                     Settings(_env_file=None)
                 self.assertIn("OLLAMA_KEEP_ALIVE must be a duration", str(caught.exception))
 
+    def test_think_is_empty_true_or_false(self):
+        # #1214: exact values, so a typo stops the API instead of meaning something.
+        for value in ("", "true", "false"):
+            with self.subTest(value=value):
+                os.environ["OLLAMA_THINK"] = value
+                self.assertEqual(Settings(_env_file=None).ollama_think, value)
+        for value in ("yes", "True", "1", "off", " false"):
+            with self.subTest(value=value):
+                os.environ["OLLAMA_THINK"] = value
+                with self.assertRaises(ValidationError) as caught:
+                    Settings(_env_file=None)
+                self.assertIn("OLLAMA_THINK must be empty, true or false", str(caught.exception))
+                self.assertEqual(refusal_lines(caught.exception),
+                                 ["Settings refused: OLLAMA_THINK must be empty, true or false"])
+
 
 class RequestBodyTests(unittest.TestCase):
     """S3: the same bodies in both modes; num_ctx on chat only."""
@@ -190,6 +206,27 @@ class RequestBodyTests(unittest.TestCase):
                     self.assertEqual(body["options"], {"num_ctx": 4096})
                     self.assertEqual(body["keep_alive"], "10m")
                     self.assertIs(body["stream"], False)
+
+    def test_think_is_sent_only_when_set(self):
+        # #1214: empty sends no think key, so the body is what it was; true or
+        # false is sent as a JSON boolean. Never on an embedding request.
+        for on in (False, True):
+            for value, sent in (("", None), ("true", True), ("false", False)):
+                with self.subTest(external=on, value=value), external(on), \
+                        patch.object(settings, "ollama_think", value), FakeOllama().serving() as fake:
+                    asyncio.run(ollama_client.chat("system", "user"))
+                    asyncio.run(ollama_client.build_chat("system", "user"))
+                    asyncio.run(ollama_client.embed("a question"))
+                    bodies = fake.bodies("/api/chat")
+                    self.assertEqual(len(bodies), 2)
+                    for body in bodies:
+                        if sent is None:
+                            self.assertEqual(set(body), {"model", "messages", "stream", "options", "keep_alive"})
+                        else:
+                            self.assertIs(type(body["think"]), bool)
+                            self.assertIs(body["think"], sent)
+                    [embedding] = fake.bodies("/api/embed")
+                    self.assertNotIn("think", embedding)
 
     def test_keep_alive_in_seconds_is_sent_as_a_number(self):
         # Ollama reads a keep_alive string as a Go duration, which needs a unit:

@@ -484,10 +484,11 @@ creates, copies, deletes or unloads a model in it and never changes its server-w
 
 **Per-request options, in both modes.** Every `/api/chat` request carries `"options": {"num_ctx": OLLAMA_NUM_CTX}`
 (default 2048) and `"keep_alive": OLLAMA_KEEP_ALIVE` (default `5m`), Ollama 0.3.14's defaults, so the contained
-stack's results don't change. Every embedding request carries `keep_alive` and no `num_ctx`: the embedding model
-keeps its own context (`nomic-embed-text` sets 8192), as Weaviate's own calls do. Weaviate's text2vec-ollama
-embedding calls (ingest of records without a vector, `semantic` and `hybrid` questions) can't carry options; they use
-the Ollama server's settings in either mode.
+stack's results don't change. A chat request also carries `"think"` (`true` or `false`) only when `OLLAMA_THINK` is
+set (#1214); empty, the default, sends none. Every embedding request carries `keep_alive` and no `num_ctx` or
+`think`: the embedding model keeps its own context (`nomic-embed-text` sets 8192), as Weaviate's own calls do.
+Weaviate's text2vec-ollama embedding calls (ingest of records without a vector, `semantic` and `hybrid` questions)
+can't carry options; they use the Ollama server's settings in either mode.
 
 **Embedding endpoint (#936).** `embed()` calls `POST /api/embed` with `{"model", "input", "keep_alive"}` and returns the
 first of `embeddings` (`[]` when there is none, for an empty text): the endpoint and input Weaviate 1.40.2's
@@ -4547,6 +4548,7 @@ External Ollama mode (#673, §2.7) adds three API container settings:
 | `RAG_EXTERNAL_OLLAMA` | `false` | Exactly `true` or `false`; anything else fails API startup. `true` only through `docker-compose.external-ollama.yml` |
 | `OLLAMA_NUM_CTX` | `2048` | 256 to 1048576. Sent as `num_ctx` with the LLM chat requests, in both modes; never set on the server |
 | `OLLAMA_KEEP_ALIVE` | `5m` | A duration: whole seconds (`300`, `-1`), sent as a JSON number (Ollama reads a string as a duration that needs a unit), or `<number><unit>` parts with `ms`, `s`, `m` or `h` (`5m`, `1h30m`), sent as a string. Sent as `keep_alive` with every request, in both modes; never set on the server |
+| `OLLAMA_THINK` | empty | Empty, `true` or `false`; anything else fails API startup. When `true` or `false`, sent as `"think"` (a JSON boolean) with the LLM chat requests only, in both modes; empty sends no `think` key (#1214) |
 
 The hosted answer model (#1105, §2.8) adds four API container settings:
 
