@@ -36156,6 +36156,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `suite_inputs.json` | the map of what each suite reads (#1088): `full_run` (files every suite depends on), each suite's `files`, `also` and `refs`, and `no_suite` (files no suite reads) |
 | `suite_inputs.py` | host-side, standard library only: `plan` decides which suites a re-review runs and which carry over, and `record` writes the record for the recap; used by `rag-pr-review-tests`, not by `all.sh`. See "Suites carried over on a re-review" |
 | `../tests/test_suite_inputs.py` | host-only, needs a git checkout: each reason for a full run, each refusal to write a record, and the map covers every suite, every tracked file and what each suite's tests name; registered by suite 01 |
+| `../tests/test_check_review_loop.py` | host-only, needs git: `../check_review_loop.py` passes a real dev-doc review loop and refuses faked ones, each with its rule named (#1205); registered by suite 01 |
 | `../tests/test_ci_workflow.py` | host-only: the CI workflow's trigger, permissions, action pins, verify-project sequence, logs artifact, model cache, per-PR/push concurrency, the README badge and embedded copies (#24, #538), registered by infrastructure |
 | `../tests/test_prepush.py` | host-only: content-addressed API context cache, skipped/empty unittest rejection, and isolation/discovery guardrails (#506), registered by infrastructure |
 | `../tests/test_prepush_implementation.py` | host-only: exact `IMPLEMENTATION.md` copies of the pre-push gate, contributing guidance, infrastructure runner and workflow checks; registered by infrastructure and auto-discovered by the pre-push gate |
@@ -55512,6 +55513,9 @@ check "the verify suites run the test files #386 registered" $?
 # The map of what each suite reads, which lets a re-review skip suites (#1088).
 python3 "$REPO_ROOT/scripts/tests/test_suite_inputs.py"
 check "every tracked file and suite is in the suite inputs map, and a doubt gives a full run (#1088)" $?
+# The check of a fix agent's dev-doc review loops (#1205).
+python3 "$REPO_ROOT/scripts/tests/test_check_review_loop.py"
+check "the review loop check passes a real loop and refuses faked ones (#1205)" $?
 python3 "$REPO_ROOT/scripts/tests/test_dependency_floors.py"
 check "pinned dependencies are at or above their patched versions (#522)" $?
 python3 "$REPO_ROOT/scripts/tests/test_ui_dependencies.py"

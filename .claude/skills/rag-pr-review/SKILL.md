@@ -23,6 +23,8 @@ Every check, security included, runs at the PR's turn, against the batch's devel
 
 **One run is one batch.** Before the first PR, fix the batch's develop SHA: `git fetch -q origin develop && git rev-parse origin/develop`. Every PR of the run is evaluated against it, even when `develop` moves during the run, for example by merges of this batch's READY PRs. The PRs the run finds READY TO MERGE form a batch: they may merge one after another under merge check 3 in `CLAUDE.md`. A PR evaluated later, a new head or one that shares a file with an already-merged batch PR, is in the next run's batch (maintainer decision, 2026-12-03, #1035; "Batches" in `reference.md`).
 
+A fix agent's PR is evaluated only after the coordinating session's review loop check passed for its ticket (`scripts/check_review_loop.py`, "Checking a loop" in `rag-fix` reference.md); a PR whose check failed isn't evaluated.
+
 ## Procedure
 
 Run these steps for each PR. Process PRs one at a time through step 8, because testing and the build check need the single verify project ("The verify project" in `reference.md`) to themselves. No step ever builds, starts, stops or recreates the live `rag-docker` stack.
