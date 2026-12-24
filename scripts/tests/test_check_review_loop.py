@@ -15,6 +15,10 @@ commit times set per commit and run the check as a command on them:
 - the edges: a gap of exactly 60 s passes and 59 s fails, the gap runs from
   the review commit before it in any document, a last loop numbered with a
   hole, a document with no Review lines, and a review on two lines;
+- "no changes" after the sources counts as clean, "no changes elsewhere" doesn't;
+- restarts: reviews after a Restart line, labelled with the restart or not,
+  pass; a Restart line with no reviews after it, or a review naming the wrong
+  restart, fails; an impossible log time is a format failure;
 - the default ref is read after a fetch from origin;
 - usage errors and an unknown ref exit 2.
 
@@ -90,7 +94,8 @@ class WorkRepo:
         self.write(doc, '# %s %s\n\nBody line.\n\n## Review log\n\n' % (TICKET, doc))
         self.commit('%s: %s draft' % (TICKET, doc))
 
-    def review(self, doc, k, text, change=None, m=0, after=90, line_at=None, subject=None):
+    def review(self, doc, k, text, change=None, m=0, after=90, line_at=None, subject=None,
+               line_restart=True):
         """One review: optional body change, its log line, its own commit."""
         at = self.now + after
         if change:
@@ -99,7 +104,8 @@ class WorkRepo:
             self.file(doc).write_text(body)
         restart = ' after restart %d' % m if m else ''
         self.append(doc, '- Review %d%s (%s): %s' % (
-            k, restart, minute(line_at if line_at is not None else at), text))
+            k, restart if line_restart else '', minute(line_at if line_at is not None else at),
+            text))
         self.commit(subject or '%s: %s review %d%s' % (TICKET, doc, k, restart), after=after)
 
 
@@ -176,6 +182,64 @@ class CheckReviewLoopTests(unittest.TestCase):
         self.assertEqual(code, 0, out + err)
         self.assertIn('ok   specifications Review 3 after restart 1', out)
         self.assertIn('PASS %s: 12 reviews' % TICKET, out)
+
+    def test_no_changes_after_the_sources_is_clean(self):
+        sources_first = 're-read the issue, the analysis and S1-S4. No changes.'
+        for doc in DOCS:
+            self.repo.draft(doc)
+            self.repo.review(doc, 1, CHANGED, change='Body line, fixed.')
+            self.repo.review(doc, 2, 're-read the issue and the analysis; no changes')
+            self.repo.review(doc, 3, sources_first)
+        code, out, err = self.run_check(TICKET, '--clean', '2')
+        self.assertEqual(code, 0, out + err)
+
+    def test_no_changes_inside_other_text_is_not_clean(self):
+        real_loop(self.repo, DOCS[:2])
+        self.repo.draft('implementation-plan')
+        self.repo.review('implementation-plan', 1, CHANGED, change='Body line, fixed.')
+        self.repo.review('implementation-plan', 2, CLEAN)
+        self.repo.review('implementation-plan', 3, 're-read the issue. P2 fixed; no changes elsewhere.')
+        self.assert_fails('FAIL implementation-plan Review 3: rule 4 (change or pause): '
+                          'records changes')
+        self.assert_fails('FAIL implementation-plan loop: rule 5 (loop): the last loop does not '
+                          'end with 2 review(s) with no changes')
+
+    def restart(self, doc):
+        self.repo.append(doc, '- Restart (%s): scope changed by the maintainer; the count '
+                         'starts again at review 1.' % minute(self.repo.now + 30))
+        self.repo.commit('%s: %s restart 1' % (TICKET, doc), after=30)
+
+    def test_restart_without_its_label_on_the_line_passes(self):
+        real_loop(self.repo)
+        self.restart('specifications')
+        self.repo.review('specifications', 1, CHANGED, change='Body line, rescoped.', m=1,
+                         line_restart=False)
+        self.repo.review('specifications', 2, CLEAN, m=1, line_restart=False)
+        self.repo.review('specifications', 3, CLEAN, m=1, line_restart=False)
+        code, out, err = self.run_check(TICKET, '--clean', '2')
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('ok   specifications Review 3 after restart 1', out)
+
+    def test_restart_with_no_reviews_after_it(self):
+        real_loop(self.repo)
+        self.restart('specifications')
+        self.assert_fails('FAIL specifications loop: rule 5 (loop): no reviews after restart 1')
+
+    def test_review_naming_the_wrong_restart(self):
+        real_loop(self.repo)
+        self.repo.review('analysis', 4, CLEAN, m=1)
+        self.assert_fails('FAIL analysis Review 4 after restart 1: rule 5 (loop): names restart 1, '
+                          'but 0 Restart line(s) come before it')
+
+    def test_impossible_log_time_is_a_format_failure(self):
+        real_loop(self.repo)
+        self.repo.append('analysis', '- Review 4 (2026-13-01T10:00Z): ' + CLEAN)
+        self.repo.commit('%s: analysis review 4' % TICKET)
+        code, out, err = self.run_check(TICKET, '--clean', '2')
+        self.assertEqual(code, 1, out + err)
+        self.assertNotIn('Traceback', err)
+        self.assertIn('FAIL analysis Review 4: rule format (format): time 2026-13-01T10:00Z is '
+                      'not a valid UTC time', out)
 
     def test_several_reviews_in_one_commit(self):
         for doc in DOCS:

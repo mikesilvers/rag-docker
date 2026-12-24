@@ -43,6 +43,13 @@ REVIEW_RE = re.compile(
     r'\((\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?Z)\): (.*)$')
 KEY_RE = re.compile(r'^- Review (\d+)( after restart (\d+))? ')
 SOURCES_RE = re.compile(r're-read\s+\S', re.IGNORECASE)
+# "No changes" as a review's outcome: a clause of its own, at the start of the
+# text or after a sentence or clause break ("re-read X and Y. No changes."),
+# never "no changes elsewhere" or "with no changes" inside other text.
+CLEAN_RE = re.compile(
+    r'(?:^|[.;:]\s+|\(\s*|\u2014\s*)no changes'
+    r'(?:\s+(?:needed|made|required))?(?:\s+to\s+(?:this|the)\s+[\w-]+)?'
+    r'\s*(?:$|[.;,:()])', re.IGNORECASE)
 COMMIT_MARK = '\x00COMMIT '
 
 
@@ -55,13 +62,18 @@ def label(key):
     return 'Review %d after restart %d' % (k, m) if m else 'Review %d' % k
 
 
-def key_of(match):
-    return (int(match.group(3)) if match.group(3) else 0, int(match.group(1)))
+def key_of(match, restart=0):
+    """(restart, k): the line's own `after restart <m>`, else the restart it sits in."""
+    return (int(match.group(3)) if match.group(3) else restart, int(match.group(1)))
 
 
 def parse_time(text):
+    """The UTC time as an epoch, or None when it isn't a real time (2026-13-01)."""
     fmt = '%Y-%m-%dT%H:%M:%SZ' if text.count(':') == 2 else '%Y-%m-%dT%H:%MZ'
-    return calendar.timegm(time.strptime(text, fmt))
+    try:
+        return calendar.timegm(time.strptime(text, fmt))
+    except ValueError:
+        return None
 
 
 def utc(epoch):
@@ -90,6 +102,36 @@ class Commit:
         self.subject = subject
         self.added = []
         self.removed = []
+        self.added_keys = []    # (key, line) for each Review line it adds
+        self.removed_keys = []  # (key, line) for each Review line it removes
+
+
+def annotate(commits, current):
+    """Give each diff Review line its key.
+
+    A log line after a restart may read `Review <k> after restart <m>` or just
+    `Review <k>` below the `Restart` line. A line with no restart number takes
+    the key of the same line in the current document, or else the restart its
+    commit is in: the `Restart` lines added before it, in earlier commits and
+    earlier in the same commit.
+    """
+    window = 0
+    for commit in commits:
+        start = window
+        for line in commit.added:
+            if line.startswith('- Restart '):
+                window += 1
+                continue
+            match = KEY_RE.match(line)
+            if match:
+                commit.added_keys.append((current.get(line) or key_of(match, window), line))
+        for line in commit.removed:
+            if line.startswith('- Restart '):
+                window -= 1
+                continue
+            match = KEY_RE.match(line)
+            if match:
+                commit.removed_keys.append((current.get(line) or key_of(match, start), line))
 
 
 def read_commits(repo, ref, path):
@@ -116,7 +158,7 @@ class Review:
         self.key = key
         self.time = line_time
         self.text = text
-        self.clean = text.lower().startswith('no changes')
+        self.clean = bool(CLEAN_RE.search(text))
         self.own = None
         self.gap = None
 
@@ -137,6 +179,7 @@ def check(ticket, clean_needed, repo, ref):
 
     reviews = {}
     histories = {}
+    restarts = {}
     for doc, path in zip(DOCUMENTS, paths):
         reviews[doc] = []
         if repo.git('cat-file', '-e', '%s:%s' % (ref, path), check=False).returncode != 0:
@@ -145,20 +188,35 @@ def check(ticket, clean_needed, repo, ref):
         text = repo.git('show', '%s:%s' % (ref, path)).stdout
         commits = read_commits(repo, ref, path)
         histories[doc] = commits
+        current = {}
         seen = set()
+        restarts[doc] = 0
         for line in text.split('\n'):
+            if line.startswith('- Restart '):
+                restarts[doc] += 1
+                continue
             if not line.startswith('- Review '):
                 continue
             match = REVIEW_RE.match(line)
             if not match:
                 fail(doc, line[:40], 'format', 'not "- Review <k>[ after restart <m>] (<UTC>): <text>"')
                 continue
-            key = key_of(match)
+            key = key_of(match, restarts[doc])
             if key in seen:
                 fail(doc, label(key), 'format', 'the review appears on two lines')
                 continue
             seen.add(key)
-            reviews[doc].append(Review(doc, key, parse_time(match.group(4)), match.group(5)))
+            line_time = parse_time(match.group(4))
+            if line_time is None:
+                fail(doc, label(key), 'format', 'time %s is not a valid UTC time' % match.group(4))
+                continue
+            if key[0] != restarts[doc]:
+                fail(doc, label(key), '5', 'names restart %d, but %d Restart line(s) come before it'
+                     % (key[0], restarts[doc]))
+            current[line] = key
+            reviews[doc].append(Review(doc, key, line_time, match.group(5)))
+
+        annotate(commits, current)
 
         for review in reviews[doc]:
             check_review(ticket, doc, review, commits, fail)
@@ -189,8 +247,12 @@ def check(ticket, clean_needed, repo, ref):
         if not reviews[doc]:
             fail(doc, 'loop', '5', 'no Review lines')
             continue
-        last = max(r.key[0] for r in reviews[doc])
+        # The last loop is the one the last Restart line opened (none: the first).
+        last = restarts[doc]
         loop = [r for r in reviews[doc] if r.key[0] == last]
+        if not loop:
+            fail(doc, 'loop', '5', 'no reviews after restart %d' % last)
+            continue
         numbers = [r.key[1] for r in loop]
         if numbers != list(range(1, len(loop) + 1)):
             fail(doc, 'loop', '5', 'the last loop is numbered %s, not 1, 2, ...'
@@ -228,16 +290,11 @@ def check_review(ticket, doc, review, commits, fail):
     where = label(review.key)
     m, k = review.key
 
-    def keys(lines):
-        found = set()
-        for line in lines:
-            match = KEY_RE.match(line)
-            if match:
-                found.add(key_of(match))
-        return found
+    def keys(pairs):
+        return {key for key, _ in pairs}
 
     for commit in commits:
-        if review.key in keys(commit.added):
+        if review.key in keys(commit.added_keys):
             review.own = commit
             break
     if review.own is None:
@@ -248,16 +305,16 @@ def check_review(ticket, doc, review, commits, fail):
         subject_re = r'^%s: %s review %d%s(:.*)?$' % (re.escape(ticket), re.escape(doc), k, restart)
         if not re.match(subject_re, own.subject):
             fail(doc, where, '1', 'its commit %s has the subject "%s"' % (own.sha[:8], own.subject))
-        others = keys(own.added) - {review.key} - keys(own.removed)
+        others = keys(own.added_keys) - {review.key} - keys(own.removed_keys)
         if others:
             fail(doc, where, '1', 'its commit %s also adds %s' % (
                 own.sha[:8], ', '.join(label(o) for o in sorted(others))))
 
         versions = [review.time]
         for commit in commits:
-            for line in commit.added:
+            for key, line in commit.added_keys:
                 match = REVIEW_RE.match(line)
-                if match and key_of(match) == review.key:
+                if match and key == review.key and parse_time(match.group(4)) is not None:
                     versions.append(parse_time(match.group(4)))
         late = max(versions)
         if late > own.epoch:
