@@ -15,9 +15,10 @@ commit times set per commit and run the check as a command on them:
 - the edges: a gap of exactly 60 s passes and 59 s fails, the gap runs from
   the review commit before it in any document, a last loop numbered with a
   hole, a document with no Review lines, and a review on two lines;
-- "no changes" after the sources counts as clean, "no changes elsewhere" doesn't;
+- "no changes" after the sources, a dash or in brackets counts as clean,
+  "no changes elsewhere" and "with no changes to S2" don't;
 - restarts: reviews after a Restart line, labelled with the restart or not,
-  pass; a Restart line with no reviews after it, or a review naming the wrong
+  and an edit of a review line above a Restart line, pass; a Restart line with no reviews after it, or a review naming the wrong
   restart, fails; an impossible log time is a format failure;
 - the default ref is read after a fetch from origin;
 - usage errors and an unknown ref exit 2.
@@ -203,6 +204,51 @@ class CheckReviewLoopTests(unittest.TestCase):
                           'records changes')
         self.assert_fails('FAIL implementation-plan loop: rule 5 (loop): the last loop does not '
                           'end with 2 review(s) with no changes')
+
+    def test_other_clean_outcome_wordings_pass(self):
+        # "No changes" as its own clause after a dash or in brackets, or with
+        # "needed to this document", is a clean outcome.
+        for doc in DOCS:
+            self.repo.draft(doc)
+            self.repo.review(doc, 1, CHANGED, change='Body line, fixed.')
+            self.repo.review(doc, 2, 're-read the issue and the analysis \u2014 no changes')
+            self.repo.review(doc, 3, 're-read the issue and S1-S4 (no changes)')
+            self.repo.review(doc, 4, 're-read the issue and the plan; no changes needed to '
+                             'this document.')
+        code, out, err = self.run_check(TICKET, '--clean', '2')
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('PASS %s: 12 reviews in 3 documents' % TICKET, out)
+
+    def test_with_no_changes_inside_a_clause_is_not_clean(self):
+        real_loop(self.repo, DOCS[:2])
+        self.repo.draft('implementation-plan')
+        self.repo.review('implementation-plan', 1, CHANGED, change='Body line, fixed.')
+        self.repo.review('implementation-plan', 2, CLEAN)
+        self.repo.review('implementation-plan', 3, 're-read the issue, with no changes to S2 '
+                         'but P3 fixed')
+        self.assert_fails('FAIL implementation-plan Review 3: rule 4 (change or pause): '
+                          'records changes')
+
+    def test_line_above_a_restart_edited_later_keeps_its_loop(self):
+        # A commit after the Restart line edits the unlabelled Review 3 above it:
+        # an edit of the first loop's review, not the restarted loop's Review 3.
+        real_loop(self.repo)
+        self.restart('specifications')
+        self.repo.review('specifications', 1, CHANGED, change='Body line, rescoped.', m=1,
+                         line_restart=False)
+        self.repo.review('specifications', 2, CLEAN, m=1, line_restart=False)
+        path = self.repo.file('specifications')
+        lines = path.read_text().split('\n')
+        old = [n for n, line in enumerate(lines) if line.startswith('- Review 3 (')]
+        self.assertEqual(len(old), 1, lines)
+        lines[old[0]] = lines[old[0]].replace(CLEAN, CLEAN[:-1] + ' and S1-S4)')
+        path.write_text('\n'.join(lines))
+        self.repo.commit('%s: specifications review 3 line fixed' % TICKET)
+        self.repo.review('specifications', 3, CLEAN, m=1, line_restart=False)
+        code, out, err = self.run_check(TICKET, '--clean', '2')
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('ok   specifications Review 3 after restart 1', out)
+        self.assertNotIn('rule 1', out)
 
     def restart(self, doc):
         self.repo.append(doc, '- Restart (%s): scope changed by the maintainer; the count '
