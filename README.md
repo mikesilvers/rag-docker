@@ -1982,7 +1982,7 @@ The API's settings are environment variables. Most are set in the api service's 
 | `OLLAMA_PORT` | `11434` | Ollama port (internal) |
 | `OLLAMA_NUM_CTX` | `2048` | The context length sent as `num_ctx` with rag-docker's LLM chat requests, in both modes; embedding requests keep the model's own. 256 to 1048576; anything else stops the API. Never set on the Ollama server (#673) |
 | `OLLAMA_KEEP_ALIVE` | `5m` | How long Ollama keeps rag-docker's model loaded after a request, sent as `keep_alive` with every request, in both modes: a duration such as `5m`, `1h30m`, `300` or `-1` (whole seconds, sent to Ollama as a number; `-1` keeps it loaded); anything else stops the API. Never set on the Ollama server (#673) |
-| `OLLAMA_THINK` | empty | Ollama's `think` option, sent with rag-docker's LLM chat requests in both modes; embedding requests never carry it. Empty sends nothing, as before; `false` turns a thinking model's reasoning off (for example qwen3.5:9b: faster answers and no hidden reasoning tokens); `true` turns it on. Anything else stops the API. Older Ollama versions, the bundled 0.3.14 among them, may not know the option, so leave it empty there. Not set in `docker-compose.yml`; see [Faster answers from thinking models](#faster-answers-from-thinking-models) (#1214) |
+| `OLLAMA_THINK` | empty | Ollama's `think` option, sent with rag-docker's LLM chat requests in both modes; embedding requests never carry it. Empty sends nothing, as before; `false` turns a thinking model's reasoning off (for example qwen3.5:9b: faster answers and no hidden reasoning tokens); `true` turns it on. **Leave it empty unless the model has a thinking mode** (for example qwen3.5): with one that has none, such as llama3.1:8b (the default) or phi3.5, `true` makes every chat request to Ollama fail, because Ollama answers HTTP 400 `does not support thinking`; `false` is accepted by those models. The one setting applies to both the build and the answer model. Anything else stops the API. Older Ollama versions, the bundled 0.3.14 among them, may not know the option, so leave it empty there. Not set in `docker-compose.yml`; see [Faster answers from thinking models](#faster-answers-from-thinking-models) (#1214) |
 | `RAG_EXTERNAL_OLLAMA` | `false` | External Ollama mode (#673), set `true` only by `docker-compose.external-ollama.yml`. Exactly `true` or `false`; anything else stops the API. See [External Ollama (native)](#external-ollama-native) |
 | `UPLOAD_DIR` | `/app/uploads` | Container path for uploads and session data |
 | `SOURCES_DIR` | `/app/sources` | Container path of the retained source documents, the `rag_sources` volume |
@@ -2048,10 +2048,37 @@ services:
       OLLAMA_THINK: "false"
 ```
 
-Apply it with `docker compose up -d`. rag-docker then sends `"think": false`
-with its chat requests to Ollama (`"true"` sends `"think": true`). Leave the
-setting empty with an Ollama that doesn't know the option, such as the bundled
-one: use it with a newer Ollama, for example in [External Ollama
+Then apply it with the command for your mode. With the contained Ollama:
+
+```bash
+docker compose up -d
+```
+
+In [external Ollama mode](#external-ollama-native), keep the overlay, and list
+your override file before it (with `-f`, Compose doesn't read that file by
+itself):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.override.yml -f docker-compose.external-ollama.yml up -d
+```
+
+If you start the stack with other files too, such as the LAN or query-only ones,
+keep them in the command, with your override file after `docker-compose.yml` and
+before them ([Local settings](#local-settings)). If `.env` has a `COMPOSE_FILE`
+line that lists all your files, the override among them, plain
+`docker compose up -d` is enough.
+
+rag-docker then sends `"think": false` with its chat requests to Ollama
+(`"true"` sends `"think": true`).
+
+Set `"true"` only if both the answer model and the build model have a thinking
+mode (for example qwen3.5). With a model that has none, such as llama3.1:8b (the
+default) or phi3.5, every chat request to Ollama then fails: it answers HTTP 400
+`does not support thinking`. `"false"` is accepted by those models. If you are
+not sure, leave the setting empty.
+
+Also leave it empty with an Ollama that doesn't know the option, such as the
+bundled one: use it with a newer Ollama, for example in [External Ollama
 (native)](#external-ollama-native).
 
 ## Data persistence
