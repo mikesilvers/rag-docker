@@ -12,6 +12,9 @@ commit times set per commit and run the check as a command on them:
   a line with no sources, "no changes" reviews seconds apart, a review that
   records changes its commit doesn't make, a loop without its clean reviews,
   more than 5 reviews, a missing document, and a malformed line;
+- the edges: a gap of exactly 60 s passes and 59 s fails, the gap runs from
+  the review commit before it in any document, a last loop numbered with a
+  hole, a document with no Review lines, and a review on two lines;
 - the default ref is read after a fetch from origin;
 - usage errors and an unknown ref exit 2.
 
@@ -220,6 +223,65 @@ class CheckReviewLoopTests(unittest.TestCase):
                                 '"no changes" review committed 20 s after the review before it '
                                 '(floor 60 s)')
         self.assertIn('FAIL implementation-plan Review 3: rule 4', out)
+
+    def test_gap_floor_boundary(self):
+        # A "no changes" review exactly at the floor passes; one second under it fails.
+        real_loop(self.repo, DOCS[:2])
+        self.repo.draft('implementation-plan')
+        self.repo.review('implementation-plan', 1, CHANGED, change='Body line, fixed.')
+        self.repo.review('implementation-plan', 2, CLEAN, after=60)
+        self.repo.review('implementation-plan', 3, CLEAN, after=60)
+        code, out, err = self.run_check(TICKET, '--clean', '2')
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('ok   implementation-plan Review 3 (gap 60 s)', out)
+
+        under = WorkRepo(Path(self.tmp.name) / 'under', self.home)
+        real_loop(under, DOCS[:2])
+        under.draft('implementation-plan')
+        under.review('implementation-plan', 1, CHANGED, change='Body line, fixed.')
+        under.review('implementation-plan', 2, CLEAN, after=60)
+        under.review('implementation-plan', 3, CLEAN, after=59)
+        code, out, err = self.run_check(TICKET, '--clean', '2', repo=under)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('FAIL implementation-plan Review 3: rule 4 (change or pause): '
+                      '"no changes" review committed 59 s after', out)
+        self.assertIn('ok   implementation-plan Review 2 (gap 60 s)', out)
+
+    def test_clean_reviews_in_two_documents_seconds_apart(self):
+        # The gap runs from the review commit before it in any document.
+        for doc in DOCS[:2]:
+            self.repo.draft(doc)
+            self.repo.review(doc, 1, CHANGED, change='Body line, fixed.')
+        self.repo.review('analysis', 2, CLEAN)
+        self.repo.review('specifications', 2, CLEAN, after=20)
+        self.repo.review('analysis', 3, CLEAN)
+        self.repo.review('specifications', 3, CLEAN)
+        real_loop(self.repo, DOCS[2:])
+        out = self.assert_fails('FAIL specifications Review 2: rule 4 (change or pause): '
+                                '"no changes" review committed 20 s after the review before it')
+        self.assertIn('ok   analysis Review 2', out)
+        self.assertNotIn('Review 3: rule', out)
+
+    def test_last_loop_numbering_gap(self):
+        real_loop(self.repo, DOCS[:2])
+        self.repo.draft('implementation-plan')
+        self.repo.review('implementation-plan', 1, CHANGED, change='Body line, fixed.')
+        self.repo.review('implementation-plan', 3, CLEAN)
+        self.repo.review('implementation-plan', 4, CLEAN)
+        self.assert_fails('FAIL implementation-plan loop: rule 5 (loop): the last loop is '
+                          'numbered 1, 3, 4, not 1, 2, ...')
+
+    def test_document_with_no_review_lines(self):
+        real_loop(self.repo, DOCS[:2])
+        self.repo.draft('implementation-plan')
+        self.assert_fails('FAIL implementation-plan loop: rule 5 (loop): no Review lines')
+
+    def test_review_on_two_lines(self):
+        real_loop(self.repo)
+        self.repo.append('analysis', '- Review 3 (%s): %s' % (minute(self.repo.now + 90), CLEAN))
+        self.repo.commit('%s: analysis review 3' % TICKET)
+        self.assert_fails('FAIL analysis Review 3: rule format (format): the review appears '
+                          'on two lines')
 
     def test_changes_recorded_but_not_made(self):
         real_loop(self.repo, DOCS[:2])
