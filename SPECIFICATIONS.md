@@ -4563,10 +4563,13 @@ With `ollama` the last three are neither read nor checked.
 
 An invalid API container setting (any setting of `api/config.py`, such as `AUTH_COOKIE_SECURE`, `RAG_LAN_MODE`,
 `AUDIT_LOG_QUESTIONS` or `MAX_ZIP_MEMBERS`) stops API startup: the API writes one line per invalid setting to standard
-error, `Settings refused: <reason>`, without the value given and with no traceback, and exits 1 (#555). A `.env` key
-whose name starts `COMPOSE_`, in any case (such as `COMPOSE_PROJECT_NAME` or `COMPOSE_FILE`), is left to Docker Compose
-and not read as an API setting; any other `.env` key that names no setting is still refused,
-`Settings refused: <KEY>: Extra inputs are not permitted` (#1203). Telemetry settings fail as described above.
+error, `Settings refused: <reason>`, without the value given and with no traceback, and exits 1 (#555). The `.env`
+checks apply only when the API's code runs from a folder that holds a `.env` (host runs and tests): the Docker image
+has none, and the `.env` next to `docker-compose.yml` is read by Docker Compose, not by the API, so its keys (such as
+`RAG_LAN_PORT`) don't stop API startup. In such a folder, a key whose name starts `COMPOSE_`, in any case (such as
+`COMPOSE_PROJECT_NAME` or `COMPOSE_FILE`), is left to Docker Compose and not read as an API setting; any other
+non-empty key that names no setting is refused, `Settings refused: <KEY>: Extra inputs are not permitted` (#1203).
+Telemetry settings fail as described above.
 
 ---
 

@@ -226,6 +226,12 @@ class MainImportTests(unittest.TestCase):
         result = self.import_in("compose_project_name=rag-docker-second\nCompose_File=docker-compose.yml\n")
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
 
+    def test_an_unknown_key_with_an_empty_value_is_not_refused(self):
+        # #1213: only a non-empty .env key that names no setting is refused
+        # (SPECIFICATIONS.md, invalid API container settings).
+        result = self.import_in("WEAVIATE_HOTS=\n")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
     def test_settings_itself_still_raises_validation_error(self):
         with self.assertRaises(ValidationError):
             config.Settings(rag_lan_mode="yes")
