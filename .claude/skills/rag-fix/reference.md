@@ -51,30 +51,22 @@ A loop that fails at review 5 is reported to the session that started you: the c
 
 ## Checking a loop (the coordinating session)
 
-Before it evaluates a fix agent's PR, and before it tells a prepared branch's agent to open its PR, the coordinating session checks the ticket's review loops in its work folder `RD-<n>/`. For a PR group, that is the lead ticket's folder `RD-<lead>/`, which holds the group's dev-docs; the other tickets' folders have none. It fetches the work repository and reads the remote branch, which leaves the clone's working tree alone (fix agents commit and push from it), and lists the ticket's commits with their times in UTC, like the log lines:
+Before it evaluates a fix agent's PR, and before it tells a prepared branch's agent to open its PR, the coordinating session checks the ticket's review loops in its work folder `RD-<n>/` with `scripts/check_review_loop.py` (#1205). For a PR group, that is the lead ticket's folder `RD-<lead>/`, which holds the group's dev-docs; the other tickets' folders have none. It runs the script from the main checkout's `develop`, never from the branch being checked, so a PR can't change the check that judges it:
 
 ```bash
-git -C ~/repo/rag-docker-work fetch -q origin
-TZ=UTC git -C ~/repo/rag-docker-work log origin/main --reverse --date=format-local:%Y-%m-%dT%H:%M:%SZ --format='%cd %s' -- RD-<n>/
+git -C <main checkout> pull -q --ff-only origin develop
+python3 <main checkout>/scripts/check_review_loop.py RD-<n> --clean <1|2>
 ```
 
-For each dev-doc, it reads the document with `git -C ~/repo/rag-docker-work show origin/main:RD-<n>/<doc>.md`, and lists each commit with the log lines it adds and removes:
+`--clean` is the number of consecutive reviews with no changes each document's last loop needs ("The loop" in `SKILL.md`): 2 when the change has more than about 100 non-doc lines or touches a risk area (`rag-pr-review` step 6), otherwise 1; when in doubt, 2. The script fetches the work repository and reads `origin/main`, which leaves the clone's working tree alone (fix agents commit and push from it). It checks each `Review` line of the three dev-docs against the commits that changed them:
 
-```bash
-TZ=UTC git -C ~/repo/rag-docker-work log origin/main --reverse --date=format-local:%Y-%m-%dT%H:%M:%SZ --format='COMMIT %cd %s' -p -- RD-<n>/<doc>.md | grep -E '^(COMMIT |[+-]- (Review|Restart) )'
-```
+1. **Own commit:** the review has its own commit, the oldest that adds its line, whose subject names that document and that review, with its restart ("A real review"), and which adds no other review's line. A `-` line and a `+` line for the same review under one commit are an edit of that review's line (an edit pair), not a second review.
+2. **Time:** no version of the line has a time later than its own commit's time (the line's minute may equal the commit's).
+3. **Sources:** the line names the sources it re-read.
+4. **Change or pause:** a review that records changes changes the document in its own commit, besides log lines; a "no changes" review is committed at least 60 seconds after the review commit before it, in any of the three documents. A review has no changes when "no changes" is its outcome, as a clause of its own: at the start of its text (`no changes (re-read ...)`) or after the sources (`re-read ... . No changes.`), but not inside other text (`no changes elsewhere`).
+5. **Loop:** each document is there; its last loop, the reviews after its last `Restart` line (all of them when there is none), has at least one review, is numbered 1, 2, ..., has at most 5 reviews and ends with the `--clean` reviews with no changes it needs; and a review whose line says `after restart <m>` has exactly `<m>` `Restart` lines above it.
 
-A `-` line and a `+` line for the same review under one commit are an edit of that review's line, not a second review: the review's own commit is the one that first added its line. The coordinating session reads the edit to see what it changed.
-
-Then it checks each `Review` line of the document's log against those commits:
-
-- every review has its own commit: one whose subject names that document and that review, with its restart ("A real review"), and which adds that review's line and no other review's line, apart from an edit pair (above);
-- no log line's time is later than its commit's time (the line's minute may equal the commit's);
-- every log line names the sources it re-read.
-
-The checks cover `Review` lines: a `Restart` line isn't a review and names no sources. They apply to loops run after this rule merged into `develop` (#930); a loop that passed under the earlier rules stands.
-
-Only these hard failures send a loop back (maintainer decision, 2026-11-26, #930). Note the gaps between review commits, but short gaps don't fail a loop on their own: they can't tell a fast real pass from a batch.
+A `Restart` line isn't a review: it only starts the next loop. The script prints one `ok` line, with its gap, or `FAIL` lines naming the document, review and rule for each review, then `PASS` or `FAIL`. Exit 1 sends the failing documents back; exit 2 (a usage or git error) is reported to the maintainer. The checks apply to loops run after their rule merged into `develop`: rules 1 to 3 from #930, rules 4 and 5 from #1205; a loop that passed under the earlier rules stands.
 
 A document whose loop fails goes back to its fix agent (resumed, or a fresh `rag-fix` run that resumes from the checkpoint), which runs that document's loop again as separate passes, starting at review 1. If the redone loop changes the document, the documents built from it go through their loops again, each from review 1, and the code is checked against the new plan. The PR isn't evaluated, and the prepared branch doesn't open its PR, until the check passes.
 
