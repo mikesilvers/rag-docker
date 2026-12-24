@@ -484,10 +484,11 @@ creates, copies, deletes or unloads a model in it and never changes its server-w
 
 **Per-request options, in both modes.** Every `/api/chat` request carries `"options": {"num_ctx": OLLAMA_NUM_CTX}`
 (default 2048) and `"keep_alive": OLLAMA_KEEP_ALIVE` (default `5m`), Ollama 0.3.14's defaults, so the contained
-stack's results don't change. Every embedding request carries `keep_alive` and no `num_ctx`: the embedding model
-keeps its own context (`nomic-embed-text` sets 8192), as Weaviate's own calls do. Weaviate's text2vec-ollama
-embedding calls (ingest of records without a vector, `semantic` and `hybrid` questions) can't carry options; they use
-the Ollama server's settings in either mode.
+stack's results don't change. A chat request also carries `"think"` (`true` or `false`) only when `OLLAMA_THINK` is
+set (#1214); empty, the default, sends none. Every embedding request carries `keep_alive` and no `num_ctx` or
+`think`: the embedding model keeps its own context (`nomic-embed-text` sets 8192), as Weaviate's own calls do.
+Weaviate's text2vec-ollama embedding calls (ingest of records without a vector, `semantic` and `hybrid` questions)
+can't carry options; they use the Ollama server's settings in either mode.
 
 **Embedding endpoint (#936).** `embed()` calls `POST /api/embed` with `{"model", "input", "keep_alive"}` and returns the
 first of `embeddings` (`[]` when there is none, for an empty text): the endpoint and input Weaviate 1.40.2's
@@ -4540,13 +4541,14 @@ Query-only mode (#670, §2.6) adds one API container setting:
 | `RAG_QUERY_ONLY` | `false` | Exactly `true` or `false`; anything else fails API startup. `true` through `docker-compose.query-only.yml`; then the routes of §2.6 answer `403 QUERY_ONLY` and `python -m loader` loads packages |
 | `RAG_ANONYMOUS_QA` | `false` | Exactly `true` or `false`; anything else fails API startup. `true` through `docker-compose.anonymous-qa.yml`, which also sets the five limits: `ANONYMOUS_QA_PER_ADDRESS_PER_MINUTE` 5 (1-1000), `ANONYMOUS_QA_PER_MINUTE` 20 (1-10000), `ANONYMOUS_QA_PER_DAY` 500 (0-1000000; 0 refused with `ANSWER_LLM_PROVIDER=anthropic`), `ANONYMOUS_QA_MAX_RUNNING` 2 (1-32), `ANONYMOUS_QA_MAX_QUESTION_CHARS` 1000 (1-4000); a value outside its range fails API startup (§2.9, #1109) |
 
-External Ollama mode (#673, §2.7) adds three API container settings:
+External Ollama mode (#673, §2.7) adds three API container settings; `OLLAMA_THINK` (#1214), listed last, applies in both modes:
 
 | Setting | Default | Accepted values |
 |---|---|---|
 | `RAG_EXTERNAL_OLLAMA` | `false` | Exactly `true` or `false`; anything else fails API startup. `true` only through `docker-compose.external-ollama.yml` |
 | `OLLAMA_NUM_CTX` | `2048` | 256 to 1048576. Sent as `num_ctx` with the LLM chat requests, in both modes; never set on the server |
 | `OLLAMA_KEEP_ALIVE` | `5m` | A duration: whole seconds (`300`, `-1`), sent as a JSON number (Ollama reads a string as a duration that needs a unit), or `<number><unit>` parts with `ms`, `s`, `m` or `h` (`5m`, `1h30m`), sent as a string. Sent as `keep_alive` with every request, in both modes; never set on the server |
+| `OLLAMA_THINK` | empty | Empty, `true` or `false`; anything else fails API startup. When `true` or `false`, sent as `"think"` (a JSON boolean) with the LLM chat requests only, in both modes; empty sends no `think` key. Ollama refuses a chat request with `true` (HTTP 400, `does not support thinking`) for a model without a thinking mode, such as `llama3.1:8b` or `phi3.5`, and accepts `false` for it, so set `true` only when both the answer and build models can think (#1214) |
 
 The hosted answer model (#1105, §2.8) adds four API container settings:
 
@@ -5988,6 +5990,10 @@ v0.40.18) pass, and the CI job `external-ollama` passes on the PR.
       against the native Ollama's `/api/embed`, in a `stack.sh run --external-ollama all` with `RAG_VERIFY_OLLAMA_PORT`
       on a test-only native Ollama's port (#954, #959); and outside `RAG_SKIP_SLOW`, in a `stack.sh run
       --external-ollama`, the `hnsw` question answered with a citation (suite 26).*
+- [ ] With `OLLAMA_THINK` empty, no `/api/chat` or embedding request carries a `think` option; with `true` or `false`,
+      `/api/chat` carries `"think"` as a JSON boolean and embedding requests still carry none; any other value stops the
+      API at start-up (#1214).
+      *Evidence: `test_external_ollama.py` `SettingsTests` and `RequestBodyTests` (suite 26, every run).*
 - [ ] The model check is tag-exact; `/health/details` reports the version, and in external mode the memory status
       `external` with no advice and `ollama_loaded`; a missing model is 503 and one start-up line with its
       `ollama pull`.
