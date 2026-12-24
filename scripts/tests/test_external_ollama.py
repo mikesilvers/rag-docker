@@ -1,14 +1,14 @@
 """External-Ollama mode (#673): SPECIFICATIONS.md §2.7, RAG_EXPORT_SPECIFICATIONS.md §6.3.
 
-The settings (RAG_EXTERNAL_OLLAMA, OLLAMA_NUM_CTX, OLLAMA_KEEP_ALIVE, OLLAMA_THINK),
-the bodies of rag-docker's own Ollama requests in both modes (num_ctx on chat
-only, think on chat only when set, keep_alive everywhere) and the embedding endpoint (`/api/embed` only, #936),
-the tag-exact model check, the version and, in external
-mode, the memory report and what Ollama has loaded in /health/details, the
-start-up lines for missing models, import's check-only path and the refused
-export with models, `python -m ollama_check`, the overlay file and the base
-file's two settings, install-offline.sh's options, and suite 23's llm_split.py
-refusing in external mode.
+The settings (RAG_EXTERNAL_OLLAMA, OLLAMA_NUM_CTX, OLLAMA_KEEP_ALIVE,
+OLLAMA_THINK), the bodies of rag-docker's own Ollama requests in both modes
+(num_ctx on chat only, think on chat only when set, keep_alive everywhere) and
+the embedding endpoint (`/api/embed` only, #936), the tag-exact model check, the
+version and, in external mode, the memory report and what Ollama has loaded in
+/health/details, the start-up lines for missing models, import's check-only path
+and the refused export with models, `python -m ollama_check`, the overlay file
+and the base file's two settings, install-offline.sh's options, and suite 23's
+llm_split.py refusing in external mode.
 
 Runs with the API's dependencies, on the host (`~/.venvs/rag-api/bin/python`) or
 in the built API image with no network (`26_external_ollama.sh`):
