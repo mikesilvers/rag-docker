@@ -41,14 +41,14 @@ standard `otlp_http` exporter. For example, make a local operator-owned overlay:
 ```yaml
 services:
   otel-collector:
-    environment:
-      RAG_COLLECTOR_DESTINATION: https://collector.example.invalid:4318
     volumes:
       - ./telemetry/collector-otlp.example.yaml:/etc/otelcol/config.yaml:ro
       - /absolute/outside-repository/otel-headers.yaml:/run/secrets/otel-headers.yaml:ro
 ```
 
-The second file is a YAML mapping of header names to values, supplied at runtime
+Copy the example to an operator-owned file and set its `otlp_http.endpoint` to
+the destination origin. The example uses HTTPS. Update the overlay mount to
+point to that copy. The second file is a YAML mapping of header names to values, supplied at runtime
 by the operator or secret manager. Keep it outside the repository and offline
 bundle, with restrictive host permissions. Never commit real credentials. For
 an unauthenticated private destination it may contain `{}`. If it contains

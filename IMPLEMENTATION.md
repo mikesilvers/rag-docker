@@ -36154,7 +36154,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `27_telemetry.sh` | optional Collector acceptance (#285, #517): default-disabled check and guarded enabled traces, metrics, logs and outage acceptance; run with `stack.sh run --telemetry` |
 | `telemetry_e2e.py` | full optional telemetry acceptance: pinned Collector startup, OTLP traces/metrics/logs, and outage/recovery behavior; invoked by `27_telemetry.sh` |
 | `telemetry_guard.py` | host-side policy checks for the resolved telemetry Compose overlay, pin, mounts, resource bounds and network isolation |
-| `collector_offline.py` | offline Collector packaging/install helper: narrows multi-platform saves to the inspected architecture, verifies pinned config/layers, and reconstructs a clean Docker archive |
+| `../collector_offline.py` | offline Collector packaging/install helper: narrows multi-platform saves to the inspected architecture, verifies pinned config/layers, and reconstructs a clean Docker archive |
 | `../tests/test_collector.py` | offline archive corruption and identity, installer preflight, Compose overlay/guard, Packager, and pinned operator-config validation regressions; registered by `01_infrastructure.sh` |
 | `../tests/test_telemetry_capture.py` | API-image capture receiver checks for OTLP evidence, resource identity and state transitions; registered by `01_infrastructure.sh` |
 | `../tests/test_telemetry_implementation.py` | embedded telemetry implementation copies match their source files; registered by `01_infrastructure.sh` |
@@ -37042,6 +37042,7 @@ exit "$overall"
 #   bash scripts/verify/stack.sh run [--checkout DIR] [--telemetry [--telemetry-pin FILE] | --lan | --query-only | --external-ollama] [suite ...]
 #   bash scripts/verify/stack.sh up [--checkout DIR] [--telemetry [--telemetry-pin FILE] | --lan | --query-only | --external-ollama]
 #   bash scripts/verify/stack.sh down
+#   telemetry-mode and query-only-mode are internal commands for locked suites.
 #
 # `run` brings the verify project up, runs that checkout's all.sh against it
 # (RAG_SKIP_SLOW and RAG_ALLOW_RESTART pass through) and always tears it down,
@@ -81775,6 +81776,14 @@ def main():
         arch = inspected['Architecture']
         if arch not in PIN['config_ids'] or inspected['Os'] != 'linux':
             raise ValueError('local collector does not match trusted platform pin')
+        # --platform on docker image save requires Docker API 1.48 (28+).
+        apis = subprocess.check_output(['docker', 'version', '--format', '{{.Client.APIVersion}} {{.Server.APIVersion}}'], text=True).split()
+        try:
+            versions = [tuple(int(part) for part in api.split('.')) for api in apis]
+        except ValueError:
+            raise ValueError('cannot determine Docker API version for platform-specific save') from None
+        if len(versions) != 2 or any(len(version) != 2 or version < (1, 48) for version in versions):
+            raise ValueError('collector packaging requires Docker 28 or newer (API 1.48) for image save --platform')
         target = args.folder / 'collector.tar'
         # Local Id can be a config or index digest, depending on Docker's store.
         # Only the saved config/layer bytes establish the trusted identity.
@@ -81967,8 +81976,8 @@ class Offline(unittest.TestCase):
                     metadata = Path(self.temp.name)/'collector.json'
                     metadata.unlink(missing_ok=True)
                     with patch('sys.argv', ['collector_offline', 'package', self.temp.name]), \
-                         patch.object(self.module.subprocess, 'check_output', return_value=json.dumps([
-                             {'Id':identity, 'Architecture':'arm64', 'Os':'linux'}]).encode()), \
+                         patch.object(self.module.subprocess, 'check_output', side_effect=[json.dumps([
+                             {'Id':identity, 'Architecture':'arm64', 'Os':'linux'}]).encode(), '1.48 1.48']), \
                          patch.object(self.module.subprocess, 'run', side_effect=save):
                         if tampered:
                             with self.assertRaisesRegex(ValueError, 'layer differs'):
@@ -81978,6 +81987,34 @@ class Offline(unittest.TestCase):
                             self.module.main()
                             self.assertEqual(json.loads(metadata.read_text())['architecture'], 'arm64')
                             self.module.sanitize(Path(self.temp.name)/'collector.tar', self.output, 'arm64')
+
+    def test_package_requires_platform_save_support(self):
+        self.module.PIN['image'] = 'collector@sha256:' + 'a'*64
+        for version in ('1.47 1.48', '1.48 1.47', 'unavailable'):
+            with self.subTest(version=version), \
+                 patch('sys.argv', ['collector_offline', 'package', self.temp.name]), \
+                 patch.object(self.module.subprocess, 'check_output', side_effect=[
+                     json.dumps([{'Architecture':'arm64','Os':'linux'}]).encode(), version]), \
+                 patch.object(self.module.subprocess, 'run') as save:
+                with self.assertRaisesRegex(ValueError, 'Docker|Docker API'):
+                    self.module.main()
+                save.assert_not_called()
+                self.assertFalse((Path(self.temp.name)/'collector.tar').exists())
+
+    @unittest.skipUnless(os.environ.get('RAG_TEST_REAL_COLLECTOR_SAVE') == '1',
+                         'requires explicitly enabled local Docker integration')
+    def test_real_platform_save_and_prepare(self):
+        # Uses the locally pinned image only. No pull or containers.
+        pin = json.loads((ROOT/'telemetry/image.json').read_text())
+        module = load('real_collector_offline', 'scripts/collector_offline.py')
+        folder = Path(self.temp.name)
+        with patch('sys.argv', ['collector_offline', 'package', str(folder)]):
+            module.main()
+        with patch('sys.argv', ['collector_offline', 'prepare', str(folder), '--output', str(self.output)]):
+            module.main()
+        self.assertTrue(self.output.is_file())
+        self.assertEqual(json.loads((folder/'collector.json').read_text())['architecture'],
+                         json.loads(subprocess.check_output(['docker', 'image', 'inspect', pin['image']]))[0]['Architecture'])
 
     def test_compressed_layer_expansion_is_bounded(self):
         archive(self.input, self.config, gzip.compress(b'x'*100000))
@@ -82164,6 +82201,7 @@ class PythonGate(unittest.TestCase):
     def run_script(self, root, *args, old_python=False):
         if not old_python:
             (root/'bin/python3').unlink(missing_ok=True)
+            (root/'bin/python3').symlink_to(sys.executable)
         path = str(root/'bin') + os.pathsep + os.environ['PATH']
         return subprocess.run(['bash', *args], cwd=root, env={**os.environ, 'PATH': path}, text=True, capture_output=True)
 
