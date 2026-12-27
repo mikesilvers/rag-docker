@@ -70,7 +70,7 @@ To free the space a rebuild leaves behind, see [Freeing space after an update](#
 # 1. Clone the latest release and enter the project
 git clone --branch main https://github.com/mikesilvers/rag-docker.git
 cd rag-docker
-# Print the release you have, for example v1.5.0
+# Print the release you have, for example v1.5.1
 git describe --tags
 
 # 2. Start the stack. The first time takes about 15-25 minutes, and the command
@@ -1492,7 +1492,7 @@ Coming from 1.1.0? Follow [Upgrading from 1.1.0 to 1.2.0](#upgrading-from-110-to
 
 Coming from 1.2.0? Read [Upgrading to 1.2.1](#upgrading-to-121-the-new-answering-model) first: the first start downloads a new answering model.
 
-Coming from 1.2.1 or later? Read the upgrade section of each release after yours first: [1.3.1](#upgrading-to-131-exports-are-encrypted-by-default), [1.4.0](#upgrading-to-140-new-settings-optional-native-ollama), [1.4.1](#upgrading-to-141-stricter-package-checks), [1.5.0](#upgrading-to-150-citation-dates-and-new-options).
+Coming from 1.2.1 or later? Read the upgrade section of each release after yours first: [1.3.1](#upgrading-to-131-exports-are-encrypted-by-default), [1.4.0](#upgrading-to-140-new-settings-optional-native-ollama), [1.4.1](#upgrading-to-141-stricter-package-checks), [1.5.0](#upgrading-to-150-citation-dates-and-new-options), [1.5.1](#upgrading-to-151-a-setting-for-thinking-models).
 
 ### 1. Get the new code
 
@@ -1513,7 +1513,7 @@ git tag --sort=-v:refname | head -n 1
 git describe --tags
 ```
 
-When the last two print the same name, for example `v1.5.0`, you have the latest release.
+When the last two print the same name, for example `v1.5.1`, you have the latest release.
 
 **Testing new code (`develop`), for testing only**
 
@@ -1943,6 +1943,11 @@ version](#updating-to-a-newer-version). Your data is kept.
   until you set it. Set it `"false"` to stop a thinking model, such as
   qwen3.5:9b on a newer Ollama, from reasoning before every answer: see
   [Faster answers from thinking models](#faster-answers-from-thinking-models).
+- **Telemetry (optional) is not complete in 1.5.1.** If you use the telemetry
+  overlay, read the note at the start of [Optional backend
+  telemetry](#optional-backend-telemetry) first.
+
+Nothing else in 1.5.1 needs a step of its own: the usual steps are enough.
 
 ## GPU acceleration (optional)
 
@@ -2947,7 +2952,7 @@ secret.
 | `RAG_OTEL_HEADERS_FILE` | Optional mounted UTF-8 JSON regular file containing `Authorization` and/or `X-Api-Key`; max 8 KiB, max 2 KiB per value |
 | `RAG_OTEL_CA_FILE` | Optional mounted PEM CA bundle (a regular file) for an HTTPS endpoint; max 1 MiB; replaces the bundled roots |
 | `RAG_OTEL_SERVICE_NAME` | `rag-api` |
-| `RAG_OTEL_SERVICE_VERSION` | `1.5.0` |
+| `RAG_OTEL_SERVICE_VERSION` | `1.5.1` |
 | `RAG_OTEL_ENVIRONMENT` | `development` |
 | `RAG_OTEL_TRACES`, `RAG_OTEL_LOGS`, `RAG_OTEL_METRICS` | Each `true`; exact booleans |
 | `RAG_OTEL_SAMPLE_RATIO` | `1.0`; finite 0–1, root-independent ratio sampling |
