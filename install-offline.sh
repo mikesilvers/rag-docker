@@ -14,12 +14,11 @@
 # starts with docker-compose.external-ollama.yml, and the `ollama pull` lines
 # for the models are printed, to run on the Ollama host.
 #
-# Requires only Docker Desktop (running) on the target Mac.
+# The default path requires Docker Desktop (running). The optional --telemetry
+# path also requires Python 3.11+ to validate the bundled Collector before load.
 
 set -euo pipefail
 cd "$(dirname "$0")"
-
-[ -f offline/images.tar.gz ] || { echo "ERROR: offline/images.tar.gz missing. This is the source-only package, not the offline bundle (see package-offline.sh)." >&2; exit 1; }
 
 TELEMETRY=0
 EXTERNAL=0
@@ -30,12 +29,27 @@ while [ "$#" -gt 0 ]; do
     *) echo "Usage: bash install-offline.sh [--telemetry] [--external-ollama]" >&2; exit 2 ;;
   esac
 done
+[ -f offline/images.tar.gz ] || { echo "ERROR: offline/images.tar.gz missing. This is the source-only package, not the offline bundle (see package-offline.sh)." >&2; exit 1; }
 [ "$EXTERNAL" = 1 ] || [ -f offline/ollama_models.tar.gz ] \
   || { echo "ERROR: offline/ollama_models.tar.gz missing." >&2; exit 1; }
+if [ "$TELEMETRY" = 1 ]; then
+  command -v python3 >/dev/null 2>&1 \
+    || { echo "ERROR: --telemetry requires Python 3.11 or newer to validate the bundled Collector." >&2; exit 1; }
+  python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' \
+    || { echo "ERROR: --telemetry requires Python 3.11 or newer to validate the bundled Collector." >&2; exit 1; }
+  [ -f offline/collector.tar ] \
+    || { echo "ERROR: offline/collector.tar missing. Rebuild the bundle with package-offline.sh --telemetry." >&2; exit 1; }
+  [ -f offline/collector.json ] \
+    || { echo "ERROR: offline/collector.json missing. Rebuild the bundle with package-offline.sh --telemetry." >&2; exit 1; }
+fi
+
+docker info >/dev/null 2>&1 || { echo "ERROR: Docker is not running. Start Docker Desktop and retry." >&2; exit 1; }
+
 if [ "$TELEMETRY" = 1 ]; then
   # Validate bytes against tracked platform identities before docker load sees them.
   COLLECTOR_STAGE="$(mktemp -d)"
   trap 'rm -rf "$COLLECTOR_STAGE"' EXIT
+  echo "==> Validating and loading the pinned local Collector image"
   COLLECTOR_ID="$(python3 scripts/collector_offline.py install offline --output "$COLLECTOR_STAGE/collector.tar")"
   printf 'services:\n  otel-collector:\n    image: %s\n' "$COLLECTOR_ID" > "$COLLECTOR_STAGE/offline.yml"
   export COMPOSE_FILE="$PWD/docker-compose.yml:$PWD/docker-compose.telemetry.yml:$COLLECTOR_STAGE/offline.yml"
@@ -45,8 +59,6 @@ if [ "$EXTERNAL" = 1 ]; then
   # Last, after telemetry's files when both are given.
   export COMPOSE_FILE="${COMPOSE_FILE:-$PWD/docker-compose.yml}:$PWD/docker-compose.external-ollama.yml"
 fi
-
-docker info >/dev/null 2>&1 || { echo "ERROR: Docker is not running. Start Docker Desktop and retry." >&2; exit 1; }
 
 echo "==> Loading Docker images (no network used)"
 docker load -i offline/images.tar.gz

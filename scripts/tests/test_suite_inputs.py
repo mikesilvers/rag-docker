@@ -821,7 +821,7 @@ class RealMapChangeTests(Scratch):
             with self.subTest(path):
                 self.assertEqual((plan['decision'], self.ran(plan)), ('subset', readers))
                 self.assertEqual({item['suite'] for item in plan['carried']}, set(self.real['suites']) - set(readers))
-                self.assertTrue({'15_telemetry', '20_offline_model', '24_query_only'} <= {item['suite'] for item in plan['carried']})
+                self.assertTrue({'27_telemetry', '20_offline_model', '24_query_only'} <= {item['suite'] for item in plan['carried']})
         for path in ('docker-compose.yml', 'docker-compose.lan.yml', 'api/Dockerfile', 'ui/Dockerfile', 'mcp/Dockerfile',
                      'api/requirements.txt', 'mcp/requirements.txt', 'ui/package.json', '.env.example', 'ui/.env.test',
                      'scripts/verify/lib.sh', 'scripts/verify/06_ui.sh', 'ollama/entrypoint.sh', 'install-offline.sh',

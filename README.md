@@ -70,7 +70,7 @@ To free the space a rebuild leaves behind, see [Freeing space after an update](#
 # 1. Clone the latest release and enter the project
 git clone --branch main https://github.com/mikesilvers/rag-docker.git
 cd rag-docker
-# Print the release you have, for example v1.5.0
+# Print the release you have, for example v1.5.1
 git describe --tags
 
 # 2. Start the stack. The first time takes about 15-25 minutes, and the command
@@ -1492,7 +1492,7 @@ Coming from 1.1.0? Follow [Upgrading from 1.1.0 to 1.2.0](#upgrading-from-110-to
 
 Coming from 1.2.0? Read [Upgrading to 1.2.1](#upgrading-to-121-the-new-answering-model) first: the first start downloads a new answering model.
 
-Coming from 1.2.1 or later? Read the upgrade section of each release after yours first: [1.3.1](#upgrading-to-131-exports-are-encrypted-by-default), [1.4.0](#upgrading-to-140-new-settings-optional-native-ollama), [1.4.1](#upgrading-to-141-stricter-package-checks), [1.5.0](#upgrading-to-150-citation-dates-and-new-options).
+Coming from 1.2.1 or later? Read the upgrade section of each release after yours first: [1.3.1](#upgrading-to-131-exports-are-encrypted-by-default), [1.4.0](#upgrading-to-140-new-settings-optional-native-ollama), [1.4.1](#upgrading-to-141-stricter-package-checks), [1.5.0](#upgrading-to-150-citation-dates-and-new-options), [1.5.1](#upgrading-to-151-a-setting-for-thinking-models).
 
 ### 1. Get the new code
 
@@ -1513,7 +1513,7 @@ git tag --sort=-v:refname | head -n 1
 git describe --tags
 ```
 
-When the last two print the same name, for example `v1.5.0`, you have the latest release.
+When the last two print the same name, for example `v1.5.1`, you have the latest release.
 
 **Testing new code (`develop`), for testing only**
 
@@ -1934,6 +1934,21 @@ with no step of its own (#1165, #1147).
   collection's answer settings, also a package's `answer_config.json`, and has
   none of the new overlays, so start it without their `-f` options.
 
+### Upgrading to 1.5.1: a setting for thinking models
+
+Update from 1.5.0 with the usual steps in [Updating to a newer
+version](#updating-to-a-newer-version). Your data is kept.
+
+- **New setting, empty by default: `OLLAMA_THINK`** (#1214). Nothing changes
+  until you set it. Set it `"false"` to stop a thinking model, such as
+  qwen3.5:9b on a newer Ollama, from reasoning before every answer: see
+  [Faster answers from thinking models](#faster-answers-from-thinking-models).
+- **Telemetry (optional) is not complete in 1.5.1.** If you use the telemetry
+  overlay, read the note at the start of [Optional backend
+  telemetry](#optional-backend-telemetry) first.
+
+Nothing else in 1.5.1 needs a step of its own: the usual steps are enough.
+
 ## GPU acceleration (optional)
 
 To use the GPU without containers, run Ollama natively: see
@@ -1954,7 +1969,7 @@ Requires the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud
 
 ## Configuration
 
-The API's settings are environment variables. Most are set in the api service's `environment` in `docker-compose.yml`. The three LLM settings are set in the ollama service's `environment`, and the api reads them through the `llm-models` anchor (see below the table). `RAG_EXTERNAL_OLLAMA`, `RAG_LAN_MODE` and the five `ANONYMOUS_QA_*` limits are set only by their overlays (`RAG_ANONYMOUS_QA` is also set `false` in the base file), and `AUTH_DIR` isn't set, so its default applies:
+The API's settings are environment variables. Most are set in the api service's `environment` in `docker-compose.yml`. The three LLM settings are set in the ollama service's `environment`, and the api reads them through the `llm-models` anchor (see below the table). `RAG_EXTERNAL_OLLAMA`, `RAG_LAN_MODE` and the five `ANONYMOUS_QA_*` limits are set only by their overlays (`RAG_ANONYMOUS_QA` is also set `false` in the base file), and `AUTH_DIR` and `OLLAMA_THINK` aren't set, so their defaults apply:
 
 | Variable | Default | Description |
 |---|---|---|
@@ -1972,6 +1987,7 @@ The API's settings are environment variables. Most are set in the api service's 
 | `OLLAMA_PORT` | `11434` | Ollama port (internal) |
 | `OLLAMA_NUM_CTX` | `2048` | The context length sent as `num_ctx` with rag-docker's LLM chat requests, in both modes; embedding requests keep the model's own. 256 to 1048576; anything else stops the API. Never set on the Ollama server (#673) |
 | `OLLAMA_KEEP_ALIVE` | `5m` | How long Ollama keeps rag-docker's model loaded after a request, sent as `keep_alive` with every request, in both modes: a duration such as `5m`, `1h30m`, `300` or `-1` (whole seconds, sent to Ollama as a number; `-1` keeps it loaded); anything else stops the API. Never set on the Ollama server (#673) |
+| `OLLAMA_THINK` | empty | Ollama's `think` option, sent with rag-docker's LLM chat requests in both modes; embedding requests never carry it. Empty sends nothing, as before; `false` turns a thinking model's reasoning off (for example qwen3.5:9b: faster answers and no hidden reasoning tokens); `true` turns it on. **Leave it empty unless the model has a thinking mode** (for example qwen3.5): with one that has none, such as llama3.1:8b (the default) or phi3.5, `true` makes every chat request to Ollama fail, because Ollama answers HTTP 400 `does not support thinking`; `false` is accepted by those models. The one setting applies to both the build and the answer model. Anything else stops the API. Older Ollama versions, the bundled 0.3.14 among them, may not know the option, so leave it empty there. Not set in `docker-compose.yml`; see [Faster answers from thinking models](#faster-answers-from-thinking-models) (#1214) |
 | `RAG_EXTERNAL_OLLAMA` | `false` | External Ollama mode (#673), set `true` only by `docker-compose.external-ollama.yml`. Exactly `true` or `false`; anything else stops the API. See [External Ollama (native)](#external-ollama-native) |
 | `UPLOAD_DIR` | `/app/uploads` | Container path for uploads and session data |
 | `SOURCES_DIR` | `/app/sources` | Container path of the retained source documents, the `rag_sources` volume |
@@ -2021,6 +2037,54 @@ docker compose up -d --force-recreate ui proxy
 ```
 
 `--force-recreate` matters for the proxy. `locations.conf` is mounted as a single file, and most editors save by replacing the file, so a running container keeps reading the old copy until it is recreated.
+
+### Faster answers from thinking models
+
+Some models, for example qwen3.5:9b on a newer Ollama, think before every
+answer unless the request turns it off. The thinking is hidden: it costs time
+and tokens, and on a short prompt it can turn a 0.4 s answer into a 10 s one.
+To turn it off, set `OLLAMA_THINK` on the api service in
+`docker-compose.override.yml` ([Local settings](#local-settings)):
+
+```yaml
+services:
+  api:
+    environment:
+      OLLAMA_THINK: "false"
+```
+
+Then apply it with the command for your mode. With the contained Ollama:
+
+```bash
+docker compose up -d
+```
+
+In [external Ollama mode](#external-ollama-native), keep the overlay, and list
+your override file before it (with `-f`, Compose doesn't read that file by
+itself):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.override.yml -f docker-compose.external-ollama.yml up -d
+```
+
+If you start the stack with other files too, such as the LAN or query-only ones,
+keep them in the command, with your override file after `docker-compose.yml` and
+before them ([Local settings](#local-settings)). If `.env` has a `COMPOSE_FILE`
+line that lists all your files, the override among them, plain
+`docker compose up -d` is enough.
+
+rag-docker then sends `"think": false` with its chat requests to Ollama
+(`"true"` sends `"think": true`).
+
+Set `"true"` only if both the answer model and the build model have a thinking
+mode (for example qwen3.5). With a model that has none, such as llama3.1:8b (the
+default) or phi3.5, every chat request to Ollama then fails: it answers HTTP 400
+`does not support thinking`. `"false"` is accepted by those models. If you are
+not sure, leave the setting empty.
+
+Also leave it empty with an Ollama that doesn't know the option, such as the
+bundled one: use it with a newer Ollama, for example in [External Ollama
+(native)](#external-ollama-native).
 
 ## Data persistence
 
@@ -2188,7 +2252,7 @@ rag-docker/
 ├── docker-compose.external-ollama.yml # External (native) Ollama, opt-in (#673)
 ├── docker-compose.anthropic.yml # Hosted Claude as the answer model, opt-in (#1105)
 ├── docker-compose.references.yml # Exact references, opt-in (#1107)
-└── docker-compose.telemetry.yml # Optional telemetry Collector, opt-in (#285)
+└── docker-compose.telemetry.yml # Optional telemetry Collector, opt-in (#285); not complete yet, see "Optional backend telemetry"
 ```
 
 ## Exporting and importing a RAG
@@ -2521,8 +2585,9 @@ RAG_SKIP_SLOW=1 bash scripts/verify/stack.sh run  # skip LLM work, ~8 min, start
 
 The plain run skips 15 checks and says so: 11 that restart containers (set
 `RAG_ALLOW_RESTART=1` to run them) and 4 of optional modes, one each for
-`--telemetry`, `--lan`, `--query-only` and `--external-ollama`. Run it in a full
-clone: the Weaviate upgrade suite (25) reads the last release from
+`--telemetry`, `--lan`, `--query-only` and `--external-ollama`. Telemetry,
+which `--telemetry` tests, is not complete in v1.5.1 (see [Optional backend
+telemetry](#optional-backend-telemetry)). Run it in a full clone: the Weaviate upgrade suite (25) reads the last release from
 `origin/main`, which a `git clone --depth 1` of `develop` doesn't have.
 
 Runs the acceptance criteria in this project's specifications — ingest,
@@ -2851,6 +2916,20 @@ Overlap uses exact character windows, including internal whitespace-only windows
 
 ## Optional backend telemetry
 
+> **Telemetry is not complete yet.** It is unfinished in v1.5.1 and is
+> planned to be finished in v1.5.2. Known gaps: its acceptance criteria aren't
+> yet ticked with their evidence, and some tests are still missing (the
+> end-to-end check's failure paths, and the span of the readback after a batch
+> write); when tuning stops reading early, its span is recorded as `cancelled`
+> rather than `ok`; the example destination recipe
+> (`telemetry/collector-otlp.example.yaml`) accepts an `http://` destination
+> together with a header, so a header such as an API key could be sent
+> unencrypted: use an `https://` destination; and the offline packaging of the
+> Collector image needs Docker 28 or newer (as the prerequisites already ask)
+> and doesn't check the version first. The full lists are in
+> [#1089](https://github.com/mikesilvers/rag-docker/issues/1089) and
+> [#1208](https://github.com/mikesilvers/rag-docker/issues/1208).
+
 The API includes a private OpenTelemetry SDK lifecycle (#282), disabled by
 default. Request and worker tracing (#283), operational metrics and correlated
 logs (#284) and an optional local Collector (#285) are described below.
@@ -2873,7 +2952,7 @@ secret.
 | `RAG_OTEL_HEADERS_FILE` | Optional mounted UTF-8 JSON regular file containing `Authorization` and/or `X-Api-Key`; max 8 KiB, max 2 KiB per value |
 | `RAG_OTEL_CA_FILE` | Optional mounted PEM CA bundle (a regular file) for an HTTPS endpoint; max 1 MiB; replaces the bundled roots |
 | `RAG_OTEL_SERVICE_NAME` | `rag-api` |
-| `RAG_OTEL_SERVICE_VERSION` | `1.5.0` |
+| `RAG_OTEL_SERVICE_VERSION` | `1.5.1` |
 | `RAG_OTEL_ENVIRONMENT` | `development` |
 | `RAG_OTEL_TRACES`, `RAG_OTEL_LOGS`, `RAG_OTEL_METRICS` | Each `true`; exact booleans |
 | `RAG_OTEL_SAMPLE_RATIO` | `1.0`; finite 0–1, root-independent ratio sampling |

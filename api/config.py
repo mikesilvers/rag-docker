@@ -2,7 +2,7 @@ import re
 import sys
 
 from pydantic import SecretStr, ValidationError, field_validator, model_validator
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource
 
 # The LLM when LLM_MODEL isn't set (#647).
 DEFAULT_LLM_MODEL = "llama3.1:8b"
@@ -16,6 +16,25 @@ _ANONYMOUS_LIMITS = {
     "anonymous_qa_max_running": (1, 32),
     "anonymous_qa_max_question_chars": (1, 4000),
 }
+
+
+class _WithoutComposeKeys(PydanticBaseSettingsSource):
+    """The .env file's settings without Docker Compose's own keys (#1203).
+
+    A second install's .env sets COMPOSE_PROJECT_NAME, and LAN mode's may set
+    COMPOSE_FILE (README). Compose reads them, not the API, so they are left
+    out here; every other key the API doesn't know is still refused.
+    """
+
+    def __init__(self, source: PydanticBaseSettingsSource):
+        super().__init__(source.settings_cls)
+        self._source = source
+
+    def get_field_value(self, field, field_name):
+        return None, "", False
+
+    def __call__(self) -> dict:
+        return {key: value for key, value in self._source().items() if not key.lower().startswith("compose_")}
 
 
 class Settings(BaseSettings):
@@ -35,6 +54,10 @@ class Settings(BaseSettings):
     # contained stack's results don't change.
     ollama_num_ctx: int = 2048
     ollama_keep_alive: str = "5m"
+    # Ollama's `think` option (#1214), sent with the LLM chat requests only
+    # when set: `true` or `false`. Empty sends nothing, so an Ollama that
+    # doesn't know the option (the bundled 0.3.14) gets the request it gets today.
+    ollama_think: str = ""
     # Two LLMs (#671): the build model prepares documents and writes gold
     # standard pairs; the answer model answers questions. Each is its own
     # setting when set and not empty, else LLM_MODEL, else DEFAULT_LLM_MODEL.
@@ -173,6 +196,14 @@ class Settings(BaseSettings):
             raise ValueError("OLLAMA_KEEP_ALIVE must be a duration such as 5m, 1h30m, 300 or -1")
         return value
 
+    @field_validator("ollama_think")
+    @classmethod
+    def _think(cls, value):
+        # Exact values, as for the true/false settings: a typo stops the API.
+        if value not in ("", "true", "false"):
+            raise ValueError("OLLAMA_THINK must be empty, true or false")
+        return value
+
     @field_validator("audit_log_max_bytes")
     @classmethod
     def _rotation_size(cls, value):
@@ -280,6 +311,12 @@ class Settings(BaseSettings):
     def answer_model(self) -> str:
         """The LLM that answers questions (#671)."""
         return self.answer_llm_model or self.llm_model or DEFAULT_LLM_MODEL
+
+    @classmethod
+    def settings_customise_sources(cls, settings_cls, init_settings, env_settings, dotenv_settings,
+                                   file_secret_settings):
+        # pydantic-settings' own order, with Compose's keys left out of .env (#1203).
+        return init_settings, env_settings, _WithoutComposeKeys(dotenv_settings), file_secret_settings
 
     class Config:
         env_file = ".env"

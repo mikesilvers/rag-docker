@@ -2,7 +2,7 @@
 #
 # Build a fully self-contained OFFLINE bundle of this project.
 #
-#   bash package-offline.sh [output.tar]
+#   bash package-offline.sh [--telemetry] [output.tar]
 #
 # Unlike package.sh (source only, ~1.3 MB, needs the internet on first run),
 # this bundle contains everything required to run with NO network access:
@@ -38,6 +38,13 @@ if [ "${1:-}" = --telemetry ]; then TELEMETRY=1; shift; fi
 [ "$#" -le 1 ] || { echo "Usage: bash package-offline.sh [--telemetry] [output.tar]" >&2; exit 2; }
 OUT="${1:-rag-docker-offline.tar}"
 OUT="$(cd "$(dirname "$OUT")" && pwd)/$(basename "$OUT")"   # absolute
+
+if [ "$TELEMETRY" = 1 ]; then
+  command -v python3 >/dev/null 2>&1 \
+    || { echo "ERROR: --telemetry requires Python 3.11 or newer to prepare the bundled Collector." >&2; exit 1; }
+  python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' \
+    || { echo "ERROR: --telemetry requires Python 3.11 or newer to prepare the bundled Collector." >&2; exit 1; }
+fi
 
 # The MCP server is parked (see docker-compose.yml). Its image is deliberately
 # NOT bundled: nothing in the stack uses it, and requiring it here would make

@@ -207,8 +207,10 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
 - **Two LLM roles:** the build LLM prepares documents and writes gold standard pairs; the answer
   LLM rewrites and answers questions. Each falls back to `LLM_MODEL`, then `llama3.1:8b`.
   Where: `api/config.py`, `api/services/ollama_client.py`.
-- **Ollama request settings:** `OLLAMA_NUM_CTX` (default 2048, sent with chat requests only) and
-  `OLLAMA_KEEP_ALIVE` (default `5m`). Timeouts: chat 300 s, embedding 60 s.
+- **Ollama request settings:** `OLLAMA_NUM_CTX` (default 2048, sent with chat requests only),
+  `OLLAMA_KEEP_ALIVE` (default `5m`) and `OLLAMA_THINK` (default empty, which sends nothing;
+  `true` or `false` is sent as `think` with chat requests only, #1214). Timeouts: chat 300 s,
+  embedding 60 s.
   Where: `docker-compose.yml`, `api/config.py`, `api/services/ollama_client.py`.
 - **Model check at start:** the API logs each missing model and never pulls one; `GET /api/health`
   answers `503` while a model is missing. Where: `api/services/ollama_startup.py`, `api/routers/health.py`.
@@ -466,4 +468,4 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
   which requires them ([#39](https://github.com/mikesilvers/rag-docker/issues/39)).
 - **OpenTelemetry is off by default**, and the shipped collector only logs what it receives.
 - **CI doesn't run the LLM checks** (`RAG_SKIP_SLOW=1`, `.github/workflows/verify.yml`), and the
-  telemetry suite runs only with `RAG_VERIFY_TELEMETRY=1` (`scripts/verify/15_telemetry.sh`).
+  telemetry suite runs only with `RAG_VERIFY_TELEMETRY=1` (`scripts/verify/27_telemetry.sh`).

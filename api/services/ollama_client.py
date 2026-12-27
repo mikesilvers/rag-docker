@@ -44,21 +44,21 @@ async def _chat(model: str, system: str, user: str, temperature: float | None = 
     options = {"num_ctx": settings.ollama_num_ctx}
     if temperature is not None:          # 0 is a setting too
         options["temperature"] = temperature
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "stream": False,
+        # In the request, never on the server, which may be shared (#673).
+        "options": options,
+        "keep_alive": keep_alive(),
+    }
+    if settings.ollama_think:            # empty: no think key, as before (#1214)
+        body["think"] = settings.ollama_think == "true"
     async with httpx.AsyncClient(timeout=300.0) as client:
-        resp = await client.post(
-            f"{_BASE}/api/chat",
-            json={
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                "stream": False,
-                # In the request, never on the server, which may be shared (#673).
-                "options": options,
-                "keep_alive": keep_alive(),
-            },
-        )
+        resp = await client.post(f"{_BASE}/api/chat", json=body)
         resp.raise_for_status()
         return resp.json()["message"]["content"]
 
