@@ -2252,7 +2252,7 @@ rag-docker/
 ├── docker-compose.external-ollama.yml # External (native) Ollama, opt-in (#673)
 ├── docker-compose.anthropic.yml # Hosted Claude as the answer model, opt-in (#1105)
 ├── docker-compose.references.yml # Exact references, opt-in (#1107)
-└── docker-compose.telemetry.yml # Optional telemetry Collector, opt-in (#285)
+└── docker-compose.telemetry.yml # Optional telemetry Collector, opt-in (#285); not complete yet, see "Optional backend telemetry"
 ```
 
 ## Exporting and importing a RAG
@@ -2585,8 +2585,9 @@ RAG_SKIP_SLOW=1 bash scripts/verify/stack.sh run  # skip LLM work, ~8 min, start
 
 The plain run skips 15 checks and says so: 11 that restart containers (set
 `RAG_ALLOW_RESTART=1` to run them) and 4 of optional modes, one each for
-`--telemetry`, `--lan`, `--query-only` and `--external-ollama`. Run it in a full
-clone: the Weaviate upgrade suite (25) reads the last release from
+`--telemetry`, `--lan`, `--query-only` and `--external-ollama`. Telemetry,
+which `--telemetry` tests, is not complete in v1.5.1 (see [Optional backend
+telemetry](#optional-backend-telemetry)). Run it in a full clone: the Weaviate upgrade suite (25) reads the last release from
 `origin/main`, which a `git clone --depth 1` of `develop` doesn't have.
 
 Runs the acceptance criteria in this project's specifications — ingest,
@@ -2914,6 +2915,20 @@ curl -s -b ~/.rag-session -H 'Origin: http://localhost:8080' -o /dev/null -w '%{
 Overlap uses exact character windows, including internal whitespace-only windows, so boundaries can split words. Per-file limits are 10,000 chunks and 10 million parsed characters; overlap also caps duplicated output at 10 million characters. At default 1000/200 sizing, more than 8,000,200 characters exceeds the window limit. A file over these limits is not refused: it is stored as parts `<name> (part 1)`, `<name> (part 2)` and so on, each inside them (JSON and JSON Lines between records, text between paragraphs, a CSV between rows with its header in every part, the header counted in every part's size; a CSV whose header is over half a part fails instead of being split). A split file may store at most ten times its own size in chunk text, overlap and repeated headers included; over that it fails whole, the job lists it under `split`, and uploading the name again replaces every part (#621). One JSON or JSON Lines record over 10 million characters, or over 10,000 chunks on its own, still fails, because a record is never split. These limits bound the work per part independently of the upload byte limit.
 
 ## Optional backend telemetry
+
+> **Telemetry is not complete yet.** It is unfinished in v1.5.1 and is
+> planned to be finished in v1.5.2. Known gaps: its acceptance criteria aren't
+> yet ticked with their evidence, and some tests are still missing (the
+> end-to-end check's failure paths, and the span of the readback after a batch
+> write); when tuning stops reading early, its span is recorded as `cancelled`
+> rather than `ok`; the example destination recipe
+> (`telemetry/collector-otlp.example.yaml`) accepts an `http://` destination
+> together with a header, so a header such as an API key could be sent
+> unencrypted: use an `https://` destination; and the offline packaging of the
+> Collector image needs Docker 28 or newer (as the prerequisites already ask)
+> and doesn't check the version first. The full lists are in
+> [#1089](https://github.com/mikesilvers/rag-docker/issues/1089) and
+> [#1208](https://github.com/mikesilvers/rag-docker/issues/1208).
 
 The API includes a private OpenTelemetry SDK lifecycle (#282), disabled by
 default. Request and worker tracing (#283), operational metrics and correlated
