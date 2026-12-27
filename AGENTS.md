@@ -93,11 +93,11 @@ These rules are the same for both sides:
    ```
 
 2. **We review it** with our standard review (`rag-pr-review`: coding, security, tests (the full verification run; for a Markdown-only PR, the host tests that read the changed files, with CI `verify` as the full run), and the build). The full verification run happens only when the targeted test stage, coding and security leave no High; otherwise the review stops before it, and your next head gets a full evaluation. On a re-review, suites whose inputs didn't change carry over instead of running again (#1088).
-   - Your branches come from a fork, so we build and run your code only after a clean security review and Mike's go-ahead.
+   - Your branches come from a fork, so we build and run your code only after a clean security review. Mike has given a standing go-ahead for it (2026-12-23), so there is no per-PR question.
    - The review queue order is: security fixes first, then PRs on the critical path or that unblock other tickets, then the oldest.
 3. **We post the results** on the PR as one review comment, the recap. It lists every finding with its severity and the verdict: READY TO MERGE or NOT READY. We also post a short summary in Governed Talks, with a link.
 4. **High findings must be fixed** before the PR can merge. Fix them on the same branch, push, and tell us the new head in Governed Talks. We review again. Medium and Low findings don't hold your PR.
-5. **Only Mike merges your PRs.** After it merges, we move the ticket to Done.
+5. **We merge your PR** once it is READY TO MERGE and every merge check passes (Mike's standing decision, 2026-12-23). After it merges, we move the ticket to Done.
 
 If your PR conflicts with `develop`, merge `develop` into your branch and push. Your PR keeps its place in the review queue.
 

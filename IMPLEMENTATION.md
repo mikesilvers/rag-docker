@@ -1562,7 +1562,7 @@ import re
 import sys
 
 from pydantic import SecretStr, ValidationError, field_validator, model_validator
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource
 
 # The LLM when LLM_MODEL isn't set (#647).
 DEFAULT_LLM_MODEL = "llama3.1:8b"
@@ -1576,6 +1576,25 @@ _ANONYMOUS_LIMITS = {
     "anonymous_qa_max_running": (1, 32),
     "anonymous_qa_max_question_chars": (1, 4000),
 }
+
+
+class _WithoutComposeKeys(PydanticBaseSettingsSource):
+    """The .env file's settings without Docker Compose's own keys (#1203).
+
+    A second install's .env sets COMPOSE_PROJECT_NAME, and LAN mode's may set
+    COMPOSE_FILE (README). Compose reads them, not the API, so they are left
+    out here; every other key the API doesn't know is still refused.
+    """
+
+    def __init__(self, source: PydanticBaseSettingsSource):
+        super().__init__(source.settings_cls)
+        self._source = source
+
+    def get_field_value(self, field, field_name):
+        return None, "", False
+
+    def __call__(self) -> dict:
+        return {key: value for key, value in self._source().items() if not key.lower().startswith("compose_")}
 
 
 class Settings(BaseSettings):
@@ -1595,6 +1614,10 @@ class Settings(BaseSettings):
     # contained stack's results don't change.
     ollama_num_ctx: int = 2048
     ollama_keep_alive: str = "5m"
+    # Ollama's `think` option (#1214), sent with the LLM chat requests only
+    # when set: `true` or `false`. Empty sends nothing, so an Ollama that
+    # doesn't know the option (the bundled 0.3.14) gets the request it gets today.
+    ollama_think: str = ""
     # Two LLMs (#671): the build model prepares documents and writes gold
     # standard pairs; the answer model answers questions. Each is its own
     # setting when set and not empty, else LLM_MODEL, else DEFAULT_LLM_MODEL.
@@ -1733,6 +1756,14 @@ class Settings(BaseSettings):
             raise ValueError("OLLAMA_KEEP_ALIVE must be a duration such as 5m, 1h30m, 300 or -1")
         return value
 
+    @field_validator("ollama_think")
+    @classmethod
+    def _think(cls, value):
+        # Exact values, as for the true/false settings: a typo stops the API.
+        if value not in ("", "true", "false"):
+            raise ValueError("OLLAMA_THINK must be empty, true or false")
+        return value
+
     @field_validator("audit_log_max_bytes")
     @classmethod
     def _rotation_size(cls, value):
@@ -1840,6 +1871,12 @@ class Settings(BaseSettings):
     def answer_model(self) -> str:
         """The LLM that answers questions (#671)."""
         return self.answer_llm_model or self.llm_model or DEFAULT_LLM_MODEL
+
+    @classmethod
+    def settings_customise_sources(cls, settings_cls, init_settings, env_settings, dotenv_settings,
+                                   file_secret_settings):
+        # pydantic-settings' own order, with Compose's keys left out of .env (#1203).
+        return init_settings, env_settings, _WithoutComposeKeys(dotenv_settings), file_secret_settings
 
     class Config:
         env_file = ".env"
@@ -7582,21 +7619,21 @@ async def _chat(model: str, system: str, user: str, temperature: float | None = 
     options = {"num_ctx": settings.ollama_num_ctx}
     if temperature is not None:          # 0 is a setting too
         options["temperature"] = temperature
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "stream": False,
+        # In the request, never on the server, which may be shared (#673).
+        "options": options,
+        "keep_alive": keep_alive(),
+    }
+    if settings.ollama_think:            # empty: no think key, as before (#1214)
+        body["think"] = settings.ollama_think == "true"
     async with httpx.AsyncClient(timeout=300.0) as client:
-        resp = await client.post(
-            f"{_BASE}/api/chat",
-            json={
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                "stream": False,
-                # In the request, never on the server, which may be shared (#673).
-                "options": options,
-                "keep_alive": keep_alive(),
-            },
-        )
+        resp = await client.post(f"{_BASE}/api/chat", json=body)
         resp.raise_for_status()
         return resp.json()["message"]["content"]
 
@@ -36045,7 +36082,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `18_lan.sh` | §2.5 and §10.5 — LAN mode (#26): the real override resolved without starting it; registers `../tests/test_lan_mode.py`; with `stack.sh run --lan`, the running LAN project on loopback |
 | `lan_config.py` | host-side, standard library: `docker-compose.lan.yml` as `docker compose config` resolves it, at the default port and `RAG_LAN_PORT=8443` (#26) |
 | `lan_stack.py` | the stack checks of `18_lan.sh` in a `--lan` run, one per subcommand (#26) |
-| `../tests/test_lan_mode.py` | API image, no network: `RAG_LAN_MODE` parsing, the startup refusal (also through `import main`), the certificate step, both nginx configurations, `lan_stack.py`'s rate-limit check against faked answers (#598), embedded copies (#26) |
+| `../tests/test_lan_mode.py` | API image, no network: `RAG_LAN_MODE` parsing, the startup refusal (also through `import main`), `.env` keys starting `COMPOSE_` left to Compose while any other unknown key is refused (#1203), the certificate step, both nginx configurations, `lan_stack.py`'s rate-limit check against faked answers (#598), embedded copies (#26) |
 | `docker-compose.lan.verify.yml` | the harness overlay of a `--lan` run: TLS on loopback at the verify port, the verify image for `tls-init`, reserved test names (#26) |
 | `docker-compose.external-ollama.verify.yml` | the harness overlay of an `--external-ollama` run, loaded last: the api's `OLLAMA_PORT`, weaviate's `TEXT2VEC_OLLAMA_APIENDPOINT` and the ollama-relay's `OLLAMA_RELAY_PORT` at `RAG_VERIFY_OLLAMA_PORT`, the native Ollama's port (#954, #966) |
 | `16_api_paths.sh` | ingest, query, metrics and health API paths (#399), run last by suite 01: `NO_SUPPORTED_FILES`, `JOB_NOT_FOUND`, schema rules, the proxy's `/api/` timeouts, `/metrics/latency`, a default query and its metric (LLM); opt-in restart and first-start checks |
@@ -36131,6 +36168,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `suite_inputs.json` | the map of what each suite reads (#1088): `full_run` (files every suite depends on), each suite's `files`, `also` and `refs`, and `no_suite` (files no suite reads) |
 | `suite_inputs.py` | host-side, standard library only: `plan` decides which suites a re-review runs and which carry over, and `record` writes the record for the recap; used by `rag-pr-review-tests`, not by `all.sh`. See "Suites carried over on a re-review" |
 | `../tests/test_suite_inputs.py` | host-only, needs a git checkout: each reason for a full run, each refusal to write a record, and the map covers every suite, every tracked file and what each suite's tests name; registered by suite 01 |
+| `../tests/test_check_review_loop.py` | host-only, needs git: `../check_review_loop.py` passes a real dev-doc review loop and refuses faked ones, each with its rule named (#1205); registered by suite 01 |
 | `../tests/test_ci_workflow.py` | host-only: the CI workflow's trigger, permissions, action pins, verify-project sequence, logs artifact, model cache, per-PR/push concurrency, the README badge and embedded copies (#24, #538), registered by infrastructure |
 | `../tests/test_prepush.py` | host-only: content-addressed API context cache, skipped/empty unittest rejection, and isolation/discovery guardrails (#506), registered by infrastructure |
 | `../tests/test_prepush_implementation.py` | host-only: exact `IMPLEMENTATION.md` copies of the pre-push gate, contributing guidance, infrastructure runner and workflow checks; registered by infrastructure and auto-discovered by the pre-push gate |
@@ -44162,6 +44200,51 @@ class MainImportTests(unittest.TestCase):
             "Settings refused: MAX_PREPARATION_BYTES: Input should be a valid integer, unable to parse string as an integer"])
         self.assertNotIn("vfy-secret-9c1d", result.stderr)
 
+    def import_in(self, env_text, code="import config", **env):
+        # `import config` from a folder whose .env holds env_text, as the verify
+        # suites import it from a checkout's root (#1203).
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / ".env").write_text(env_text)
+            full = {k: v for k, v in os.environ.items()
+                    if not k.upper().startswith("COMPOSE_") and k.upper() not in ("WEAVIATE_HOTS", "WEAVIATE_HOST")}
+            full["PYTHONDONTWRITEBYTECODE"] = "1"
+            full.update(env)
+            return subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); " + code,
+                                   API_DIR], cwd=folder, env=full, capture_output=True, text=True, timeout=300)
+
+    def test_composes_own_keys_in_env_are_left_to_compose(self):
+        # A second install's .env (README) sets Compose's own keys (#1203).
+        compose = "COMPOSE_PROJECT_NAME=rag-docker-second\nCOMPOSE_FILE=docker-compose.yml:docker-compose.lan.yml\n"
+        result = self.import_in(compose)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        # A mistyped API setting beside them is still refused, alone.
+        result = self.import_in(compose + "WEAVIATE_HOTS=weaviate\n")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr.splitlines(), ["Settings refused: WEAVIATE_HOTS: Extra inputs are not permitted"])
+
+    def test_env_settings_beside_composes_keys_still_apply(self):
+        # #1203 (reviewer): the .env file's API settings are still read, and the
+        # environment still wins over them.
+        env_text = "COMPOSE_PROJECT_NAME=rag-docker-second\nWEAVIATE_HOST=from-dotenv\n"
+        show = "import config; print(config.settings.weaviate_host)"
+        result = self.import_in(env_text, code=show)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "from-dotenv\n", ""))
+        result = self.import_in(env_text, code=show, WEAVIATE_HOST="from-env")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "from-env\n", ""))
+
+    def test_composes_keys_are_left_out_whatever_their_case(self):
+        # #1203 (reviewer): Settings reads .env keys case-insensitively, so a
+        # lower-case Compose key is left to Compose too.
+        result = self.import_in("compose_project_name=rag-docker-second\nCompose_File=docker-compose.yml\n")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+    def test_an_unknown_key_with_an_empty_value_is_not_refused(self):
+        # #1213: only a non-empty .env key that names no setting is refused
+        # (SPECIFICATIONS.md, invalid API container settings).
+        result = self.import_in("WEAVIATE_HOTS=\n")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
     def test_settings_itself_still_raises_validation_error(self):
         with self.assertRaises(ValidationError):
             config.Settings(rag_lan_mode="yes")
@@ -46295,15 +46378,15 @@ exit 0
 ```python
 """External-Ollama mode (#673): SPECIFICATIONS.md §2.7, RAG_EXPORT_SPECIFICATIONS.md §6.3.
 
-The settings (RAG_EXTERNAL_OLLAMA, OLLAMA_NUM_CTX, OLLAMA_KEEP_ALIVE), the bodies
-of rag-docker's own Ollama requests in both modes (num_ctx on chat only,
-keep_alive everywhere) and the embedding endpoint (`/api/embed` only, #936),
-the tag-exact model check, the version and, in external
-mode, the memory report and what Ollama has loaded in /health/details, the
-start-up lines for missing models, import's check-only path and the refused
-export with models, `python -m ollama_check`, the overlay file and the base
-file's two settings, install-offline.sh's options, and suite 23's llm_split.py
-refusing in external mode.
+The settings (RAG_EXTERNAL_OLLAMA, OLLAMA_NUM_CTX, OLLAMA_KEEP_ALIVE,
+OLLAMA_THINK), the bodies of rag-docker's own Ollama requests in both modes
+(num_ctx on chat only, think on chat only when set, keep_alive everywhere) and
+the embedding endpoint (`/api/embed` only, #936), the tag-exact model check, the
+version and, in external mode, the memory report and what Ollama has loaded in
+/health/details, the start-up lines for missing models, import's check-only path
+and the refused export with models, `python -m ollama_check`, the overlay file
+and the base file's two settings, install-offline.sh's options, and suite 23's
+llm_split.py refusing in external mode.
 
 Runs with the API's dependencies, on the host (`~/.venvs/rag-api/bin/python`) or
 in the built API image with no network (`26_external_ollama.sh`):
@@ -46336,7 +46419,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 import ollama_check
-from config import Settings, settings
+from config import Settings, refusal_lines, settings
 from main import app
 from auth import testing as auth_testing
 from services import importer, model_bundle, ollama_client, ollama_startup, system_info, telemetry
@@ -46425,7 +46508,7 @@ class SettingsTests(unittest.TestCase):
         self.env = patch.dict(os.environ, {}, clear=False)
         self.env.start()
         self.addCleanup(self.env.stop)
-        for key in ("RAG_EXTERNAL_OLLAMA", "OLLAMA_NUM_CTX", "OLLAMA_KEEP_ALIVE"):
+        for key in ("RAG_EXTERNAL_OLLAMA", "OLLAMA_NUM_CTX", "OLLAMA_KEEP_ALIVE", "OLLAMA_THINK"):
             os.environ.pop(key, None)
 
     def test_defaults(self):
@@ -46433,6 +46516,7 @@ class SettingsTests(unittest.TestCase):
         self.assertIs(s.rag_external_ollama, False)
         self.assertEqual(s.ollama_num_ctx, 2048)
         self.assertEqual(s.ollama_keep_alive, "5m")
+        self.assertEqual(s.ollama_think, "")
 
     def test_external_is_exactly_true_or_false(self):
         for value, want in (("true", True), ("false", False)):
@@ -46468,6 +46552,21 @@ class SettingsTests(unittest.TestCase):
                     Settings(_env_file=None)
                 self.assertIn("OLLAMA_KEEP_ALIVE must be a duration", str(caught.exception))
 
+    def test_think_is_empty_true_or_false(self):
+        # #1214: exact values, so a typo stops the API instead of meaning something.
+        for value in ("", "true", "false"):
+            with self.subTest(value=value):
+                os.environ["OLLAMA_THINK"] = value
+                self.assertEqual(Settings(_env_file=None).ollama_think, value)
+        for value in ("yes", "True", "1", "off", " false"):
+            with self.subTest(value=value):
+                os.environ["OLLAMA_THINK"] = value
+                with self.assertRaises(ValidationError) as caught:
+                    Settings(_env_file=None)
+                self.assertIn("OLLAMA_THINK must be empty, true or false", str(caught.exception))
+                self.assertEqual(refusal_lines(caught.exception),
+                                 ["Settings refused: OLLAMA_THINK must be empty, true or false"])
+
 
 class RequestBodyTests(unittest.TestCase):
     """S3: the same bodies in both modes; num_ctx on chat only."""
@@ -46485,6 +46584,27 @@ class RequestBodyTests(unittest.TestCase):
                     self.assertEqual(body["options"], {"num_ctx": 4096})
                     self.assertEqual(body["keep_alive"], "10m")
                     self.assertIs(body["stream"], False)
+
+    def test_think_is_sent_only_when_set(self):
+        # #1214: empty sends no think key, so the body is what it was; true or
+        # false is sent as a JSON boolean. Never on an embedding request.
+        for on in (False, True):
+            for value, sent in (("", None), ("true", True), ("false", False)):
+                with self.subTest(external=on, value=value), external(on), \
+                        patch.object(settings, "ollama_think", value), FakeOllama().serving() as fake:
+                    asyncio.run(ollama_client.chat("system", "user"))
+                    asyncio.run(ollama_client.build_chat("system", "user"))
+                    asyncio.run(ollama_client.embed("a question"))
+                    bodies = fake.bodies("/api/chat")
+                    self.assertEqual(len(bodies), 2)
+                    for body in bodies:
+                        if sent is None:
+                            self.assertEqual(set(body), {"model", "messages", "stream", "options", "keep_alive"})
+                        else:
+                            self.assertIs(type(body["think"]), bool)
+                            self.assertIs(body["think"], sent)
+                    [embedding] = fake.bodies("/api/embed")
+                    self.assertNotIn("think", embedding)
 
     def test_keep_alive_in_seconds_is_sent_as_a_number(self):
         # Ollama reads a keep_alive string as a Go duration, which needs a unit:
@@ -55448,6 +55568,9 @@ check "the verify suites run the test files #386 registered" $?
 # The map of what each suite reads, which lets a re-review skip suites (#1088).
 python3 "$REPO_ROOT/scripts/tests/test_suite_inputs.py"
 check "every tracked file and suite is in the suite inputs map, and a doubt gives a full run (#1088)" $?
+# The check of a fix agent's dev-doc review loops (#1205).
+python3 "$REPO_ROOT/scripts/tests/test_check_review_loop.py"
+check "the review loop check passes a real loop and refuses faked ones (#1205)" $?
 python3 "$REPO_ROOT/scripts/tests/test_dependency_floors.py"
 check "pinned dependencies are at or above their patched versions (#522)" $?
 python3 "$REPO_ROOT/scripts/tests/test_ui_dependencies.py"
@@ -64878,7 +65001,8 @@ documentation improvements are all welcome.
 
 The maintainer merges pull requests. When the maintainer's own agents may merge a
 PR is in [CLAUDE.md](CLAUDE.md#merging-into-develop).
-Workflows on pull requests from forks run after the maintainer approves them.
+Workflows on pull requests from forks run after the maintainer approves them; for
+`joefeser`'s fork, the maintainer's coordinating session approves them.
 
 ## How releases are worked
 

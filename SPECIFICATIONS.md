@@ -484,10 +484,11 @@ creates, copies, deletes or unloads a model in it and never changes its server-w
 
 **Per-request options, in both modes.** Every `/api/chat` request carries `"options": {"num_ctx": OLLAMA_NUM_CTX}`
 (default 2048) and `"keep_alive": OLLAMA_KEEP_ALIVE` (default `5m`), Ollama 0.3.14's defaults, so the contained
-stack's results don't change. Every embedding request carries `keep_alive` and no `num_ctx`: the embedding model
-keeps its own context (`nomic-embed-text` sets 8192), as Weaviate's own calls do. Weaviate's text2vec-ollama
-embedding calls (ingest of records without a vector, `semantic` and `hybrid` questions) can't carry options; they use
-the Ollama server's settings in either mode.
+stack's results don't change. A chat request also carries `"think"` (`true` or `false`) only when `OLLAMA_THINK` is
+set (#1214); empty, the default, sends none. Every embedding request carries `keep_alive` and no `num_ctx` or
+`think`: the embedding model keeps its own context (`nomic-embed-text` sets 8192), as Weaviate's own calls do.
+Weaviate's text2vec-ollama embedding calls (ingest of records without a vector, `semantic` and `hybrid` questions)
+can't carry options; they use the Ollama server's settings in either mode.
 
 **Embedding endpoint (#936).** `embed()` calls `POST /api/embed` with `{"model", "input", "keep_alive"}` and returns the
 first of `embeddings` (`[]` when there is none, for an empty text): the endpoint and input Weaviate 1.40.2's
@@ -4540,13 +4541,14 @@ Query-only mode (#670, §2.6) adds one API container setting:
 | `RAG_QUERY_ONLY` | `false` | Exactly `true` or `false`; anything else fails API startup. `true` through `docker-compose.query-only.yml`; then the routes of §2.6 answer `403 QUERY_ONLY` and `python -m loader` loads packages |
 | `RAG_ANONYMOUS_QA` | `false` | Exactly `true` or `false`; anything else fails API startup. `true` through `docker-compose.anonymous-qa.yml`, which also sets the five limits: `ANONYMOUS_QA_PER_ADDRESS_PER_MINUTE` 5 (1-1000), `ANONYMOUS_QA_PER_MINUTE` 20 (1-10000), `ANONYMOUS_QA_PER_DAY` 500 (0-1000000; 0 refused with `ANSWER_LLM_PROVIDER=anthropic`), `ANONYMOUS_QA_MAX_RUNNING` 2 (1-32), `ANONYMOUS_QA_MAX_QUESTION_CHARS` 1000 (1-4000); a value outside its range fails API startup (§2.9, #1109) |
 
-External Ollama mode (#673, §2.7) adds three API container settings:
+External Ollama mode (#673, §2.7) adds three API container settings; `OLLAMA_THINK` (#1214), listed last, applies in both modes:
 
 | Setting | Default | Accepted values |
 |---|---|---|
 | `RAG_EXTERNAL_OLLAMA` | `false` | Exactly `true` or `false`; anything else fails API startup. `true` only through `docker-compose.external-ollama.yml` |
 | `OLLAMA_NUM_CTX` | `2048` | 256 to 1048576. Sent as `num_ctx` with the LLM chat requests, in both modes; never set on the server |
 | `OLLAMA_KEEP_ALIVE` | `5m` | A duration: whole seconds (`300`, `-1`), sent as a JSON number (Ollama reads a string as a duration that needs a unit), or `<number><unit>` parts with `ms`, `s`, `m` or `h` (`5m`, `1h30m`), sent as a string. Sent as `keep_alive` with every request, in both modes; never set on the server |
+| `OLLAMA_THINK` | empty | Empty, `true` or `false`; anything else fails API startup. When `true` or `false`, sent as `"think"` (a JSON boolean) with the LLM chat requests only, in both modes; empty sends no `think` key. Ollama refuses a chat request with `true` (HTTP 400, `does not support thinking`) for a model without a thinking mode, such as `llama3.1:8b` or `phi3.5`, and accepts `false` for it, so set `true` only when both the answer and build models can think (#1214) |
 
 The hosted answer model (#1105, §2.8) adds four API container settings:
 
@@ -4561,8 +4563,13 @@ With `ollama` the last three are neither read nor checked.
 
 An invalid API container setting (any setting of `api/config.py`, such as `AUTH_COOKIE_SECURE`, `RAG_LAN_MODE`,
 `AUDIT_LOG_QUESTIONS` or `MAX_ZIP_MEMBERS`) stops API startup: the API writes one line per invalid setting to standard
-error, `Settings refused: <reason>`, without the value given and with no traceback, and exits 1 (#555). Telemetry
-settings fail as described above.
+error, `Settings refused: <reason>`, without the value given and with no traceback, and exits 1 (#555). The `.env`
+checks apply only when the API's code runs from a folder that holds a `.env` (host runs and tests): the Docker image
+has none, and the `.env` next to `docker-compose.yml` is read by Docker Compose, not by the API, so its keys (such as
+`RAG_LAN_PORT`) don't stop API startup. In such a folder, a key whose name starts `COMPOSE_`, in any case (such as
+`COMPOSE_PROJECT_NAME` or `COMPOSE_FILE`), is left to Docker Compose and not read as an API setting; any other
+non-empty key that names no setting is refused, `Settings refused: <KEY>: Extra inputs are not permitted` (#1203).
+Telemetry settings fail as described above.
 
 ---
 
@@ -5593,7 +5600,7 @@ progress bar, always reaches the total), `pairs_completed` (pairs that exist) an
 - [x] With `RAG_LAN_MODE=true` the API exits 1 before any other import, startup work or request, with exactly one `LAN mode refused:` line on standard error and no traceback, when `AUTH_COOKIE_SECURE` isn't `true` (checked first) or no enabled human AI Engineer exists (an End User, a Developer, a disabled Engineer or an engineer-role service principal doesn't count); `RAG_LAN_MODE` accepts exactly `true` or `false`, and any other value is refused at startup with one `Settings refused:` line (#26, #555).
   *Evidence: `scripts/tests/test_lan_mode.py` in the built API image with `--network none` (suite 18), including `import main` in a subprocess for each refusal and an AST check that `lan_mode.enforce()` is `main.py`'s first statement; in every run, suite 18 starts one-off api containers of the running verify project (`docker compose run --rm --no-deps`) and checks that each refuses with one line and no traceback with `AUTH_COOKIE_SECURE=false`, with an empty account store and with a non-boolean `RAG_LAN_MODE`; in a `stack.sh run --lan`, `lan_stack.py refusals` checks that one-off api containers of the LAN configuration refuse with `AUTH_COOKIE_SECURE=false` and with an empty account store while the running project stays healthy.*
 - [x] An invalid API container setting (any setting of `api/config.py`) stops API startup: the API exits 1 with one `Settings refused: <reason>` line per invalid setting on standard error, without the value given and with no traceback (#555).
-  *Evidence: `scripts/tests/test_lan_mode.py` `MainImportTests` in the built API image (suite 18) imports `main` in a subprocess with invalid settings, including a validator's own message used as is next to a type error prefixed with its setting, and checks that no value is printed; suite 18's every-run one-off api container check refuses a non-boolean `RAG_LAN_MODE`.*
+  *Evidence: `scripts/tests/test_lan_mode.py` `MainImportTests` in the built API image (suite 18) imports `main` in a subprocess with invalid settings, including a validator's own message used as is next to a type error prefixed with its setting, and checks that no value is printed; suite 18's every-run one-off api container check refuses a non-boolean `RAG_LAN_MODE`. Its #1203 tests `test_composes_own_keys_in_env_are_left_to_compose`, `test_env_settings_beside_composes_keys_still_apply` and `test_composes_keys_are_left_out_whatever_their_case` import `config` from a folder whose `.env` sets Compose's own keys and check that it exits 0 with no output, also with a lower-case key, that the `.env` file's API settings are still read and the environment still overrides them, and that a mistyped key beside them is refused alone (#1203).*
 - [x] LAN mode's nginx serves one TLS server on container port 443 with HTTP/2, TLS 1.2 and 1.3 only, Mozilla's intermediate ciphers, no session tickets and no HSTS header, no nginx version (`server_tokens off`), routing exactly as the default server through the shared `locations.conf` (#26).
   *Evidence: `test_lan_mode.py` checks both configurations and pins `server_tokens off`; in a `stack.sh run --lan`, suite 18 checks that TLS 1.2 and 1.3 connect, TLS 1.1 is refused and ALPN picks `h2`, that the only live binding is `127.0.0.1:<verify port>->443/tcp` and plain HTTP to it gets no API answer, that a cookie-authenticated change over HTTPS from `https://localhost:<port>` is accepted and from another origin refused `403 CROSS_ORIGIN_REFUSED`, and that the `Server` header is exactly `nginx` on an API answer and on nginx's own 421 page (`lan_stack.py server-tokens`).*
 - [x] The certificate step uses `proxy/certs/cert.pem` and `key.pem` when both are present, refuses one alone, an unparsable file or a non-matching key, and warns on an expired certificate; otherwise it generates a self-signed certificate for `RAG_LAN_HOSTNAMES` plus `localhost` (refusing an empty value or an invalid entry), valid 825 days, reused until it is unreadable, mismatched, expired, names other hosts or replaces removed bring-your-own files; the pair is switched atomically with the key at mode 0600 (#26).
@@ -5986,6 +5993,10 @@ v0.40.18) pass, and the CI job `external-ollama` passes on the PR.
       against the native Ollama's `/api/embed`, in a `stack.sh run --external-ollama all` with `RAG_VERIFY_OLLAMA_PORT`
       on a test-only native Ollama's port (#954, #959); and outside `RAG_SKIP_SLOW`, in a `stack.sh run
       --external-ollama`, the `hnsw` question answered with a citation (suite 26).*
+- [ ] With `OLLAMA_THINK` empty, no `/api/chat` or embedding request carries a `think` option; with `true` or `false`,
+      `/api/chat` carries `"think"` as a JSON boolean and embedding requests still carry none; any other value stops the
+      API at start-up (#1214).
+      *Evidence: `test_external_ollama.py` `SettingsTests` and `RequestBodyTests` (suite 26, every run).*
 - [ ] The model check is tag-exact; `/health/details` reports the version, and in external mode the memory status
       `external` with no advice and `ollama_loaded`; a missing model is 503 and one start-up line with its
       `ollama pull`.

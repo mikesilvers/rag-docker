@@ -48,6 +48,9 @@ check "the verify suites run the test files #386 registered" $?
 # The map of what each suite reads, which lets a re-review skip suites (#1088).
 python3 "$REPO_ROOT/scripts/tests/test_suite_inputs.py"
 check "every tracked file and suite is in the suite inputs map, and a doubt gives a full run (#1088)" $?
+# The check of a fix agent's dev-doc review loops (#1205).
+python3 "$REPO_ROOT/scripts/tests/test_check_review_loop.py"
+check "the review loop check passes a real loop and refuses faked ones (#1205)" $?
 python3 "$REPO_ROOT/scripts/tests/test_dependency_floors.py"
 check "pinned dependencies are at or above their patched versions (#522)" $?
 python3 "$REPO_ROOT/scripts/tests/test_ui_dependencies.py"
