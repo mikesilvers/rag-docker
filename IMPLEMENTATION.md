@@ -20660,7 +20660,8 @@ def _has_stored_listed_name(collection: str, documents: dict) -> bool:
     names = _listed_names(documents)
     # Only the property the check reads, not each chunk's text (#888, as #258).
     for obj in telemetry.iterate(wc.get_client().collections.get(collection).iterator,
-                                 include_vector=False, return_properties=["source_file"]):
+                                 include_vector=False, return_properties=["source_file"],
+                                 _early_close_outcome="ok"):
         filename = (obj.properties or {}).get("source_file")
         # A part counts for its original (#621).
         if isinstance(filename, str) and parts.resolve(filename, names) is not None:
@@ -77807,12 +77808,12 @@ def call(name, fn, /, *args, **kwargs):
         return fn(*args, **kwargs)
 
 
-def iterate(fn, /, *args, **kwargs):
+def iterate(fn, /, *args, _early_close_outcome="cancelled", **kwargs):
     # Admission is eager, execution lazy. An unconsumed iterator starts no work.
-    return _iterate(capture(), _job_token.get(), fn, args, kwargs)
+    return _iterate(capture(), _job_token.get(), fn, args, kwargs, _early_close_outcome)
 
 
-def _iterate(snapshot, job_token, fn, args, kwargs):
+def _iterate(snapshot, job_token, fn, args, kwargs, early_close_outcome):
     runtime, parent = snapshot
     current = None
     with bind(snapshot, job_token=job_token):
@@ -77862,7 +77863,10 @@ def _iterate(snapshot, job_token, fn, args, kwargs):
     except BaseException as exc:
         import asyncio
         with activate():
-            outcome("cancelled" if isinstance(exc, (asyncio.CancelledError, GeneratorExit)) else "error", exc, current)
+            if isinstance(exc, GeneratorExit) and early_close_outcome == "ok":
+                outcome("ok", target=current)
+            else:
+                outcome("cancelled" if isinstance(exc, (asyncio.CancelledError, GeneratorExit)) else "error", exc, current)
         raise
     finally:
         with activate():
@@ -79979,9 +79983,27 @@ class ReviewTracingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(delete.context.span_id, readback.context.span_id)
         self.wire()
 
+    async def test_verify_readback_has_dependency_spans(self):
+        record = {'id': '00000000-0000-0000-0000-000000000001',
+                  'properties': {'content': SECRET}, 'vector': [1.0]}
+        stored = NS(uuid=record['id'], properties=record['properties'],
+                    vector={'default': record['vector']})
+        collection = NS(iterator=lambda **kwargs: iter([stored]),
+                         query=NS(fetch_objects=lambda **kwargs: NS(objects=[stored])))
+        for exact, name in ((True, 'weaviate.iterate'), (False, 'weaviate.query')):
+            with self.subTest(exact=exact), batch_write.ExpectedRecords() as expected:
+                expected.capture([record])
+                with ot.bind((self.runtime, None)), ot.span('rag.ingest') as parent:
+                    self.assertEqual(expected.verify(collection, exact=exact), 1)
+                dependency = self.spans(name)[-1]
+                self.assertEqual(dependency.kind, trace.SpanKind.CLIENT)
+                self.assertEqual(dependency.parent.span_id, parent.get_span_context().span_id)
+        self.wire()
+
     async def test_tuning_listed_name_scan_has_iterator_span(self):
         obj = NS(properties={'source_file': 'notes.txt'})
-        collection = NS(iterator=lambda **kwargs: iter([obj]))
+        unneeded = NS(properties={'source_file': 'other.txt'})
+        collection = NS(iterator=lambda **kwargs: iter([obj, unneeded]))
         client = NS(collections=NS(get=lambda name: collection))
         with patch.object(wc, 'get_client', return_value=client), \
                 patch.object(tuning, '_listed_names', return_value={'notes.txt'}), \
@@ -79989,6 +80011,7 @@ class ReviewTracingTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(tuning._has_stored_listed_name('Synthetic', {}))
         span = self.spans('weaviate.iterate')[-1]
         self.assertEqual(span.parent.span_id, parent.get_span_context().span_id)
+        self.assertEqual(span.attributes['rag.outcome'], 'ok')
         self.wire()
 
     async def test_ollama_health_missing_models_is_error_without_exception(self):
@@ -81467,6 +81490,7 @@ def admin_post(admin, path):
 
 def main():
     global KEY
+    KEY = None
     assert os.environ.get('COMPOSE_PROJECT_NAME') == 'rag-verify'
     assert os.environ.get('RAG_VERIFY_TELEMETRY') == '1'
     assert API.startswith('http://localhost:') and API != 'http://localhost:8080/api'
@@ -81496,7 +81520,7 @@ def main():
         name = 'vfy-s-' + uuid.uuid4().hex[:8]
         status, raw, _ = auth_stack.code('POST', '/auth/service-principals',
             {'name':name, 'role':'engineer'}, token=admin)
-        assert status == 201, 'creating telemetry service principal failed: ' + auth_stack.error_code(raw)
+        assert status == 201, 'creating telemetry service principal failed: ' + (auth_stack.error_code(raw) or 'unknown')
         principal_created = True
         key_id, KEY = auth_stack.issue(admin, name)
         for c in collections:
@@ -82424,6 +82448,7 @@ if __name__ == '__main__':
 import importlib.util
 import json
 import copy
+from contextlib import contextmanager
 from pathlib import Path
 import threading
 import unittest
@@ -82626,6 +82651,54 @@ class ServiceIdentityTests(unittest.TestCase):
         self.assertEqual(post.call_args_list, [
             call('admin', 'vfy-s-test/keys/key-123/revoke'),
             call('admin', 'vfy-s-test/disable')])
+
+    @contextmanager
+    def _main_identity_patches(self, status, raw, issue_error=None):
+        m = self.m
+        m.API = 'http://localhost:8081'
+        m.KEY = 'stale-key'
+
+        def compose(*args, **kwargs):
+            if args[:2] == ('config', '--format'):
+                return json.dumps({'name':'rag-verify',
+                                   'services':{'otel-collector':{}, 'otel-capture':{}}})
+            if args[:2] == ('ps', '-q'):
+                return 'container-id\n'
+            return ''
+
+        runtime = {'HostConfig':{'PortBindings':{}},
+                   'Config':{'Labels':{'com.docker.compose.project':'rag-verify'}}}
+        with patch.dict(m.os.environ, {'COMPOSE_PROJECT_NAME':'rag-verify', 'RAG_VERIFY_TELEMETRY':'1'}), \
+             patch.object(m, 'owner'), patch.object(m, 'compose', side_effect=compose), \
+             patch.object(m.subprocess, 'check_output', return_value=json.dumps([runtime]).encode()), \
+             patch.object(m.auth_headers, 'session_token', return_value='admin'), \
+             patch.object(m.auth_stack, 'code', return_value=(status, raw, {})) as code, \
+             patch.object(m.auth_stack, 'issue', side_effect=issue_error) as issue, \
+             patch.object(m, 'sink'), patch.object(m, 'enabled'), \
+             patch.object(m, 'request') as request, patch.object(m, 'admin_post') as admin_post:
+            yield m, code, issue, request, admin_post
+
+    def test_main_failed_key_issue_disables_principal_without_key(self):
+        error = RuntimeError('key issuance refused')
+        with self._main_identity_patches(201, b'{}', issue_error=error) as (m, code, issue, request, admin_post):
+            with self.assertRaisesRegex(RuntimeError, 'key issuance refused'):
+                m.main()
+            self.assertIsNone(m.KEY)
+            code.assert_called_once()
+            issue.assert_called_once()
+            request.assert_not_called()
+            self.assertEqual(admin_post.call_count, 1)
+            self.assertTrue(admin_post.call_args.args[1].endswith('/disable'))
+
+    def test_main_refused_principal_creation_cleans_up_nothing_identity(self):
+        with self._main_identity_patches(403, b'{}') as (m, code, issue, request, admin_post):
+            with self.assertRaisesRegex(AssertionError, 'creating telemetry service principal failed: unknown'):
+                m.main()
+            self.assertIsNone(m.KEY)
+            code.assert_called_once()
+            issue.assert_not_called()
+            request.assert_not_called()
+            admin_post.assert_not_called()
 
 
 class SamplingTests(unittest.TestCase):
