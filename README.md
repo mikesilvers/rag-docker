@@ -70,7 +70,7 @@ To free the space a rebuild leaves behind, see [Freeing space after an update](#
 # 1. Clone the latest release and enter the project
 git clone --branch main https://github.com/mikesilvers/rag-docker.git
 cd rag-docker
-# Print the release you have, for example v1.5.0
+# Print the release you have, for example v1.5.1
 git describe --tags
 
 # 2. Start the stack. The first time takes about 15-25 minutes, and the command
@@ -1034,9 +1034,9 @@ one collection. Everything else still needs an account.
 
 > **Office network only.** Anyone who can reach the instance can ask questions
 > of the open collection, and get answers drawn from everything in it. Don't
-> expose an instance with this on to the internet: in v1.5.0 it is meant for an
-> office network only. A web page on another site can't use it (its browser
-> requests are refused), but any program on the network can.
+> expose an instance with this on to the internet: it is meant for an office
+> network only. A web page on another site can't use it (its browser requests
+> are refused), but any program on the network can.
 
 **1. Turn it on (the operator).** Add `docker-compose.anonymous-qa.yml` after
 the other files:
@@ -1492,7 +1492,7 @@ Coming from 1.1.0? Follow [Upgrading from 1.1.0 to 1.2.0](#upgrading-from-110-to
 
 Coming from 1.2.0? Read [Upgrading to 1.2.1](#upgrading-to-121-the-new-answering-model) first: the first start downloads a new answering model.
 
-Coming from 1.2.1 or later? Read the upgrade section of each release after yours first: [1.3.1](#upgrading-to-131-exports-are-encrypted-by-default), [1.4.0](#upgrading-to-140-new-settings-optional-native-ollama), [1.4.1](#upgrading-to-141-stricter-package-checks), [1.5.0](#upgrading-to-150-citation-dates-and-new-options).
+Coming from 1.2.1 or later? Read the upgrade section of each release after yours first: [1.3.1](#upgrading-to-131-exports-are-encrypted-by-default), [1.4.0](#upgrading-to-140-new-settings-optional-native-ollama), [1.4.1](#upgrading-to-141-stricter-package-checks), [1.5.0](#upgrading-to-150-citation-dates-and-new-options), [1.5.1](#upgrading-to-151-a-setting-for-thinking-models).
 
 ### 1. Get the new code
 
@@ -1513,7 +1513,7 @@ git tag --sort=-v:refname | head -n 1
 git describe --tags
 ```
 
-When the last two print the same name, for example `v1.5.0`, you have the latest release.
+When the last two print the same name, for example `v1.5.1`, you have the latest release.
 
 **Testing new code (`develop`), for testing only**
 
@@ -1943,6 +1943,11 @@ version](#updating-to-a-newer-version). Your data is kept.
   until you set it. Set it `"false"` to stop a thinking model, such as
   qwen3.5:9b on a newer Ollama, from reasoning before every answer: see
   [Faster answers from thinking models](#faster-answers-from-thinking-models).
+- **Telemetry (optional) is not complete in 1.5.1.** If you use the telemetry
+  overlay, read the note at the start of [Optional backend
+  telemetry](#optional-backend-telemetry) first.
+
+Nothing else in 1.5.1 needs a step of its own: the usual steps are enough.
 
 ## GPU acceleration (optional)
 
@@ -2247,7 +2252,7 @@ rag-docker/
 ├── docker-compose.external-ollama.yml # External (native) Ollama, opt-in (#673)
 ├── docker-compose.anthropic.yml # Hosted Claude as the answer model, opt-in (#1105)
 ├── docker-compose.references.yml # Exact references, opt-in (#1107)
-└── docker-compose.telemetry.yml # Optional telemetry Collector, opt-in (#285)
+└── docker-compose.telemetry.yml # Optional telemetry Collector, opt-in (#285); not complete yet, see "Optional backend telemetry"
 ```
 
 ## Exporting and importing a RAG
@@ -2580,8 +2585,9 @@ RAG_SKIP_SLOW=1 bash scripts/verify/stack.sh run  # skip LLM work, ~8 min, start
 
 The plain run skips 15 checks and says so: 11 that restart containers (set
 `RAG_ALLOW_RESTART=1` to run them) and 4 of optional modes, one each for
-`--telemetry`, `--lan`, `--query-only` and `--external-ollama`. Run it in a full
-clone: the Weaviate upgrade suite (25) reads the last release from
+`--telemetry`, `--lan`, `--query-only` and `--external-ollama`. Telemetry,
+which `--telemetry` tests, is not complete in v1.5.1 (see [Optional backend
+telemetry](#optional-backend-telemetry)). Run it in a full clone: the Weaviate upgrade suite (25) reads the last release from
 `origin/main`, which a `git clone --depth 1` of `develop` doesn't have.
 
 Runs the acceptance criteria in this project's specifications — ingest,
@@ -2910,6 +2916,20 @@ Overlap uses exact character windows, including internal whitespace-only windows
 
 ## Optional backend telemetry
 
+> **Telemetry is not complete yet.** It is unfinished in v1.5.1 and is
+> planned to be finished in v1.5.2. Known gaps: its acceptance criteria aren't
+> yet ticked with their evidence, and some tests are still missing (the
+> end-to-end check's failure paths, and the span of the readback after a batch
+> write); when tuning stops reading early, its span is recorded as `cancelled`
+> rather than `ok`; the example destination recipe
+> (`telemetry/collector-otlp.example.yaml`) accepts an `http://` destination
+> together with a header, so a header such as an API key could be sent
+> unencrypted: use an `https://` destination; and the offline packaging of the
+> Collector image needs Docker 28 or newer (as the prerequisites already ask)
+> and doesn't check the version first. The full lists are in
+> [#1089](https://github.com/mikesilvers/rag-docker/issues/1089) and
+> [#1208](https://github.com/mikesilvers/rag-docker/issues/1208).
+
 The API includes a private OpenTelemetry SDK lifecycle (#282), disabled by
 default. Request and worker tracing (#283), operational metrics and correlated
 logs (#284) and an optional local Collector (#285) are described below.
@@ -2932,7 +2952,7 @@ secret.
 | `RAG_OTEL_HEADERS_FILE` | Optional mounted UTF-8 JSON regular file containing `Authorization` and/or `X-Api-Key`; max 8 KiB, max 2 KiB per value |
 | `RAG_OTEL_CA_FILE` | Optional mounted PEM CA bundle (a regular file) for an HTTPS endpoint; max 1 MiB; replaces the bundled roots |
 | `RAG_OTEL_SERVICE_NAME` | `rag-api` |
-| `RAG_OTEL_SERVICE_VERSION` | `1.5.0` |
+| `RAG_OTEL_SERVICE_VERSION` | `1.5.1` |
 | `RAG_OTEL_ENVIRONMENT` | `development` |
 | `RAG_OTEL_TRACES`, `RAG_OTEL_LOGS`, `RAG_OTEL_METRICS` | Each `true`; exact booleans |
 | `RAG_OTEL_SAMPLE_RATIO` | `1.0`; finite 0–1, root-independent ratio sampling |
