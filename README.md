@@ -1034,9 +1034,9 @@ one collection. Everything else still needs an account.
 
 > **Office network only.** Anyone who can reach the instance can ask questions
 > of the open collection, and get answers drawn from everything in it. Don't
-> expose an instance with this on to the internet: in v1.5.0 it is meant for an
-> office network only. A web page on another site can't use it (its browser
-> requests are refused), but any program on the network can.
+> expose an instance with this on to the internet: it is meant for an office
+> network only. A web page on another site can't use it (its browser requests
+> are refused), but any program on the network can.
 
 **1. Turn it on (the operator).** Add `docker-compose.anonymous-qa.yml` after
 the other files:
