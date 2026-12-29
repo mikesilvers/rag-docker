@@ -70,7 +70,7 @@ To free the space a rebuild leaves behind, see [Freeing space after an update](#
 # 1. Clone the latest release and enter the project
 git clone --branch main https://github.com/mikesilvers/rag-docker.git
 cd rag-docker
-# Print the release you have, for example v1.5.1
+# Print the release you have, for example v1.5.2
 git describe --tags
 
 # 2. Start the stack. The first time takes about 15-25 minutes, and the command
@@ -1492,7 +1492,7 @@ Coming from 1.1.0? Follow [Upgrading from 1.1.0 to 1.2.0](#upgrading-from-110-to
 
 Coming from 1.2.0? Read [Upgrading to 1.2.1](#upgrading-to-121-the-new-answering-model) first: the first start downloads a new answering model.
 
-Coming from 1.2.1 or later? Read the upgrade section of each release after yours first: [1.3.1](#upgrading-to-131-exports-are-encrypted-by-default), [1.4.0](#upgrading-to-140-new-settings-optional-native-ollama), [1.4.1](#upgrading-to-141-stricter-package-checks), [1.5.0](#upgrading-to-150-citation-dates-and-new-options), [1.5.1](#upgrading-to-151-a-setting-for-thinking-models).
+Coming from 1.2.1 or later? Read the upgrade section of each release after yours first: [1.3.1](#upgrading-to-131-exports-are-encrypted-by-default), [1.4.0](#upgrading-to-140-new-settings-optional-native-ollama), [1.4.1](#upgrading-to-141-stricter-package-checks), [1.5.0](#upgrading-to-150-citation-dates-and-new-options), [1.5.1](#upgrading-to-151-a-setting-for-thinking-models), [1.5.2](#upgrading-to-152-telemetry-is-complete).
 
 ### 1. Get the new code
 
@@ -1513,7 +1513,7 @@ git tag --sort=-v:refname | head -n 1
 git describe --tags
 ```
 
-When the last two print the same name, for example `v1.5.1`, you have the latest release.
+When the last two print the same name, for example `v1.5.2`, you have the latest release.
 
 **Testing new code (`develop`), for testing only**
 
@@ -1945,6 +1945,25 @@ version](#updating-to-a-newer-version). Your data is kept.
   [Faster answers from thinking models](#faster-answers-from-thinking-models).
 
 Nothing else in 1.5.1 needs a step of its own: the usual steps are enough.
+
+### Upgrading to 1.5.2: telemetry is complete
+
+Update from 1.5.1 with the usual steps in [Updating to a newer
+version](#updating-to-a-newer-version). Your data is kept. Without the
+telemetry overlay, nothing else needs a step.
+
+- **Telemetry (optional) is complete in 1.5.2.** The note in 1.5.1 that it
+  wasn't is gone (#1089, #1208): see [Optional backend
+  telemetry](#optional-backend-telemetry).
+- **Your own destination with `telemetry/collector-otlp.example.yaml`:** the
+  example no longer reads `RAG_COLLECTOR_DESTINATION`. Copy it to a file of
+  your own, set its `otlp_http.endpoint` to your destination (HTTPS when the
+  headers carry credentials) and mount that copy instead, as
+  [telemetry/README.md](telemetry/README.md) says.
+- **Offline packaging with the Collector (`--telemetry`)** now refuses Docker
+  older than 28 before it starts. The prerequisites already ask for Docker 28.
+- **A change you may see, with no step:** when tuning stops reading listed
+  names early, its span is recorded as `ok`, not `cancelled`.
 
 ## GPU acceleration (optional)
 
@@ -2934,7 +2953,7 @@ secret.
 | `RAG_OTEL_HEADERS_FILE` | Optional mounted UTF-8 JSON regular file containing `Authorization` and/or `X-Api-Key`; max 8 KiB, max 2 KiB per value |
 | `RAG_OTEL_CA_FILE` | Optional mounted PEM CA bundle (a regular file) for an HTTPS endpoint; max 1 MiB; replaces the bundled roots |
 | `RAG_OTEL_SERVICE_NAME` | `rag-api` |
-| `RAG_OTEL_SERVICE_VERSION` | `1.5.1` |
+| `RAG_OTEL_SERVICE_VERSION` | `1.5.2` |
 | `RAG_OTEL_ENVIRONMENT` | `development` |
 | `RAG_OTEL_TRACES`, `RAG_OTEL_LOGS`, `RAG_OTEL_METRICS` | Each `true`; exact booleans |
 | `RAG_OTEL_SAMPLE_RATIO` | `1.0`; finite 0–1, root-independent ratio sampling |
