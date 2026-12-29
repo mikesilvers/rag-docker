@@ -1362,7 +1362,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `27_telemetry.sh` | optional Collector acceptance (#285, #517): default-disabled check and guarded enabled traces, metrics, logs and outage acceptance; run with `stack.sh run --telemetry` |
 | `telemetry_e2e.py` | full optional telemetry acceptance: pinned Collector startup, OTLP traces/metrics/logs, and outage/recovery behavior; invoked by `27_telemetry.sh` |
 | `telemetry_guard.py` | host-side policy checks for the resolved telemetry Compose overlay, pin, mounts, resource bounds and network isolation |
-| `collector_offline.py` | offline Collector packaging/install helper: narrows multi-platform saves to the inspected architecture, verifies pinned config/layers, and reconstructs a clean Docker archive |
+| `../collector_offline.py` | offline Collector packaging/install helper: narrows multi-platform saves to the inspected architecture, verifies pinned config/layers, and reconstructs a clean Docker archive |
 | `../tests/test_collector.py` | offline archive corruption and identity, installer preflight, Compose overlay/guard, Packager, and pinned operator-config validation regressions; registered by `01_infrastructure.sh` |
 | `../tests/test_telemetry_capture.py` | API-image capture receiver checks for OTLP evidence, resource identity and state transitions; registered by `01_infrastructure.sh` |
 | `../tests/test_telemetry_implementation.py` | embedded telemetry implementation copies match their source files; registered by `01_infrastructure.sh` |

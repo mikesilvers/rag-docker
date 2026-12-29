@@ -1023,12 +1023,12 @@ def call(name, fn, /, *args, **kwargs):
         return fn(*args, **kwargs)
 
 
-def iterate(fn, /, *args, **kwargs):
+def iterate(fn, /, *args, _early_close_outcome="cancelled", **kwargs):
     # Admission is eager, execution lazy. An unconsumed iterator starts no work.
-    return _iterate(capture(), _job_token.get(), fn, args, kwargs)
+    return _iterate(capture(), _job_token.get(), fn, args, kwargs, _early_close_outcome)
 
 
-def _iterate(snapshot, job_token, fn, args, kwargs):
+def _iterate(snapshot, job_token, fn, args, kwargs, early_close_outcome):
     runtime, parent = snapshot
     current = None
     with bind(snapshot, job_token=job_token):
@@ -1078,7 +1078,10 @@ def _iterate(snapshot, job_token, fn, args, kwargs):
     except BaseException as exc:
         import asyncio
         with activate():
-            outcome("cancelled" if isinstance(exc, (asyncio.CancelledError, GeneratorExit)) else "error", exc, current)
+            if isinstance(exc, GeneratorExit) and early_close_outcome == "ok":
+                outcome("ok", target=current)
+            else:
+                outcome("cancelled" if isinstance(exc, (asyncio.CancelledError, GeneratorExit)) else "error", exc, current)
         raise
     finally:
         with activate():

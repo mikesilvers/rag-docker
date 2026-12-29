@@ -122,6 +122,14 @@ def main():
         arch = inspected['Architecture']
         if arch not in PIN['config_ids'] or inspected['Os'] != 'linux':
             raise ValueError('local collector does not match trusted platform pin')
+        # --platform on docker image save requires Docker API 1.48 (28+).
+        apis = subprocess.check_output(['docker', 'version', '--format', '{{.Client.APIVersion}} {{.Server.APIVersion}}'], text=True).split()
+        try:
+            versions = [tuple(int(part) for part in api.split('.')) for api in apis]
+        except ValueError:
+            raise ValueError('cannot determine Docker API version for platform-specific save') from None
+        if len(versions) != 2 or any(len(version) != 2 or version < (1, 48) for version in versions):
+            raise ValueError('collector packaging requires Docker 28 or newer (API 1.48) for image save --platform')
         target = args.folder / 'collector.tar'
         # Local Id can be a config or index digest, depending on Docker's store.
         # Only the saved config/layer bytes establish the trusted identity.

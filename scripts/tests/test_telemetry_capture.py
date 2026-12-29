@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import copy
+from contextlib import contextmanager
 from pathlib import Path
 import threading
 import unittest
@@ -204,6 +205,54 @@ class ServiceIdentityTests(unittest.TestCase):
         self.assertEqual(post.call_args_list, [
             call('admin', 'vfy-s-test/keys/key-123/revoke'),
             call('admin', 'vfy-s-test/disable')])
+
+    @contextmanager
+    def _main_identity_patches(self, status, raw, issue_error=None):
+        m = self.m
+        m.API = 'http://localhost:8081'
+        m.KEY = 'stale-key'
+
+        def compose(*args, **kwargs):
+            if args[:2] == ('config', '--format'):
+                return json.dumps({'name':'rag-verify',
+                                   'services':{'otel-collector':{}, 'otel-capture':{}}})
+            if args[:2] == ('ps', '-q'):
+                return 'container-id\n'
+            return ''
+
+        runtime = {'HostConfig':{'PortBindings':{}},
+                   'Config':{'Labels':{'com.docker.compose.project':'rag-verify'}}}
+        with patch.dict(m.os.environ, {'COMPOSE_PROJECT_NAME':'rag-verify', 'RAG_VERIFY_TELEMETRY':'1'}), \
+             patch.object(m, 'owner'), patch.object(m, 'compose', side_effect=compose), \
+             patch.object(m.subprocess, 'check_output', return_value=json.dumps([runtime]).encode()), \
+             patch.object(m.auth_headers, 'session_token', return_value='admin'), \
+             patch.object(m.auth_stack, 'code', return_value=(status, raw, {})) as code, \
+             patch.object(m.auth_stack, 'issue', side_effect=issue_error) as issue, \
+             patch.object(m, 'sink'), patch.object(m, 'enabled'), \
+             patch.object(m, 'request') as request, patch.object(m, 'admin_post') as admin_post:
+            yield m, code, issue, request, admin_post
+
+    def test_main_failed_key_issue_disables_principal_without_key(self):
+        error = RuntimeError('key issuance refused')
+        with self._main_identity_patches(201, b'{}', issue_error=error) as (m, code, issue, request, admin_post):
+            with self.assertRaisesRegex(RuntimeError, 'key issuance refused'):
+                m.main()
+            self.assertIsNone(m.KEY)
+            code.assert_called_once()
+            issue.assert_called_once()
+            request.assert_not_called()
+            self.assertEqual(admin_post.call_count, 1)
+            self.assertTrue(admin_post.call_args.args[1].endswith('/disable'))
+
+    def test_main_refused_principal_creation_cleans_up_nothing_identity(self):
+        with self._main_identity_patches(403, b'{}') as (m, code, issue, request, admin_post):
+            with self.assertRaisesRegex(AssertionError, 'creating telemetry service principal failed: unknown'):
+                m.main()
+            self.assertIsNone(m.KEY)
+            code.assert_called_once()
+            issue.assert_not_called()
+            request.assert_not_called()
+            admin_post.assert_not_called()
 
 
 class SamplingTests(unittest.TestCase):

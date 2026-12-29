@@ -14,8 +14,8 @@ processors:
     send_batch_max_size: 128
 exporters:
   otlp_http:
-    # Authorization headers are sent to this destination; use an HTTPS endpoint.
-    endpoint: ${env:RAG_COLLECTOR_DESTINATION}
+    # Replace this origin in the operator-owned copy. Credentials require HTTPS.
+    endpoint: https://collector.example.invalid:4318
     compression: none
     headers: ${file:/run/secrets/otel-headers.yaml}
     timeout: 2s

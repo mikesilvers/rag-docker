@@ -127,8 +127,8 @@ class Offline(unittest.TestCase):
                     metadata = Path(self.temp.name)/'collector.json'
                     metadata.unlink(missing_ok=True)
                     with patch('sys.argv', ['collector_offline', 'package', self.temp.name]), \
-                         patch.object(self.module.subprocess, 'check_output', return_value=json.dumps([
-                             {'Id':identity, 'Architecture':'arm64', 'Os':'linux'}]).encode()), \
+                         patch.object(self.module.subprocess, 'check_output', side_effect=[json.dumps([
+                             {'Id':identity, 'Architecture':'arm64', 'Os':'linux'}]).encode(), '1.48 1.48']), \
                          patch.object(self.module.subprocess, 'run', side_effect=save):
                         if tampered:
                             with self.assertRaisesRegex(ValueError, 'layer differs'):
@@ -138,6 +138,34 @@ class Offline(unittest.TestCase):
                             self.module.main()
                             self.assertEqual(json.loads(metadata.read_text())['architecture'], 'arm64')
                             self.module.sanitize(Path(self.temp.name)/'collector.tar', self.output, 'arm64')
+
+    def test_package_requires_platform_save_support(self):
+        self.module.PIN['image'] = 'collector@sha256:' + 'a'*64
+        for version in ('1.47 1.48', '1.48 1.47', 'unavailable'):
+            with self.subTest(version=version), \
+                 patch('sys.argv', ['collector_offline', 'package', self.temp.name]), \
+                 patch.object(self.module.subprocess, 'check_output', side_effect=[
+                     json.dumps([{'Architecture':'arm64','Os':'linux'}]).encode(), version]), \
+                 patch.object(self.module.subprocess, 'run') as save:
+                with self.assertRaisesRegex(ValueError, 'Docker|Docker API'):
+                    self.module.main()
+                save.assert_not_called()
+                self.assertFalse((Path(self.temp.name)/'collector.tar').exists())
+
+    @unittest.skipUnless(os.environ.get('RAG_TEST_REAL_COLLECTOR_SAVE') == '1',
+                         'requires explicitly enabled local Docker integration')
+    def test_real_platform_save_and_prepare(self):
+        # Uses the locally pinned image only. No pull or containers.
+        pin = json.loads((ROOT/'telemetry/image.json').read_text())
+        module = load('real_collector_offline', 'scripts/collector_offline.py')
+        folder = Path(self.temp.name)
+        with patch('sys.argv', ['collector_offline', 'package', str(folder)]):
+            module.main()
+        with patch('sys.argv', ['collector_offline', 'prepare', str(folder), '--output', str(self.output)]):
+            module.main()
+        self.assertTrue(self.output.is_file())
+        self.assertEqual(json.loads((folder/'collector.json').read_text())['architecture'],
+                         json.loads(subprocess.check_output(['docker', 'image', 'inspect', pin['image']]))[0]['Architecture'])
 
     def test_compressed_layer_expansion_is_bounded(self):
         archive(self.input, self.config, gzip.compress(b'x'*100000))
@@ -324,6 +352,7 @@ class PythonGate(unittest.TestCase):
     def run_script(self, root, *args, old_python=False):
         if not old_python:
             (root/'bin/python3').unlink(missing_ok=True)
+            (root/'bin/python3').symlink_to(sys.executable)
         path = str(root/'bin') + os.pathsep + os.environ['PATH']
         return subprocess.run(['bash', *args], cwd=root, env={**os.environ, 'PATH': path}, text=True, capture_output=True)
 
