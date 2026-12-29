@@ -52,7 +52,7 @@ class Config:
     endpoint: str = field(default="", repr=False)
     headers: dict = field(default_factory=dict, repr=False)
     service: str = "rag-api"
-    version: str = "1.5.1"
+    version: str = "1.5.2"
     environment: str = "development"
     traces: bool = True
     logs: bool = True
@@ -153,7 +153,7 @@ class Config:
         if batch > queue:
             raise TelemetryConfigError("RAG_OTEL_BATCH_SIZE exceeds RAG_OTEL_QUEUE_SIZE")
         return cls(True, endpoint.rstrip("/"), headers,
-                   identifier("SERVICE_NAME", "rag-api"), identifier("SERVICE_VERSION", "1.5.1"),
+                   identifier("SERVICE_NAME", "rag-api"), identifier("SERVICE_VERSION", "1.5.2"),
                    identifier("ENVIRONMENT", "development"),
                    boolean("TRACES", True), boolean("LOGS", True), boolean("METRICS", True),
                    number("SAMPLE_RATIO", 1, 0, 1, False), queue, batch,
@@ -1023,12 +1023,12 @@ def call(name, fn, /, *args, **kwargs):
         return fn(*args, **kwargs)
 
 
-def iterate(fn, /, *args, **kwargs):
+def iterate(fn, /, *args, _early_close_outcome="cancelled", **kwargs):
     # Admission is eager, execution lazy. An unconsumed iterator starts no work.
-    return _iterate(capture(), _job_token.get(), fn, args, kwargs)
+    return _iterate(capture(), _job_token.get(), fn, args, kwargs, _early_close_outcome)
 
 
-def _iterate(snapshot, job_token, fn, args, kwargs):
+def _iterate(snapshot, job_token, fn, args, kwargs, early_close_outcome):
     runtime, parent = snapshot
     current = None
     with bind(snapshot, job_token=job_token):
@@ -1078,7 +1078,10 @@ def _iterate(snapshot, job_token, fn, args, kwargs):
     except BaseException as exc:
         import asyncio
         with activate():
-            outcome("cancelled" if isinstance(exc, (asyncio.CancelledError, GeneratorExit)) else "error", exc, current)
+            if isinstance(exc, GeneratorExit) and early_close_outcome == "ok":
+                outcome("ok", target=current)
+            else:
+                outcome("cancelled" if isinstance(exc, (asyncio.CancelledError, GeneratorExit)) else "error", exc, current)
         raise
     finally:
         with activate():

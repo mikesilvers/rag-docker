@@ -20660,7 +20660,8 @@ def _has_stored_listed_name(collection: str, documents: dict) -> bool:
     names = _listed_names(documents)
     # Only the property the check reads, not each chunk's text (#888, as #258).
     for obj in telemetry.iterate(wc.get_client().collections.get(collection).iterator,
-                                 include_vector=False, return_properties=["source_file"]):
+                                 include_vector=False, return_properties=["source_file"],
+                                 _early_close_outcome="ok"):
         filename = (obj.properties or {}).get("source_file")
         # A part counts for its original (#621).
         if isinstance(filename, str) and parts.resolve(filename, names) is not None:
@@ -28820,7 +28821,7 @@ CMD ["serve", "-s", "dist", "-l", "3000"]
 ```json
 {
   "name": "rag-ui",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "private": true,
   "type": "module",
   "scripts": {
@@ -36154,7 +36155,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `27_telemetry.sh` | optional Collector acceptance (#285, #517): default-disabled check and guarded enabled traces, metrics, logs and outage acceptance; run with `stack.sh run --telemetry` |
 | `telemetry_e2e.py` | full optional telemetry acceptance: pinned Collector startup, OTLP traces/metrics/logs, and outage/recovery behavior; invoked by `27_telemetry.sh` |
 | `telemetry_guard.py` | host-side policy checks for the resolved telemetry Compose overlay, pin, mounts, resource bounds and network isolation |
-| `collector_offline.py` | offline Collector packaging/install helper: narrows multi-platform saves to the inspected architecture, verifies pinned config/layers, and reconstructs a clean Docker archive |
+| `../collector_offline.py` | offline Collector packaging/install helper: narrows multi-platform saves to the inspected architecture, verifies pinned config/layers, and reconstructs a clean Docker archive |
 | `../tests/test_collector.py` | offline archive corruption and identity, installer preflight, Compose overlay/guard, Packager, and pinned operator-config validation regressions; registered by `01_infrastructure.sh` |
 | `../tests/test_telemetry_capture.py` | API-image capture receiver checks for OTLP evidence, resource identity and state transitions; registered by `01_infrastructure.sh` |
 | `../tests/test_telemetry_implementation.py` | embedded telemetry implementation copies match their source files; registered by `01_infrastructure.sh` |
@@ -37042,6 +37043,7 @@ exit "$overall"
 #   bash scripts/verify/stack.sh run [--checkout DIR] [--telemetry [--telemetry-pin FILE] | --lan | --query-only | --external-ollama] [suite ...]
 #   bash scripts/verify/stack.sh up [--checkout DIR] [--telemetry [--telemetry-pin FILE] | --lan | --query-only | --external-ollama]
 #   bash scripts/verify/stack.sh down
+#   telemetry-mode and query-only-mode are internal commands for locked suites.
 #
 # `run` brings the verify project up, runs that checkout's all.sh against it
 # (RAG_SKIP_SLOW and RAG_ALLOW_RESTART pass through) and always tears it down,
@@ -76835,7 +76837,7 @@ class Config:
     endpoint: str = field(default="", repr=False)
     headers: dict = field(default_factory=dict, repr=False)
     service: str = "rag-api"
-    version: str = "1.5.1"
+    version: str = "1.5.2"
     environment: str = "development"
     traces: bool = True
     logs: bool = True
@@ -76936,7 +76938,7 @@ class Config:
         if batch > queue:
             raise TelemetryConfigError("RAG_OTEL_BATCH_SIZE exceeds RAG_OTEL_QUEUE_SIZE")
         return cls(True, endpoint.rstrip("/"), headers,
-                   identifier("SERVICE_NAME", "rag-api"), identifier("SERVICE_VERSION", "1.5.1"),
+                   identifier("SERVICE_NAME", "rag-api"), identifier("SERVICE_VERSION", "1.5.2"),
                    identifier("ENVIRONMENT", "development"),
                    boolean("TRACES", True), boolean("LOGS", True), boolean("METRICS", True),
                    number("SAMPLE_RATIO", 1, 0, 1, False), queue, batch,
@@ -77806,12 +77808,12 @@ def call(name, fn, /, *args, **kwargs):
         return fn(*args, **kwargs)
 
 
-def iterate(fn, /, *args, **kwargs):
+def iterate(fn, /, *args, _early_close_outcome="cancelled", **kwargs):
     # Admission is eager, execution lazy. An unconsumed iterator starts no work.
-    return _iterate(capture(), _job_token.get(), fn, args, kwargs)
+    return _iterate(capture(), _job_token.get(), fn, args, kwargs, _early_close_outcome)
 
 
-def _iterate(snapshot, job_token, fn, args, kwargs):
+def _iterate(snapshot, job_token, fn, args, kwargs, early_close_outcome):
     runtime, parent = snapshot
     current = None
     with bind(snapshot, job_token=job_token):
@@ -77861,7 +77863,10 @@ def _iterate(snapshot, job_token, fn, args, kwargs):
     except BaseException as exc:
         import asyncio
         with activate():
-            outcome("cancelled" if isinstance(exc, (asyncio.CancelledError, GeneratorExit)) else "error", exc, current)
+            if isinstance(exc, GeneratorExit) and early_close_outcome == "ok":
+                outcome("ok", target=current)
+            else:
+                outcome("cancelled" if isinstance(exc, (asyncio.CancelledError, GeneratorExit)) else "error", exc, current)
         raise
     finally:
         with activate():
@@ -78254,7 +78259,7 @@ class TelemetryTests(unittest.TestCase):
                 self.assertNotIn(SECRET.encode(), body)
             traces = ExportTraceServiceRequest.FromString(by_path['/v1/traces'])
             resource = {a.key: a.value.string_value for a in traces.resource_spans[0].resource.attributes}
-            self.assertEqual(resource, {'service.name':'rag-api', 'service.version':'1.5.1', 'deployment.environment.name':'development'})
+            self.assertEqual(resource, {'service.name':'rag-api', 'service.version':'1.5.2', 'deployment.environment.name':'development'})
             span = traces.resource_spans[0].scope_spans[0].spans[0]
             self.assertEqual(span.name, 'rag.operation')
             self.assertFalse(span.events);self.assertFalse(span.links);self.assertFalse(span.status.message)
@@ -78344,7 +78349,7 @@ class TelemetryTests(unittest.TestCase):
                 processor = runtime._providers[0]._multi_log_record_processor._log_record_processors[0]._batch_processor
                 self.assertEqual(len(processor._queue), 2)
                 for queued in processor._queue:
-                    self.assertEqual(dict(queued.resource.attributes), {'service.name':'rag-api', 'service.version':'1.5.1', 'deployment.environment.name':'development'})
+                    self.assertEqual(dict(queued.resource.attributes), {'service.name':'rag-api', 'service.version':'1.5.2', 'deployment.environment.name':'development'})
                     self.assertFalse(queued.resource.schema_url)
                     self.assertEqual(queued.instrumentation_scope.name, 'rag.telemetry')
                     self.assertFalse(queued.instrumentation_scope.version)
@@ -79978,9 +79983,27 @@ class ReviewTracingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(delete.context.span_id, readback.context.span_id)
         self.wire()
 
+    async def test_verify_readback_has_dependency_spans(self):
+        record = {'id': '00000000-0000-0000-0000-000000000001',
+                  'properties': {'content': SECRET}, 'vector': [1.0]}
+        stored = NS(uuid=record['id'], properties=record['properties'],
+                    vector={'default': record['vector']})
+        collection = NS(iterator=lambda **kwargs: iter([stored]),
+                         query=NS(fetch_objects=lambda **kwargs: NS(objects=[stored])))
+        for exact, name in ((True, 'weaviate.iterate'), (False, 'weaviate.query')):
+            with self.subTest(exact=exact), batch_write.ExpectedRecords() as expected:
+                expected.capture([record])
+                with ot.bind((self.runtime, None)), ot.span('rag.ingest') as parent:
+                    self.assertEqual(expected.verify(collection, exact=exact), 1)
+                dependency = self.spans(name)[-1]
+                self.assertEqual(dependency.kind, trace.SpanKind.CLIENT)
+                self.assertEqual(dependency.parent.span_id, parent.get_span_context().span_id)
+        self.wire()
+
     async def test_tuning_listed_name_scan_has_iterator_span(self):
         obj = NS(properties={'source_file': 'notes.txt'})
-        collection = NS(iterator=lambda **kwargs: iter([obj]))
+        unneeded = NS(properties={'source_file': 'other.txt'})
+        collection = NS(iterator=lambda **kwargs: iter([obj, unneeded]))
         client = NS(collections=NS(get=lambda name: collection))
         with patch.object(wc, 'get_client', return_value=client), \
                 patch.object(tuning, '_listed_names', return_value={'notes.txt'}), \
@@ -79988,6 +80011,7 @@ class ReviewTracingTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(tuning._has_stored_listed_name('Synthetic', {}))
         span = self.spans('weaviate.iterate')[-1]
         self.assertEqual(span.parent.span_id, parent.get_span_context().span_id)
+        self.assertEqual(span.attributes['rag.outcome'], 'ok')
         self.wire()
 
     async def test_ollama_health_missing_models_is_error_without_exception(self):
@@ -81466,6 +81490,7 @@ def admin_post(admin, path):
 
 def main():
     global KEY
+    KEY = None
     assert os.environ.get('COMPOSE_PROJECT_NAME') == 'rag-verify'
     assert os.environ.get('RAG_VERIFY_TELEMETRY') == '1'
     assert API.startswith('http://localhost:') and API != 'http://localhost:8080/api'
@@ -81495,7 +81520,7 @@ def main():
         name = 'vfy-s-' + uuid.uuid4().hex[:8]
         status, raw, _ = auth_stack.code('POST', '/auth/service-principals',
             {'name':name, 'role':'engineer'}, token=admin)
-        assert status == 201, 'creating telemetry service principal failed: ' + auth_stack.error_code(raw)
+        assert status == 201, 'creating telemetry service principal failed: ' + (auth_stack.error_code(raw) or 'unknown')
         principal_created = True
         key_id, KEY = auth_stack.issue(admin, name)
         for c in collections:
@@ -81775,6 +81800,14 @@ def main():
         arch = inspected['Architecture']
         if arch not in PIN['config_ids'] or inspected['Os'] != 'linux':
             raise ValueError('local collector does not match trusted platform pin')
+        # --platform on docker image save requires Docker API 1.48 (28+).
+        apis = subprocess.check_output(['docker', 'version', '--format', '{{.Client.APIVersion}} {{.Server.APIVersion}}'], text=True).split()
+        try:
+            versions = [tuple(int(part) for part in api.split('.')) for api in apis]
+        except ValueError:
+            raise ValueError('cannot determine Docker API version for platform-specific save') from None
+        if len(versions) != 2 or any(len(version) != 2 or version < (1, 48) for version in versions):
+            raise ValueError('collector packaging requires Docker 28 or newer (API 1.48) for image save --platform')
         target = args.folder / 'collector.tar'
         # Local Id can be a config or index digest, depending on Docker's store.
         # Only the saved config/layer bytes establish the trusted identity.
@@ -81967,8 +82000,8 @@ class Offline(unittest.TestCase):
                     metadata = Path(self.temp.name)/'collector.json'
                     metadata.unlink(missing_ok=True)
                     with patch('sys.argv', ['collector_offline', 'package', self.temp.name]), \
-                         patch.object(self.module.subprocess, 'check_output', return_value=json.dumps([
-                             {'Id':identity, 'Architecture':'arm64', 'Os':'linux'}]).encode()), \
+                         patch.object(self.module.subprocess, 'check_output', side_effect=[json.dumps([
+                             {'Id':identity, 'Architecture':'arm64', 'Os':'linux'}]).encode(), '1.48 1.48']), \
                          patch.object(self.module.subprocess, 'run', side_effect=save):
                         if tampered:
                             with self.assertRaisesRegex(ValueError, 'layer differs'):
@@ -81978,6 +82011,34 @@ class Offline(unittest.TestCase):
                             self.module.main()
                             self.assertEqual(json.loads(metadata.read_text())['architecture'], 'arm64')
                             self.module.sanitize(Path(self.temp.name)/'collector.tar', self.output, 'arm64')
+
+    def test_package_requires_platform_save_support(self):
+        self.module.PIN['image'] = 'collector@sha256:' + 'a'*64
+        for version in ('1.47 1.48', '1.48 1.47', 'unavailable'):
+            with self.subTest(version=version), \
+                 patch('sys.argv', ['collector_offline', 'package', self.temp.name]), \
+                 patch.object(self.module.subprocess, 'check_output', side_effect=[
+                     json.dumps([{'Architecture':'arm64','Os':'linux'}]).encode(), version]), \
+                 patch.object(self.module.subprocess, 'run') as save:
+                with self.assertRaisesRegex(ValueError, 'Docker|Docker API'):
+                    self.module.main()
+                save.assert_not_called()
+                self.assertFalse((Path(self.temp.name)/'collector.tar').exists())
+
+    @unittest.skipUnless(os.environ.get('RAG_TEST_REAL_COLLECTOR_SAVE') == '1',
+                         'requires explicitly enabled local Docker integration')
+    def test_real_platform_save_and_prepare(self):
+        # Uses the locally pinned image only. No pull or containers.
+        pin = json.loads((ROOT/'telemetry/image.json').read_text())
+        module = load('real_collector_offline', 'scripts/collector_offline.py')
+        folder = Path(self.temp.name)
+        with patch('sys.argv', ['collector_offline', 'package', str(folder)]):
+            module.main()
+        with patch('sys.argv', ['collector_offline', 'prepare', str(folder), '--output', str(self.output)]):
+            module.main()
+        self.assertTrue(self.output.is_file())
+        self.assertEqual(json.loads((folder/'collector.json').read_text())['architecture'],
+                         json.loads(subprocess.check_output(['docker', 'image', 'inspect', pin['image']]))[0]['Architecture'])
 
     def test_compressed_layer_expansion_is_bounded(self):
         archive(self.input, self.config, gzip.compress(b'x'*100000))
@@ -82164,6 +82225,7 @@ class PythonGate(unittest.TestCase):
     def run_script(self, root, *args, old_python=False):
         if not old_python:
             (root/'bin/python3').unlink(missing_ok=True)
+            (root/'bin/python3').symlink_to(sys.executable)
         path = str(root/'bin') + os.pathsep + os.environ['PATH']
         return subprocess.run(['bash', *args], cwd=root, env={**os.environ, 'PATH': path}, text=True, capture_output=True)
 
@@ -82386,6 +82448,7 @@ if __name__ == '__main__':
 import importlib.util
 import json
 import copy
+from contextlib import contextmanager
 from pathlib import Path
 import threading
 import unittest
@@ -82589,6 +82652,54 @@ class ServiceIdentityTests(unittest.TestCase):
             call('admin', 'vfy-s-test/keys/key-123/revoke'),
             call('admin', 'vfy-s-test/disable')])
 
+    @contextmanager
+    def _main_identity_patches(self, status, raw, issue_error=None):
+        m = self.m
+        m.API = 'http://localhost:8081'
+        m.KEY = 'stale-key'
+
+        def compose(*args, **kwargs):
+            if args[:2] == ('config', '--format'):
+                return json.dumps({'name':'rag-verify',
+                                   'services':{'otel-collector':{}, 'otel-capture':{}}})
+            if args[:2] == ('ps', '-q'):
+                return 'container-id\n'
+            return ''
+
+        runtime = {'HostConfig':{'PortBindings':{}},
+                   'Config':{'Labels':{'com.docker.compose.project':'rag-verify'}}}
+        with patch.dict(m.os.environ, {'COMPOSE_PROJECT_NAME':'rag-verify', 'RAG_VERIFY_TELEMETRY':'1'}), \
+             patch.object(m, 'owner'), patch.object(m, 'compose', side_effect=compose), \
+             patch.object(m.subprocess, 'check_output', return_value=json.dumps([runtime]).encode()), \
+             patch.object(m.auth_headers, 'session_token', return_value='admin'), \
+             patch.object(m.auth_stack, 'code', return_value=(status, raw, {})) as code, \
+             patch.object(m.auth_stack, 'issue', side_effect=issue_error) as issue, \
+             patch.object(m, 'sink'), patch.object(m, 'enabled'), \
+             patch.object(m, 'request') as request, patch.object(m, 'admin_post') as admin_post:
+            yield m, code, issue, request, admin_post
+
+    def test_main_failed_key_issue_disables_principal_without_key(self):
+        error = RuntimeError('key issuance refused')
+        with self._main_identity_patches(201, b'{}', issue_error=error) as (m, code, issue, request, admin_post):
+            with self.assertRaisesRegex(RuntimeError, 'key issuance refused'):
+                m.main()
+            self.assertIsNone(m.KEY)
+            code.assert_called_once()
+            issue.assert_called_once()
+            request.assert_not_called()
+            self.assertEqual(admin_post.call_count, 1)
+            self.assertTrue(admin_post.call_args.args[1].endswith('/disable'))
+
+    def test_main_refused_principal_creation_cleans_up_nothing_identity(self):
+        with self._main_identity_patches(403, b'{}') as (m, code, issue, request, admin_post):
+            with self.assertRaisesRegex(AssertionError, 'creating telemetry service principal failed: unknown'):
+                m.main()
+            self.assertIsNone(m.KEY)
+            code.assert_called_once()
+            issue.assert_not_called()
+            request.assert_not_called()
+            admin_post.assert_not_called()
+
 
 class SamplingTests(unittest.TestCase):
     def setUp(self):
@@ -82669,7 +82780,7 @@ services:
     environment:
       RAG_OTEL_ENABLED: "${RAG_VERIFY_OTEL_ENABLED:-true}"
       RAG_OTEL_PROTOCOL: http/protobuf
-      RAG_OTEL_SERVICE_VERSION: "1.5.1"
+      RAG_OTEL_SERVICE_VERSION: "1.5.2"
       RAG_OTEL_QUEUE_SIZE: "256"
       RAG_OTEL_BATCH_SIZE: "64"
       RAG_OTEL_ENDPOINT: http://otel-collector:4318
@@ -84972,7 +85083,7 @@ services:
       RAG_OTEL_ENDPOINT: "${RAG_OTEL_ENDPOINT:-http://otel-collector:4318}"
       RAG_OTEL_PROTOCOL: "${RAG_OTEL_PROTOCOL:-http/protobuf}"
       RAG_OTEL_SERVICE_NAME: "${RAG_OTEL_SERVICE_NAME:-rag-api}"
-      RAG_OTEL_SERVICE_VERSION: "${RAG_OTEL_SERVICE_VERSION:-1.5.1}"
+      RAG_OTEL_SERVICE_VERSION: "${RAG_OTEL_SERVICE_VERSION:-1.5.2}"
       RAG_OTEL_ENVIRONMENT: "${RAG_OTEL_ENVIRONMENT:-development}"
       RAG_OTEL_TRACES: "${RAG_OTEL_TRACES:-true}"
       RAG_OTEL_LOGS: "${RAG_OTEL_LOGS:-true}"

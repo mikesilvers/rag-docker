@@ -428,6 +428,7 @@ def admin_post(admin, path):
 
 def main():
     global KEY
+    KEY = None
     assert os.environ.get('COMPOSE_PROJECT_NAME') == 'rag-verify'
     assert os.environ.get('RAG_VERIFY_TELEMETRY') == '1'
     assert API.startswith('http://localhost:') and API != 'http://localhost:8080/api'
@@ -457,7 +458,7 @@ def main():
         name = 'vfy-s-' + uuid.uuid4().hex[:8]
         status, raw, _ = auth_stack.code('POST', '/auth/service-principals',
             {'name':name, 'role':'engineer'}, token=admin)
-        assert status == 201, 'creating telemetry service principal failed: ' + auth_stack.error_code(raw)
+        assert status == 201, 'creating telemetry service principal failed: ' + (auth_stack.error_code(raw) or 'unknown')
         principal_created = True
         key_id, KEY = auth_stack.issue(admin, name)
         for c in collections:

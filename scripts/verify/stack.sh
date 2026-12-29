@@ -6,6 +6,7 @@
 #   bash scripts/verify/stack.sh run [--checkout DIR] [--telemetry [--telemetry-pin FILE] | --lan | --query-only | --external-ollama] [suite ...]
 #   bash scripts/verify/stack.sh up [--checkout DIR] [--telemetry [--telemetry-pin FILE] | --lan | --query-only | --external-ollama]
 #   bash scripts/verify/stack.sh down
+#   telemetry-mode and query-only-mode are internal commands for locked suites.
 #
 # `run` brings the verify project up, runs that checkout's all.sh against it
 # (RAG_SKIP_SLOW and RAG_ALLOW_RESTART pass through) and always tears it down,

@@ -78,9 +78,27 @@ class ReviewTracingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(delete.context.span_id, readback.context.span_id)
         self.wire()
 
+    async def test_verify_readback_has_dependency_spans(self):
+        record = {'id': '00000000-0000-0000-0000-000000000001',
+                  'properties': {'content': SECRET}, 'vector': [1.0]}
+        stored = NS(uuid=record['id'], properties=record['properties'],
+                    vector={'default': record['vector']})
+        collection = NS(iterator=lambda **kwargs: iter([stored]),
+                         query=NS(fetch_objects=lambda **kwargs: NS(objects=[stored])))
+        for exact, name in ((True, 'weaviate.iterate'), (False, 'weaviate.query')):
+            with self.subTest(exact=exact), batch_write.ExpectedRecords() as expected:
+                expected.capture([record])
+                with ot.bind((self.runtime, None)), ot.span('rag.ingest') as parent:
+                    self.assertEqual(expected.verify(collection, exact=exact), 1)
+                dependency = self.spans(name)[-1]
+                self.assertEqual(dependency.kind, trace.SpanKind.CLIENT)
+                self.assertEqual(dependency.parent.span_id, parent.get_span_context().span_id)
+        self.wire()
+
     async def test_tuning_listed_name_scan_has_iterator_span(self):
         obj = NS(properties={'source_file': 'notes.txt'})
-        collection = NS(iterator=lambda **kwargs: iter([obj]))
+        unneeded = NS(properties={'source_file': 'other.txt'})
+        collection = NS(iterator=lambda **kwargs: iter([obj, unneeded]))
         client = NS(collections=NS(get=lambda name: collection))
         with patch.object(wc, 'get_client', return_value=client), \
                 patch.object(tuning, '_listed_names', return_value={'notes.txt'}), \
@@ -88,6 +106,7 @@ class ReviewTracingTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(tuning._has_stored_listed_name('Synthetic', {}))
         span = self.spans('weaviate.iterate')[-1]
         self.assertEqual(span.parent.span_id, parent.get_span_context().span_id)
+        self.assertEqual(span.attributes['rag.outcome'], 'ok')
         self.wire()
 
     async def test_ollama_health_missing_models_is_error_without_exception(self):
