@@ -53213,6 +53213,10 @@ class CollectionNameLengthTests(AccessTestCase):
             "POST /goldstandard/generate": ("post", "/goldstandard/generate", {"collection": over}),
             "POST /tune/reindex": ("post", "/tune/reindex", {"collection": over}),
             "POST /prepare/import": ("post", "/prepare/import", {"collection": over, "all": True}),
+            "POST /ingest/config": ("post", "/ingest/config", {"collection": over}),
+            "POST /tune/rechunk": ("post", "/tune/rechunk", {"collection": over}),
+            "POST /tune/reembed": ("post", "/tune/reembed", {"collection": over}),
+            "PUT /anonymous-qa/settings": ("put", "/anonymous-qa/settings", {"collection": over}),
         }
         for where, (method, url, body) in requests.items():
             with self.subTest(where=where):
