@@ -953,10 +953,15 @@ without the overlay below, nothing changes and nothing is sent.
 > questions, and each question that reaches Claude makes two billed calls (its
 > rewrite and its answer). This platform limits neither their length nor their
 > number, so use a separate API key, in a workspace of its own with a spend
-> limit set in the Anthropic Console. How long Anthropic keeps the data, and
-> what it may do with it, is set by its terms, not by this platform: read
-> [API and data retention](https://platform.claude.com/docs/en/manage-claude/api-and-data-retention)
-> and [how long data is stored](https://privacy.claude.com/en/articles/7996866-how-long-do-you-store-my-organization-s-data)
+> limit set in the Anthropic Console. With [anonymous
+> questions](#anonymous-questions-one-collection) turned on
+> (`docker-compose.anonymous-qa.yml`), visitors with no account can also ask the
+> one opened collection: their questions reach Claude and are billed to you too,
+> within the limits set there. How long Anthropic keeps the data, and what it
+> may do with it, is set by its terms, not by this platform: read [API and data
+> retention](https://platform.claude.com/docs/en/manage-claude/api-and-data-retention)
+> and [how long data is
+> stored](https://privacy.claude.com/en/articles/7996866-how-long-do-you-store-my-organization-s-data)
 > first, and tell the people who ask questions here.
 
 What stays here: your document files, embeddings, the vector store, retrieval,
@@ -1307,7 +1312,7 @@ Please check the reference and ask again.
 | both | `verse 4:8` or `§ 12-301` with no name, when the source has only one name |
 
 - **Only exact entries count.** `12-301(a)` isn't found when the file holds only `12-301`, and neither is a range with a verse missing inside it. A text missing at the end of a chapter, or a section missing inside a range of sections, can't be noticed: the file doesn't say it should be there.
-- **Another name is never taken for yours.** `2 Rivers 4:8` or `Upper Rivers 4:8` isn't `Rivers 4:8`. When in doubt the reply is "not found", so a question can be refused that a person would understand.
+- **Another name is never taken for yours.** `2 Rivers 4:8` or `Upper Rivers 4:8` isn't `Rivers 4:8`. When in doubt the reply is "not found", so a question can be refused that a person would understand. The one exception: a four-digit number in front of a known name is read as a year, so `1000 Rivers 4:8` is `Rivers 4:8`; a three- or five-digit number, as in `12024 Rivers 4:8`, still makes another name.
 - **Not looked up:** a whole chapter or book, a bare `4:8`, a time or score with no capitalized word right before it ("at 4:30", "won 3:1"), and "section 5 of our lease". The model answers those from the passages, as without a source. A time or ratio right after a capitalized word, as in "Room 4:30" or "Water 3:1", reads like a reference to a name the file doesn't have, and gets "not found".
 - **Limits.** One question can ask for 20 references, 50 texts and 20000 characters.
 - **The model's part is still the model's.** It is told which references are already shown and not to repeat them, but it can quote a text from the passages, and get it wrong. Only the part above "Answer from the documents:" is exact. API clients get that part alone in `reference_text`.
