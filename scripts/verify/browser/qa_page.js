@@ -281,10 +281,11 @@ function noCollectionsCases() {
   return cases;
 }
 
-// An answer loads no image: the address of one could carry the question to
-// another site (#1158).
+// An answer loads no image and links nowhere: the address of either could carry
+// the question to another site (#1158, #1179).
 function imageCases() {
   const held = [];
+  const linkHeld = [];
   const question = 'What is the secret plan?';
   return [{
     name: "An image in an answer isn't loaded: its description is shown, with the rest of the answer",
@@ -305,6 +306,21 @@ function imageCases() {
       assert.deepEqual(asked.filter(url => url.includes('images.invalid')), [], 'the browser asked another site for an image');
       assert.deepEqual(got, { images: 0, bold: 'before', text: ['Text before.', 'the plan', 'Text after.'] });
     },
+  }, {
+    name: "A link in an answer doesn't navigate: its text is shown, with the rest of the answer",
+    open: qaOpen(linkHeld),
+    run: async s => {
+      await ready(s.page);
+      await ask(s.page, question);
+      await untilQueries(s, 1);
+      const link = `[the plan](https://links.invalid/p?q=${encodeURIComponent(question)})`;
+      await release(s, linkHeld[0], json(200, reply(`Text before. ${link} Text after.`)), question);
+      const got = await s.page.evaluate(() => ({
+        links: document.querySelectorAll('.prose a').length,
+        text: document.querySelector('.prose').innerText.trim(),
+      }));
+      assert.deepEqual(got, { links: 0, text: 'Text before. the plan Text after.' });
+    },
   }];
 }
 
@@ -312,7 +328,7 @@ async function runQaPageTests(browser, baseUrl, reporter) {
   S.BASE = baseUrl;
   await S.runCases(browser, baseUrl, reporter, 'Q&A answers belong to their query and collection (#511)', qaCases());
   await S.runCases(browser, baseUrl, reporter, 'Q&A page with no collections (#1128)', noCollectionsCases());
-  await S.runCases(browser, baseUrl, reporter, 'Images in a Q&A answer (#1158)', imageCases());
+  await S.runCases(browser, baseUrl, reporter, 'Images and links in a Q&A answer (#1158, #1179)', imageCases());
 }
 
 module.exports = { runQaPageTests };

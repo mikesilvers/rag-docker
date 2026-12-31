@@ -30745,9 +30745,13 @@ import { useRole } from '../context/AuthContext'
 import { useQueryConfig } from '../context/QueryConfigContext'
 import CitationsPanel from '../components/CitationsPanel'
 
-// An answer loads no image: the model can be told to write one, and its address
-// could carry the question to another site (#1158). Its description is shown.
-const NO_IMAGES: Components = { img: ({ alt }) => <>{alt}</> }
+// An answer loads no image and links nowhere: the model can be told to write
+// either, and its address could carry the question to another site (#1158,
+// #1179). An image shows its description, a link its text.
+const PLAIN_ANSWER: Components = {
+  img: ({ alt }) => <>{alt}</>,
+  a: ({ children }) => <>{children}</>,
+}
 
 export default function QAPage() {
   const { role } = useRole()
@@ -30902,7 +30906,7 @@ export default function QAPage() {
           )}
           {modelAnswer && (
             <div className="prose prose-sm max-w-none">
-              <ReactMarkdown components={NO_IMAGES}>{modelAnswer}</ReactMarkdown>
+              <ReactMarkdown components={PLAIN_ANSWER}>{modelAnswer}</ReactMarkdown>
             </div>
           )}
           {modelAnswer && latency && (
@@ -35739,7 +35743,8 @@ shown) with no estimate.
 `scripts/tests/test_delete_busy.py` (#40) checks that `DELETE /collections/{name}` answers
 `409 COLLECTION_BUSY`, naming the job, while an ingest, export, import, tune or gold-standard
 generation job is active, and that each kind's registration ends before its status turns
-terminal. The request orderings are arranged with events: a job registered before the
+terminal. For an export or a tune, the collection's slot is free by then too, so a new job
+of the collection is accepted as soon as the first reads a terminal status (#1162). The request orderings are arranged with events: a job registered before the
 delete, one registered while the delete waits for the writer guard (refused within a
 second, not after the job), one registered once it holds the guard, and a job admitted
 after a completed delete, which fails with "collection '<name>' was deleted while this job
@@ -76401,10 +76406,11 @@ function noCollectionsCases() {
   return cases;
 }
 
-// An answer loads no image: the address of one could carry the question to
-// another site (#1158).
+// An answer loads no image and links nowhere: the address of either could carry
+// the question to another site (#1158, #1179).
 function imageCases() {
   const held = [];
+  const linkHeld = [];
   const question = 'What is the secret plan?';
   return [{
     name: "An image in an answer isn't loaded: its description is shown, with the rest of the answer",
@@ -76425,6 +76431,21 @@ function imageCases() {
       assert.deepEqual(asked.filter(url => url.includes('images.invalid')), [], 'the browser asked another site for an image');
       assert.deepEqual(got, { images: 0, bold: 'before', text: ['Text before.', 'the plan', 'Text after.'] });
     },
+  }, {
+    name: "A link in an answer doesn't navigate: its text is shown, with the rest of the answer",
+    open: qaOpen(linkHeld),
+    run: async s => {
+      await ready(s.page);
+      await ask(s.page, question);
+      await untilQueries(s, 1);
+      const link = `[the plan](https://links.invalid/p?q=${encodeURIComponent(question)})`;
+      await release(s, linkHeld[0], json(200, reply(`Text before. ${link} Text after.`)), question);
+      const got = await s.page.evaluate(() => ({
+        links: document.querySelectorAll('.prose a').length,
+        text: document.querySelector('.prose').innerText.trim(),
+      }));
+      assert.deepEqual(got, { links: 0, text: 'Text before. the plan Text after.' });
+    },
   }];
 }
 
@@ -76432,7 +76453,7 @@ async function runQaPageTests(browser, baseUrl, reporter) {
   S.BASE = baseUrl;
   await S.runCases(browser, baseUrl, reporter, 'Q&A answers belong to their query and collection (#511)', qaCases());
   await S.runCases(browser, baseUrl, reporter, 'Q&A page with no collections (#1128)', noCollectionsCases());
-  await S.runCases(browser, baseUrl, reporter, 'Images in a Q&A answer (#1158)', imageCases());
+  await S.runCases(browser, baseUrl, reporter, 'Images and links in a Q&A answer (#1158, #1179)', imageCases());
 }
 
 module.exports = { runQaPageTests };

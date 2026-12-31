@@ -1760,7 +1760,6 @@ They stay with their collection, and only with it:
   collection it creates before that collection's first chunk
   (`RAG_EXPORT_SPECIFICATIONS.md` §4 and §6.2, check 4d). The completed job's `notes` say that
   the package brought some, never their text (#1158).
-  (`RAG_EXPORT_SPECIFICATIONS.md` §4 and §6.2, check 4d).
 - They carry a reference source's name, never its texts, and an import doesn't check that the
   source is there: until it is, `POST /query` refuses.
 - A rebuild (`/tune`) keeps them. Its temporary copy, and a recovery copy a failed import or

@@ -5,9 +5,13 @@ import { useRole } from '../context/AuthContext'
 import { useQueryConfig } from '../context/QueryConfigContext'
 import CitationsPanel from '../components/CitationsPanel'
 
-// An answer loads no image: the model can be told to write one, and its address
-// could carry the question to another site (#1158). Its description is shown.
-const NO_IMAGES: Components = { img: ({ alt }) => <>{alt}</> }
+// An answer loads no image and links nowhere: the model can be told to write
+// either, and its address could carry the question to another site (#1158,
+// #1179). An image shows its description, a link its text.
+const PLAIN_ANSWER: Components = {
+  img: ({ alt }) => <>{alt}</>,
+  a: ({ children }) => <>{children}</>,
+}
 
 export default function QAPage() {
   const { role } = useRole()
@@ -162,7 +166,7 @@ export default function QAPage() {
           )}
           {modelAnswer && (
             <div className="prose prose-sm max-w-none">
-              <ReactMarkdown components={NO_IMAGES}>{modelAnswer}</ReactMarkdown>
+              <ReactMarkdown components={PLAIN_ANSWER}>{modelAnswer}</ReactMarkdown>
             </div>
           )}
           {modelAnswer && latency && (
