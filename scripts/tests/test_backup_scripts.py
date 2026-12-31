@@ -854,12 +854,25 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual(self.hint(result.stdout), (
             '/srv/stack', 'docker compose -p {} --project-directory . -f sub/a.yml -f /etc/b.yml up -d'.format(self.prefix)))
 
+    def test_the_hint_adds_the_telemetry_profile(self):
+        # Reviewer test (#1139): Compose's labels don't record profiles, so the
+        # collector's container stands for --profile telemetry.
+        self.create_volume('weaviate_data', fill=False)
+        labels = {'project__working_dir': '/srv/stack', 'project__config_files': '/srv/stack/a.yml'}
+        self.start_container(service='web', **labels)
+        self.start_container(service='otel-collector', **labels)
+        result, _ = self.backup()
+        self.assertEqual(self.hint(result.stdout), (
+            '/srv/stack', 'docker compose -p {} -f a.yml --profile telemetry up -d'.format(self.prefix)))
+
     def test_the_hint_is_general_when_the_labels_are_missing_or_differ(self):
         self.create_volume('weaviate_data', fill=False)
-        general = 'use the same -f files it was\nstarted with'
+        general = 'use the same -f files and any --profile it was\nstarted with'
         self.start_container()
         result, _ = self.backup('--dir', str(self.tmp / 'missing'))
         self.assertIn(general, result.stdout)
+        self.assertIn("The stack is stopped. The script couldn't tell which compose files the stack was "
+                      "started with.\n", result.stdout)
         for files in ('/srv/a.yml', '/srv/a.yml,/srv/b.yml'):
             self.start_container(project__working_dir='/srv', project__config_files=files)
         result, _ = self.backup('--dir', str(self.tmp / 'differ'))
@@ -912,7 +925,7 @@ class ScriptTests(unittest.TestCase):
         self.assertIn('Started again: web\n', result.stdout)
         self.assert_only_web_runs_again(ids, before)
 
-    def test_restart_starts_the_stack_after_an_interruption(self):
+    def check_restart_after_an_interruption(self, sig, code):
         ids = self.start_stack()
         before = self.started_at(ids[0])
         mark = self.tmp / 'mark'
@@ -924,11 +937,22 @@ class ScriptTests(unittest.TestCase):
         while not mark.exists() and running.poll() is None and time.time() < deadline:
             time.sleep(0.1)
         self.assertTrue(mark.exists(), 'the backup never reached the archive step')
-        running.send_signal(signal.SIGTERM)
+        running.send_signal(sig)
         output = running.communicate(timeout=120)[0]
-        self.assertEqual(running.returncode, 143, output)
+        self.assertEqual(running.returncode, code, output)
         self.assertIn('Started again: web\n', output)
         self.assert_only_web_runs_again(ids, before)
+
+    def test_restart_starts_the_stack_after_an_interruption(self):
+        self.check_restart_after_an_interruption(signal.SIGTERM, 143)
+
+    def test_restart_starts_the_stack_after_a_ctrl_c(self):
+        # Reviewer test (#1139): the INT trap, as the TERM one.
+        self.check_restart_after_an_interruption(signal.SIGINT, 130)
+
+    def test_restart_starts_the_stack_after_a_hangup(self):
+        # Reviewer test (#1139): the HUP trap, as the TERM one.
+        self.check_restart_after_an_interruption(signal.SIGHUP, 129)
 
     def test_restart_says_so_when_the_start_fails(self):
         ids = self.start_stack()
@@ -956,6 +980,7 @@ class ScriptTests(unittest.TestCase):
         refused("Docker Compose can't read the files it was started with")
         self.start_container(project__working_dir='/srv', project__config_files='/srv/a.yml')
         refused("don't all name the same compose files")
+        refused("'up -d --force-recreate --remove-orphans'")
 
     def test_restart_waits_for_a_stop_an_interruption_cut_short(self):
         # The signal ends the script's `docker stop` while Docker is still stopping
@@ -1007,6 +1032,45 @@ class ScriptTests(unittest.TestCase):
         self.assertIn('Nothing was changed.', result.stderr)
         self.assertTrue(self.running(ids[0]))
         self.assertFalse((self.home / 'rag-docker-backups').exists())
+
+    def test_restart_stops_when_the_check_after_the_prompt_fails(self):
+        # Reviewer test (#1139): the check runs again after the confirmation. The
+        # first check lists the containers twice; the third listing is the second
+        # check's, and it fails.
+        ids = self.start_stack()
+        count = self.tmp / 'listings'
+        env = self.wrapped('if [ "$1 $2" = "ps -q" ]; then n=$(($(cat "{0}" 2>/dev/null || echo 0) + 1)); '
+                           'echo "$n" > "{0}"; [ "$n" -lt 3 ] || exit 1; fi'.format(count))
+        result = self.script('backup.sh', '--prefix', self.prefix, '--yes', '--restart', env=env)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(count.read_text().strip(), '3')
+        self.assertIn('could not list the containers', result.stderr)
+        self.assertIn('Nothing was changed.', result.stderr)
+        self.assertTrue(self.running(ids[0]))
+        self.assertFalse((self.home / 'rag-docker-backups').exists())
+
+    def test_a_failed_listing_stops_no_container(self):
+        # Reviewer test (#1139): rb_stop doesn't read a failed `docker ps` as
+        # "nothing is running", in a backup or a restore.
+        self.create_volume('weaviate_data')
+        container = self.start_container()
+        _, run = self.backup('--dir', str(self.tmp / 'first'))
+        pairs = self.pairs(run, ('weaviate_data',))
+        before = self.listing('weaviate_data')
+        self.assertTrue(docker('start', container).returncode == 0)
+        env = self.wrapped('[ "$1 $2" = "ps -q" ] && exit 1')
+        error = "could not list the containers of project '{}', so none was stopped".format(self.prefix)
+        result = self.script('backup.sh', '--prefix', self.prefix, '--yes', '--dir', str(self.tmp / 'second'),
+                             env=env)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(error, result.stderr)
+        self.assertEqual([p for p in (self.tmp / 'second').rglob('*') if p.is_file()], [])
+        self.assertTrue(self.running(container))
+        result = self.script('restore.sh', '--prefix', self.prefix, '--yes', *pairs, env=env)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(error, result.stderr)
+        self.assertEqual(self.listing('weaviate_data'), before)
+        self.assertTrue(self.running(container))
 
     def test_restart_uses_the_project_folder_the_stack_was_started_in(self):
         # The compose file is in a subfolder and its env_file is relative to the

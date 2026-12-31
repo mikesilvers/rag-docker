@@ -2133,9 +2133,9 @@ To delete all volumes and start fresh, see [Deleting all data](#deleting-all-dat
 **What isn't backed up.** Copy these yourself: a rebuild on a new computer needs them.
 
 - `.env`, your settings. It can hold secrets, so keep the copy as safe as the keys.
-- Your own certificate and key in `proxy/certs/`, if you put them there.
+- Your own certificate and key in `proxy/certs/`, if you put them there. The key is a secret: keep the copy as safe as `.env`.
 - Your edits to `docker-compose.yml`, or your `docker-compose.override.yml`.
-- `./exports/`, if you want to keep the export packages in it.
+- `./exports/`, if you want to keep the export packages in it. Packages, and a key export's key files, can hold secrets too: keep the copy as safe as `.env`.
 - `./references/`, your [reference sources](#exact-references), if you use them.
 
 ### Making a backup
@@ -2150,17 +2150,19 @@ The script:
 2. lists each volume it found with the number of files and folders in it (`(empty)` for an empty one: if a volume should hold data, the prefix is wrong) and asks you to confirm;
 3. stops the stack's running containers. It never removes a container or a volume;
 4. writes each volume to `<volume>-<timestamp>.tgz.age` in a new folder, `~/rag-docker-backups/<prefix>-<timestamp>/`, encrypted with [age](https://age-encryption.org) to **a new key pair for that volume alone**. The secret key goes in `<volume>-<timestamp>.key` beside it. Nothing unencrypted is written: tar and age run in a container, and only the encrypted stream reaches the disk. Each archive is decrypted and read back once before the script counts it as done;
-5. leaves the stack stopped and prints the command to start it again, with the same `-f` files it was started with. If it can't tell which files those were, it says so and gives examples: use the `-f` files you started the stack with. With `--restart` it starts the stack again itself.
+5. leaves the stack stopped and prints the command to start it again, with the same `-f` files it was started with, and `--profile telemetry` when the stack ran the telemetry collector. If it can't tell which files those were, it says so and gives examples: add the `-f` files and any `--profile` you started the stack with. With `--restart` it starts the stack again itself.
 
 Options:
 
 - `--dir <folder>` puts the backup folder somewhere else, for example an external disk. A folder inside the `rag-docker` checkout is refused, except under its `backups/` folder, which git ignores.
-- `--restart` starts the services it stopped again after the backup, also when the backup fails or is interrupted. A service that was already stopped stays stopped, unless one of the others needs it. The script checks first that it can start them again, and otherwise stops before it changes anything. After a switch of modes (another set of `-f` files) it can refuse because some containers still carry the old files: start the stack once with its `-f` files and `up -d --force-recreate`.
+- `--restart` starts the services it stopped again after the backup, also when the backup fails or is interrupted. A service that was already stopped stays stopped, unless one of the others needs it. The script checks first that it can start them again, and otherwise stops before it changes anything. After a switch of modes (another set of `-f` files) it can refuse because some containers still carry the old files: start the stack once with its `-f` files and `up -d --force-recreate --remove-orphans`.
 - `--prefix <name> --yes` runs without asking, for a scheduled backup. `--yes` works only with `--prefix`, so a detected prefix is always confirmed. **Add `--restart`, or the stack stays stopped until you start it.** For example, this crontab line makes a backup every night at 3:00 (set the folder and the project name, and the `PATH` that finds your `docker`):
 
   ```
   0 3 * * * cd /path/to/rag-docker && PATH=/usr/local/bin:/usr/bin:/bin scripts/backup.sh --prefix rag-docker --yes --restart >> "$HOME/rag-docker-backup.log" 2>&1
   ```
+
+  Each backup leaves its keys beside its archives in the backup folder, and the script never deletes an old backup. So, regularly, move or copy the keys somewhere else, and remove the backups you no longer need.
 
 The backup folder is created readable by you only (mode 0700), and every file in it 0600.
 

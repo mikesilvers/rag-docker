@@ -168,7 +168,8 @@ rb_running() {
 # Never removes a container or a volume.
 rb_stop() {
   local ids count
-  ids=$(rb_running)
+  # A failed listing isn't "nothing running" (#1139).
+  ids=$(rb_running) || rb_die "could not list the containers of project '$RB_PREFIX', so none was stopped"
   if [ -z "$ids" ]; then
     echo "No container of project '$RB_PREFIX' is running."
     return 0
@@ -181,15 +182,18 @@ rb_stop() {
 
 # How the stack was started, from the labels Compose puts on its containers (the
 # running ones, else the stopped ones): RB_START_DIR is the project folder and
-# RB_START_FILES the compose files, separated by commas. Fails, with both empty,
-# when there is no container, a label is missing or the containers disagree.
-# Call it before rb_stop.
+# RB_START_FILES the compose files, separated by commas, and RB_START_PROFILE
+# `telemetry` when one of them is the telemetry collector's. Fails, with all
+# three empty, when there is no container, a label is missing or the containers
+# disagree. Call it before rb_stop.
 RB_START_DIR=
 RB_START_FILES=
+RB_START_PROFILE=
 rb_start_info() {
   local ids labels tab
   RB_START_DIR=
   RB_START_FILES=
+  RB_START_PROFILE=
   tab=$(printf '\t')
   ids=$(rb_running)
   [ -n "$ids" ] || ids=$(docker ps -aq --filter "label=com.docker.compose.project=$RB_PREFIX")
@@ -202,6 +206,13 @@ rb_start_info() {
   esac
   RB_START_DIR=${labels%%"$tab"*}
   RB_START_FILES=${labels#*"$tab"}
+  # Compose's labels don't record profiles: a telemetry collector's container
+  # means the stack was started with --profile telemetry (#1139).
+  # shellcheck disable=SC2086
+  if docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}}' $ids 2>/dev/null |
+    grep -qx 'otel-collector'; then
+    RB_START_PROFILE=telemetry
+  fi
 }
 
 # Splits RB_START_FILES into the array RB_FILES.
@@ -229,10 +240,11 @@ rb_compose_command() {
 rb_start_hint() {
   if [ -n "$RB_START_DIR" ]; then
     echo "The stack is stopped. To start it again, in $RB_START_DIR:"
-    echo "  $(rb_compose_command up -d)"
+    echo "  $(rb_compose_command ${RB_START_PROFILE:+--profile "$RB_START_PROFILE"} up -d)"
     return 0
   fi
-  echo "The stack is stopped. To start it again, in $RB_ROOT, use the same -f files it was"
+  echo "The stack is stopped. The script couldn't tell which compose files the stack was started with."
+  echo "To start it again, in $RB_ROOT, use the same -f files and any --profile it was"
   echo "started with. For example, with none:"
   echo "  docker compose up -d"
   echo "In LAN mode:"

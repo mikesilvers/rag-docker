@@ -62,7 +62,7 @@ restart_check() {
   services=
   ids=$(rb_running) || rb_die "could not list the containers of project '$RB_PREFIX'. Nothing was changed."
   [ -n "$ids" ] || return 0
-  rb_start_info || rb_die "--restart can't tell how to start the stack again: the running containers of project '$RB_PREFIX' don't all name the same compose files. This happens after a switch of modes (another set of -f files), which leaves some containers as they were. Start the stack once with its -f files and 'up -d --force-recreate', or run the backup without --restart. Nothing was changed."
+  rb_start_info || rb_die "--restart can't tell how to start the stack again: the running containers of project '$RB_PREFIX' don't all name the same compose files. This happens after a switch of modes (another set of -f files), which leaves some containers as they were. Start the stack once with its -f files and 'up -d --force-recreate --remove-orphans', or run the backup without --restart. Nothing was changed."
   compose_run config -q || rb_die "--restart can't start the stack again: Docker Compose can't read the files it was started with.
 To see why, run this in $RB_START_DIR:
   $(rb_compose_command config -q)
