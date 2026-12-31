@@ -251,8 +251,9 @@ without `Host` has an empty host and gets 421 too (HTTP/1.1 without `Host` keeps
 1.29.7). It closes one after 60 s (`keepalive_timeout 60s` in `upstream api`, in both `proxy/nginx.conf` and
 `proxy/nginx.lan.conf`), and uvicorn after 75 s (`--timeout-keep-alive 75` in `api/Dockerfile`). The API's value must
 stay the longer one, so that nginx always closes first. Otherwise nginx can send a request on a connection uvicorn is
-just closing: it repeats a failed `GET` on another connection, but not a `POST`, which then gets a `502` while the API
-is healthy. No retry of `POST` requests is configured. The other two upstreams need no setting: the UI serves only
+just closing: it repeats a failed `GET` on another connection, but not a `POST`, nor any other request with a body on
+`/api/` (the body is streamed there, `proxy_request_buffering off`); such a request gets a `502` while the API is
+healthy. No retry of `POST` requests is configured. The other two upstreams need no setting: the UI serves only
 `GET` and `HEAD`, which nginx repeats, and the Ollama relay (§2.7) keeps no idle connections, because its
 `proxy_pass` names an address and not an `upstream` block.
 
@@ -2745,7 +2746,7 @@ Standard error codes:
 | `DUPLICATE_NAMES` | 409 | Document preparation (§3.1.11): two selected documents have parts with one name (import), or two inputs of one upload have one name (upload, #640) |
 | `IMPORT_TOO_LARGE` | 409 | A preparation import (§3.1.11) whose selected parts total more than 512 MB, one upload's limit; nothing is staged; import in smaller selections |
 | `JOB_NOT_FOUND` | 404 | No ingest, export, import, tune or document-preparation job has the ID (`GET /ingest/job/{job_id}`, `GET /export/job/{job_id}`, `GET /import/job/{job_id}`, `GET /tune/job/{job_id}`, `GET /prepare/job/{job_id}`, `POST /prepare/job/{job_id}/cancel`); on the ingest, export and import routes, also a job on a collection the caller may not use (§3.1.8, #606) |
-| `SERVICE_UNAVAILABLE` | 503 | Weaviate, Ollama or, with a hosted answer model (§2.8), the Anthropic API unreachable; `POST /anonymous-qa/query` also when its usage file can't be used (§2.9) |
+| `SERVICE_UNAVAILABLE` | 503 | Weaviate, Ollama or, with a hosted answer model (§2.8), the Anthropic API unreachable; `POST /anonymous-qa/query` also when its usage file can't be used, or when answering fails because of the hosted answer model's error or unusable saved answer settings or reference source (§2.9) |
 | `ANSWER_MODEL_ERROR` | 502, 503 | The hosted answer model gave no usable answer; `detail.reason` says why (§2.8, `POST /query`) |
 | `NOT_FOUND` | 404 | No API route matches the path; `POST /anonymous-qa/query` when anonymous questions aren't available: the feature off, nothing open, the setting unusable, or the open collection restricted or missing, or its access or existence unreadable (§2.9, #1109) |
 | `METHOD_NOT_ALLOWED` | 405 | The route doesn't accept the request's method |
@@ -2995,7 +2996,8 @@ GET /export/job/{job_id}
 file in `key_filename`, never its contents, and `key_on_server` is true while
 that file is still in `./exports`; `GET /export/jobs` entries carry both (#676).
 
-`error_code` and `error_detail` are `null` except on a typed refusal. An export refused
+`error_code` and `error_detail` are `null` except on a typed refusal (`EMBEDDING_MISMATCH`) or a restart interruption
+(`INTERRUPTED`, below). An export refused
 because the collection's stored embedding model is unknown, a named vector or not the
 configured model reads `failed` with `error_code` `EMBEDDING_MISMATCH` and `error_detail`
 `{"collection": "<name>", "stored_model": <the stored model or null>, "configured_model":
@@ -4565,8 +4567,8 @@ An invalid API container setting (any setting of `api/config.py`, such as `AUTH_
 `AUDIT_LOG_QUESTIONS` or `MAX_ZIP_MEMBERS`) stops API startup: the API writes one line per invalid setting to standard
 error, `Settings refused: <reason>`, without the value given and with no traceback, and exits 1 (#555). The `.env`
 checks apply only when the API's code runs from a folder that holds a `.env` (host runs and tests): the Docker image
-has none, and the `.env` next to `docker-compose.yml` is read by Docker Compose, not by the API, so its keys (such as
-`RAG_LAN_PORT`) don't stop API startup. In such a folder, a key whose name starts `COMPOSE_`, in any case (such as
+has none, and the `.env` next to `docker-compose.yml` is read by Docker Compose, not by the API, so a key there that no
+compose file passes to the API (such as `RAG_LAN_PORT`) doesn't stop API startup. In such a folder, a key whose name starts `COMPOSE_`, in any case (such as
 `COMPOSE_PROJECT_NAME` or `COMPOSE_FILE`), is left to Docker Compose and not read as an API setting; any other
 non-empty key that names no setting is refused, `Settings refused: <KEY>: Extra inputs are not permitted` (#1203).
 Telemetry settings fail as described above.
@@ -5031,7 +5033,7 @@ now lives once, in `api/services/ingest_config.py`.
       A 513 MB sparse file gets 413.*
 
 - [x] Overlap windows recover all nonblank parsed text with exact repeated overlap and the documented tail bound; output exceeding per-file budgets fails before storage.
-      *22 controlled runtime groups plus one five-source documentation group pass. Suite08, called by suite02, passes eight real parser/window/text-storage checks with vectorization disabled. Focused production ingest plus the nested check passes 22 checks in 1m19s. Optional production-model checks are separate; two prior attempts failed embedding timeouts covered by PR61.*
+      *22 controlled runtime groups plus one five-source documentation group pass. Suite08, called by suite02, passes eight real parser/window/text-storage checks with vectorization disabled. Optional production-model checks are separate; two prior attempts failed embedding timeouts covered by PR61.*
 
 - [x] Deleting a collection while an ingest, export, import, tune or gold-standard generation job is active for it (either spelling) answers `409 COLLECTION_BUSY` naming the job's kind and id, deletes nothing and does not wait for the job; once the job's status is terminal the delete succeeds (#40).
       *Issue #40 reported a `DELETE` during an ingest returning `200`, the job failing

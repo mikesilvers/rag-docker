@@ -50,8 +50,7 @@ All of this runs on your own computer. (One option, off by default, has a hosted
 the answers. It sends each question, the passages found for it (with their source file names, in
 the engineer format), the collection's answer rules and the names of any exact references shown to
 Anthropic.) Documents are kept in **collections**: named groups of documents, for example one per
-department or per project. Each question is asked of one
-collection.
+department or per project. Each question is asked of one collection.
 
 ## What an organization gets
 
