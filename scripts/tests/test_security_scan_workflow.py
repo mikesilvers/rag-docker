@@ -422,6 +422,75 @@ class BaselineTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 2)
 
 
+def report_for_key(tool, key):
+    """A report with one High finding whose gate key is exactly the baseline key."""
+    parts = key.split(' ')
+    if tool == 'semgrep':
+        return semgrep_report(rule=parts[0], path=parts[1])
+    if tool == 'osv':
+        return osv_report([parts[0]], name=parts[1], path=parts[2])
+    if tool == 'gitleaks':
+        report = gitleaks_report(parts[2], uri=parts[1])
+        report['runs'][0]['results'][0]['ruleId'] = parts[0]
+        return report
+    return {'Results': [{'Target': 'img', 'Vulnerabilities': [
+        {'VulnerabilityID': parts[0], 'PkgName': parts[1], 'InstalledVersion': '1', 'Severity': 'HIGH'}]}]}
+
+
+class BaselineMatchingTests(unittest.TestCase):
+    """The gate's matching against the baseline (reviewer tests, #1240)."""
+
+    def test_every_committed_key_is_one_the_gate_builds(self):
+        data = json.loads(BASELINE.read_text())
+        for tool, keys in data.items():
+            for key in keys:
+                with self.subTest(tool=tool, key=key):
+                    report = report_for_key(tool, key)
+                    self.assertEqual(run_gate(tool, report, {tool: [key]})[0], 0)
+                    self.assertEqual(run_gate(tool, report, {tool: []})[0], 1)
+
+    def test_known_and_new_findings_together_fail_on_the_new_one_only(self):
+        report = semgrep_report()
+        report['results'].append(semgrep_report(path='b.py', line=8)['results'][0])
+        status, out = run_gate('semgrep', report, {'semgrep': ['r a.py']})
+        self.assertEqual(status, 1, out)
+        self.assertIn('1 new High or Critical finding(s)', out)
+        self.assertIn('(1 more in the baseline)', out)
+        self.assertIn('ERROR r b.py:8', out)
+        self.assertNotIn('r a.py:3', out)
+
+    def test_a_key_under_another_tool_does_not_match(self):
+        status, out = run_gate('semgrep', semgrep_report(), {'trivy': ['r a.py'], 'semgrep': []})
+        self.assertEqual(status, 1, out)
+        status, out = run_gate('trivy', report_for_key('trivy', 'CVE-1 libc6'), {'osv': ['CVE-1 libc6']})
+        self.assertEqual(status, 1, out)
+
+    def test_semgrep_absolute_path_inside_the_current_directory(self):
+        baseline = {'semgrep': ['r api/a.py']}
+        with tempfile.TemporaryDirectory() as tmp:
+            here = Path(tmp).resolve()
+            inside = str(here / 'api' / 'a.py')
+            self.assertEqual(run_gate('semgrep', semgrep_report(path=inside), baseline, cwd=str(here))[0], 0)
+            self.assertEqual(run_gate('semgrep', semgrep_report(path='/other/api/a.py'), baseline,
+                                      cwd=str(here))[0], 1)
+
+    def test_gitleaks_hit_without_a_commit_is_never_baselined(self):
+        old = 'a' * 40
+        report = gitleaks_report(old)
+        del report['runs'][0]['results'][0]['partialFingerprints']
+        status, out = run_gate('gitleaks', report, {'gitleaks': ['generic-api-key a.py ' + old]})
+        self.assertEqual(status, 1, out)
+        self.assertIn('generic-api-key at a.py:2', out)
+        self.assertNotIn('(commit', out)
+
+    def test_osv_below_the_bar_never_needs_a_baseline_key(self):
+        report = osv_report(['GHSA-9'])
+        report['results'][0]['packages'][0]['groups'][0]['max_severity'] = '6.9'
+        status, out = run_gate('osv', report, {})
+        self.assertEqual(status, 0, out)
+        self.assertIn('(0 in the baseline)', out)
+
+
 class DocumentationTests(unittest.TestCase):
     def test_readme_section_and_link(self):
         readme = (ROOT / 'README.md').read_text()
