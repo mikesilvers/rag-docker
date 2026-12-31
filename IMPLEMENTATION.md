@@ -35329,8 +35329,9 @@ free security scans (Semgrep, OSV-Scanner, gitleaks, Trivy) on the same pull
 requests to `develop` and pushes to `develop`; it doesn't touch the verify
 project. See "Security scans" in the main `README.md`.
 `python3 scripts/tests/test_security_scan_workflow.py`, run by
-`01_infrastructure.sh`, checks its rules and its gate,
-`scripts/security_gate.py`.
+`01_infrastructure.sh`, checks its rules, its gate,
+`scripts/security_gate.py`, and the gate's baseline,
+`.github/security-baseline.json`.
 
 ## Settings publication regressions
 
@@ -36179,7 +36180,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_suite_inputs.py` | host-only, needs a git checkout: each reason for a full run, each refusal to write a record, and the map covers every suite, every tracked file and what each suite's tests name; registered by suite 01 |
 | `../tests/test_check_review_loop.py` | host-only, needs git: `../check_review_loop.py` passes a real dev-doc review loop and refuses faked ones, each with its rule named (#1205); registered by suite 01 |
 | `../tests/test_ci_workflow.py` | host-only: the CI workflow's trigger, permissions, action pins, verify-project sequence, logs artifact, model cache, per-PR/push concurrency, the README badge and embedded copies (#24, #538), registered by infrastructure |
-| `../tests/test_security_scan_workflow.py` | host-only: the security-scan workflow's triggers, permissions, action pins and tool checksums, its five scan jobs, the Compose rules in `.semgrep/compose-rules.yml`, the SARIF upload and artifact before each gate, `../security_gate.py` on sample reports, and the README and CONTRIBUTING text (#1230), registered by infrastructure |
+| `../tests/test_security_scan_workflow.py` | host-only: the security-scan workflow's triggers, permissions, action pins and tool checksums, its five scan jobs, the Compose rules in `.semgrep/compose-rules.yml`, the SARIF upload and artifact before each gate, `../security_gate.py` on sample reports and its baseline matching, the committed `.github/security-baseline.json`, and the README and CONTRIBUTING text (#1230), registered by infrastructure |
 | `../tests/test_prepush.py` | host-only: content-addressed API context cache, skipped/empty unittest rejection, and isolation/discovery guardrails (#506), registered by infrastructure |
 | `../tests/test_prepush_implementation.py` | host-only: exact `IMPLEMENTATION.md` copies of the pre-push gate, contributing guidance, infrastructure runner and workflow checks; registered by infrastructure and auto-discovered by the pre-push gate |
 | `../tests/test_weaviate_pin.py` | host-only: the Weaviate image is a plain release tag, stated the same in the offline packaging list, README, SPECIFICATIONS.md and the embedded copies, and Dependabot ignores its updates (#530); the nginx tag in SPECIFICATIONS.md's compose copy and 11.3 image list matches docker-compose.yml (#665), registered by infrastructure |
@@ -65013,9 +65014,12 @@ documentation improvements are all welcome.
 - Say which verification run you did (full or `RAG_SKIP_SLOW=1`) and whether it
   passed.
 - Every pull request to `develop` also runs the security scans (Semgrep,
-  OSV-Scanner, gitleaks, Trivy). A High or Critical finding fails its job; see
-  [Security scans](README.md#security-scans) for reading and suppressing
-  findings.
+  OSV-Scanner, gitleaks, Trivy). A new High or Critical finding, one not in
+  `.github/security-baseline.json`, fails its job. A fix for a baselined
+  finding removes its keys from that file in the same pull request; adding a
+  key needs review, with the reason in the pull request. See
+  [Security scans](README.md#security-scans) for the baseline and for reading
+  and suppressing findings.
 
 The maintainer merges pull requests. When the maintainer's own agents may merge a
 PR is in [CLAUDE.md](CLAUDE.md#merging-into-develop).

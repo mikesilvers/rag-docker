@@ -6,9 +6,10 @@
 #
 # Each job writes every finding, at every severity, as SARIF, uploads it to
 # code scanning (Security > Code scanning) and keeps it as a run artifact, and
-# only then runs scripts/security_gate.py, which fails the job on High or
-# Critical findings only. These checks are not required yet: the first scan's
-# High and Critical findings are triaged in their own issues first.
+# only then runs scripts/security_gate.py, which fails the job only on High or
+# Critical findings that aren't in .github/security-baseline.json (the first
+# scan's findings, triaged in their own issues). These checks are not
+# required yet.
 #
 # The actions below are pinned to commit SHAs, which Dependabot moves. The
 # scan tools are pinned by hand: Semgrep by image digest, the others by
@@ -76,8 +77,8 @@ jobs:
             semgrep.json
           retention-days: 14
 
-      - name: Fail on High or Critical findings
-        run: python3 scripts/security_gate.py semgrep semgrep.json
+      - name: Fail on new High or Critical findings
+        run: python3 scripts/security_gate.py semgrep semgrep.json --baseline .github/security-baseline.json
 
   osv-scanner:
     runs-on: ubuntu-latest
@@ -141,8 +142,8 @@ jobs:
             osv.json
           retention-days: 14
 
-      - name: Fail on High or Critical findings
-        run: python3 scripts/security_gate.py osv osv.json
+      - name: Fail on new High or Critical findings
+        run: python3 scripts/security_gate.py osv osv.json --baseline .github/security-baseline.json
 
   gitleaks:
     runs-on: ubuntu-latest
@@ -195,8 +196,8 @@ jobs:
           path: gitleaks.sarif
           retention-days: 14
 
-      - name: Fail on any leaked secret
-        run: python3 scripts/security_gate.py gitleaks gitleaks.sarif
+      - name: Fail on any new leaked secret
+        run: python3 scripts/security_gate.py gitleaks gitleaks.sarif --baseline .github/security-baseline.json
 
   trivy-fs:
     runs-on: ubuntu-latest
@@ -249,8 +250,8 @@ jobs:
             trivy-fs.json
           retention-days: 14
 
-      - name: Fail on High or Critical findings
-        run: python3 scripts/security_gate.py trivy trivy-fs.json
+      - name: Fail on new High or Critical findings
+        run: python3 scripts/security_gate.py trivy trivy-fs.json --baseline .github/security-baseline.json
 
   trivy-image:
     runs-on: ubuntu-latest
@@ -311,5 +312,5 @@ jobs:
             trivy-image-${{ matrix.image }}.json
           retention-days: 14
 
-      - name: Fail on High or Critical findings
-        run: python3 scripts/security_gate.py trivy "trivy-image-$IMAGE.json"
+      - name: Fail on new High or Critical findings
+        run: python3 scripts/security_gate.py trivy "trivy-image-$IMAGE.json" --baseline .github/security-baseline.json

@@ -4,8 +4,11 @@ Reads .github/workflows/security-scan.yml, .github/dependabot.yml and
 .semgrep/compose-rules.yml as text: the triggers and permissions, the action
 pins and tool checksums, the five scan jobs, the Compose rules, the SARIF
 upload and artifact that come before each gate, and the gate each job runs.
-Then runs scripts/security_gate.py on small reports for each tool, and checks
-that README.md and CONTRIBUTING.md describe the scans. The workflow's real
+Then runs scripts/security_gate.py on small reports for each tool, checks its
+baseline matching (a known finding passes when it only moves, a new one
+fails, a bad baseline is an error) and the committed
+.github/security-baseline.json, and checks that README.md and
+CONTRIBUTING.md describe the scans and the baseline. The workflow's real
 test is its own run on the pull request; this keeps its rules from drifting.
 Standard library only; no Docker or stack needed.
 
@@ -24,6 +27,9 @@ WORKFLOW = ROOT / '.github/workflows/security-scan.yml'
 DEPENDABOT = ROOT / '.github/dependabot.yml'
 RULES = ROOT / '.semgrep/compose-rules.yml'
 GATE = ROOT / 'scripts/security_gate.py'
+BASELINE = ROOT / '.github/security-baseline.json'
+BASELINE_ARG = '--baseline .github/security-baseline.json'
+TOOLS = ('semgrep', 'osv', 'gitleaks', 'trivy')
 JOBS = ('semgrep', 'osv-scanner', 'gitleaks', 'trivy-fs', 'trivy-image')
 # Each job's gate call: the tool name and the report it reads.
 GATES = {
@@ -113,13 +119,16 @@ def rules():
     return {key: '\n'.join(lines) + '\n' for key, lines in found.items()}
 
 
-def run_gate(tool, report):
+def run_gate(tool, report, baseline=None, cwd=None):
+    """Run the gate on a report; baseline is an object (default empty) or raw text."""
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / 'report.json'
         path.write_text(report if isinstance(report, str) else json.dumps(report))
-        result = subprocess.run([sys.executable, str(GATE), tool, str(path)],
+        base = Path(tmp) / 'baseline.json'
+        base.write_text(baseline if isinstance(baseline, str) else json.dumps(baseline or {}))
+        result = subprocess.run([sys.executable, str(GATE), tool, str(path), '--baseline', str(base)],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                universal_newlines=True)
+                                universal_newlines=True, cwd=cwd)
     return result.returncode, result.stdout + result.stderr
 
 
@@ -226,7 +235,8 @@ class WorkflowTests(unittest.TestCase):
                 self.assertLess(upload[0], gate[0])
                 self.assertLess(artifact[0], gate[0])
                 self.assertEqual(gate[0], len(names) - 1)
-                self.assertIn('python3 scripts/security_gate.py ' + GATES[name], names[gate[0]])
+                self.assertTrue(names[gate[0]].endswith(
+                    'run: python3 scripts/security_gate.py %s %s' % (GATES[name], BASELINE_ARG)), names[gate[0]])
                 for i in upload + artifact:
                     self.assertRegex(names[i], r"if: \$\{\{ !cancelled\(\) && hashFiles\(")
                 self.assertIn('category: ', names[upload[0]])
@@ -306,12 +316,110 @@ class GateTests(unittest.TestCase):
         self.assertEqual(run_gate('trivy', 'not json')[0], 2)
         self.assertEqual(run_gate('osv', {'results': 'x'})[0], 2)
         self.assertEqual(run_gate('semgrep', [])[0], 2)
-        missing = subprocess.run([sys.executable, str(GATE), 'trivy', '/nonexistent/report.json'],
+        missing = subprocess.run([sys.executable, str(GATE), 'trivy', '/nonexistent/report.json',
+                                  '--baseline', str(BASELINE)],
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(missing.returncode, 2)
         usage = subprocess.run([sys.executable, str(GATE), 'nope', 'x'],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(usage.returncode, 2)
+
+
+def semgrep_report(path='a.py', line=3, rule='r'):
+    return {'results': [{'check_id': rule, 'path': path, 'start': {'line': line},
+                         'extra': {'severity': 'ERROR'}}]}
+
+
+def osv_report(ids, name='orjson', path='api/requirements.txt'):
+    return {'results': [{'source': {'path': path}, 'packages': [{
+        'package': {'name': name, 'version': '1.0'}, 'vulnerabilities': [{'id': i} for i in ids],
+        'groups': [{'ids': ids, 'max_severity': '9.8'}]}]}]}
+
+
+def gitleaks_report(commit, uri='a.py', line=2):
+    return {'runs': [{'results': [{
+        'ruleId': 'generic-api-key',
+        'locations': [{'physicalLocation': {'artifactLocation': {'uri': uri}, 'region': {'startLine': line}}}],
+        'partialFingerprints': {'commitSha': commit}}]}]}
+
+
+class BaselineTests(unittest.TestCase):
+    def test_committed_baseline_shape(self):
+        data = json.loads(BASELINE.read_text())
+        self.assertIsInstance(data, dict)
+        self.assertLessEqual(set(data), set(TOOLS))
+        fields = {'semgrep': 2, 'osv': 3, 'gitleaks': 3}
+        for tool, keys in data.items():
+            with self.subTest(tool=tool):
+                self.assertIsInstance(keys, list)
+                self.assertTrue(all(isinstance(key, str) for key in keys))
+                self.assertEqual(keys, sorted(set(keys)), 'not sorted, or has duplicates')
+                for key in keys:
+                    self.assertNotRegex(key, r':\d+$', 'a key holds a line number')
+                    if tool in fields:
+                        self.assertEqual(len(key.split(' ')), fields[tool], key)
+                    if tool == 'gitleaks':
+                        self.assertRegex(key.split(' ')[2], r'^[0-9a-f]{40}$', key)
+
+    def test_semgrep_finding_that_moves_still_matches(self):
+        baseline = {'semgrep': ['r a.py']}
+        for line in (3, 99):
+            status, out = run_gate('semgrep', semgrep_report(line=line), baseline)
+            self.assertEqual(status, 0, out)
+            self.assertIn('(1 in the baseline)', out)
+        status, out = run_gate('semgrep', semgrep_report(path='b.py'), baseline)
+        self.assertEqual(status, 1)
+        self.assertIn('ERROR r b.py:3', out)
+        self.assertEqual(run_gate('semgrep', semgrep_report(rule='r2'), baseline)[0], 1)
+
+    def test_osv_group_matches_on_any_of_its_ids(self):
+        baseline = {'osv': ['GHSA-1 orjson api/requirements.txt']}
+        self.assertEqual(run_gate('osv', osv_report(['PYSEC-1', 'GHSA-1']), baseline)[0], 0)
+        self.assertEqual(run_gate('osv', osv_report(['GHSA-1', 'GHSA-new']), baseline)[0], 0)
+        self.assertEqual(run_gate('osv', osv_report(['GHSA-2']), baseline)[0], 1)
+        self.assertEqual(run_gate('osv', osv_report(['GHSA-1'], name='pypdf'), baseline)[0], 1)
+        self.assertEqual(run_gate('osv', osv_report(['GHSA-1'], path='mcp/requirements.txt'), baseline)[0], 1)
+
+    def test_absolute_path_inside_the_current_directory(self):
+        baseline = {'osv': ['GHSA-1 orjson api/requirements.txt']}
+        with tempfile.TemporaryDirectory() as tmp:
+            here = Path(tmp).resolve()
+            inside = str(here / 'api' / 'requirements.txt')
+            self.assertEqual(run_gate('osv', osv_report(['GHSA-1'], path=inside), baseline, cwd=str(here))[0], 0)
+            outside = '/elsewhere/api/requirements.txt'
+            self.assertEqual(run_gate('osv', osv_report(['GHSA-1'], path=outside), baseline, cwd=str(here))[0], 1)
+
+    def test_gitleaks_hit_in_a_new_commit_fails(self):
+        old, new = 'a' * 40, 'b' * 40
+        baseline = {'gitleaks': ['generic-api-key a.py ' + old]}
+        self.assertEqual(run_gate('gitleaks', gitleaks_report(old, line=7), baseline)[0], 0)
+        status, out = run_gate('gitleaks', gitleaks_report(new), baseline)
+        self.assertEqual(status, 1)
+        self.assertIn('generic-api-key at a.py:2 (commit bbbbbbbbbbbb)', out)
+
+    def test_trivy_keys(self):
+        vuln = {'Results': [{'Target': 'img (debian 13.9)', 'Vulnerabilities': [
+            {'VulnerabilityID': 'CVE-1', 'PkgName': 'libc6', 'InstalledVersion': '2', 'Severity': 'HIGH'}]}]}
+        self.assertEqual(run_gate('trivy', vuln, {'trivy': ['CVE-1 libc6']})[0], 0)
+        self.assertEqual(run_gate('trivy', vuln, {'trivy': ['CVE-1 libc-bin']})[0], 1)
+        misconf = {'Results': [{'Target': 'api/Dockerfile', 'Misconfigurations': [
+            {'ID': 'DS-2', 'Title': 't', 'Status': 'FAIL', 'Severity': 'HIGH'}]}]}
+        self.assertEqual(run_gate('trivy', misconf, {'trivy': ['DS-2 api/Dockerfile']})[0], 0)
+        self.assertEqual(run_gate('trivy', misconf, {'trivy': ['DS-2 ui/Dockerfile']})[0], 1)
+
+    def test_missing_or_malformed_baseline(self):
+        report = semgrep_report()
+        for baseline in ('not json', '[]', '{"semgrep": "r a.py"}', '{"semgrep": [1]}', '{"bandit": []}'):
+            with self.subTest(baseline=baseline):
+                self.assertEqual(run_gate('semgrep', report, baseline)[0], 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'report.json'
+            path.write_text(json.dumps(report))
+            for args in (['--baseline', str(Path(tmp) / 'missing.json')], [], ['--other', str(BASELINE)]):
+                with self.subTest(args=args):
+                    result = subprocess.run([sys.executable, str(GATE), 'semgrep', str(path)] + args,
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    self.assertEqual(result.returncode, 2)
 
 
 class DocumentationTests(unittest.TestCase):
@@ -323,13 +431,14 @@ class DocumentationTests(unittest.TestCase):
         section = readme.split('\n## Security scans\n', 1)[1].split('\n## ', 1)[0]
         for text in ('.github/workflows/security-scan.yml', '.semgrep/compose-rules.yml',
                      'scripts/security_gate.py', 'nosemgrep', 'osv-scanner.toml', 'effectiveUntil',
-                     '.gitleaksignore', '.trivyignore', 'Dependabot') + JOBS:
+                     '.gitleaksignore', '.trivyignore', 'Dependabot', '.github/security-baseline.json') + JOBS:
             self.assertIn(text, section)
 
     def test_contributing_item(self):
         text = (ROOT / 'CONTRIBUTING.md').read_text()
         expectations = text.split('\n## Pull request expectations\n', 1)[1].split('\n## ', 1)[0]
         self.assertIn('README.md#security-scans', expectations)
+        self.assertIn('.github/security-baseline.json', expectations)
 
 
 if __name__ == '__main__':

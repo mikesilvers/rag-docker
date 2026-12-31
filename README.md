@@ -2634,7 +2634,8 @@ surviving a vectorizer. See `scripts/verify/README.md`.
 Every pull request to `develop`, and every push to `develop`, also runs free
 security scans (`.github/workflows/security-scan.yml`, #1230). They need no
 account, key or paid tool, and they are not required checks yet: the first
-scan's High and Critical findings are triaged in their own issues first.
+scan's High and Critical findings are in a baseline while they are triaged in
+their own issues.
 
 One job per tool, so the failing check names the tool:
 
@@ -2646,12 +2647,34 @@ One job per tool, so the failing check names the tool:
 | `trivy-fs` | Trivy | known vulnerabilities in the lock files and misconfiguration in the Dockerfiles |
 | `trivy-image` | Trivy | known vulnerabilities in the `api` and `ui` images, built in the job |
 
-**What fails a job.** Only High or Critical findings, judged by
+**What fails a job.** Only new High or Critical findings, those not in the
+baseline (below), judged by
 `scripts/security_gate.py`: a Semgrep rule of severity `ERROR`, `HIGH` or
 `CRITICAL`; an OSV vulnerability with a CVSS score of 7.0 or more, or rated
 `HIGH` or `CRITICAL` by its advisory when it has no score; any gitleaks
 finding; a Trivy vulnerability or failed misconfiguration rated `HIGH` or
 `CRITICAL`. Lower findings are reported and don't fail anything.
+
+**The baseline.** `.github/security-baseline.json` lists the High and
+Critical findings the first scan found (run 53006658872), so they don't fail
+every pull request while their issues are open. It maps each tool to a sorted
+list of keys, and a finding whose key is listed passes. A key uses ids that
+stay put, never a line number, so a known finding that only moves still
+matches:
+
+| Tool | Key |
+|---|---|
+| Semgrep | `<rule id> <path>` |
+| OSV-Scanner | `<advisory id> <package> <lock file>`, one per alias; any one matches |
+| gitleaks | `<rule> <path> <commit SHA>`, so a new secret in a new commit still fails |
+| Trivy vulnerability | `<vulnerability id> <package>` (the image target carries the base OS version, so it is left out) |
+| Trivy misconfiguration | `<check id> <file>` |
+
+The baseline should only shrink. A pull request that fixes a baselined
+finding removes its keys in the same change. Adding a key is an exception,
+like an ignore: it needs review, and the pull request says why the finding
+can't be fixed or ignored instead. Each job's log gives the number of
+findings the baseline matched.
 
 **Compose files.** Trivy has no Compose checks, and the registry's Compose
 rules need a top-level `version:` key that our files don't have, so
@@ -2660,7 +2683,7 @@ privileged service, a mounted Docker socket, a service without
 `no-new-privileges:true`, and seccomp or SELinux turned off. Its rules are
 `MEDIUM`, so they are reported, never gated.
 
-**Reading findings.** A failing job's log lists the findings it failed on.
+**Reading findings.** A failing job's log lists the new findings it failed on.
 Every finding, at every severity, is uploaded as SARIF: on a pull request in
 its code-scanning check, and under Security, Code scanning (one category per
 job). Each run also keeps the SARIF (and JSON) report as an artifact named
