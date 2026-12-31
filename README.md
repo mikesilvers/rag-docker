@@ -2617,11 +2617,66 @@ Docker. Exits non-zero if any check fails, so it can gate a commit.
 Every pull request to `develop` or `main`, and every push to `develop`, also
 runs it in GitHub Actions, with `RAG_SKIP_SLOW=1` (`.github/workflows/verify.yml`,
 the badge above). See "Continuous integration" in `scripts/verify/README.md`.
+Pull requests to `develop` also run the [Security scans](#security-scans).
 
 These are integration tests on purpose. Every defect this project has produced
 was invisible to a unit test of the same function: a parser dependency missing
 from the image, an endpoint returning 200 where it should have refused, vectors
 surviving a vectorizer. See `scripts/verify/README.md`.
+
+## Security scans
+
+Every pull request to `develop`, and every push to `develop`, also runs free
+security scans (`.github/workflows/security-scan.yml`, #1230). They need no
+account, key or paid tool, and they are not required checks yet: the first
+scan's High and Critical findings are triaged in their own issues first.
+
+One job per tool, so the failing check names the tool:
+
+| Job | Tool | Checks |
+|---|---|---|
+| `semgrep` | Semgrep CE | the source, with the registry rules `p/default`, `p/python`, `p/javascript`, `p/typescript` and `p/dockerfile`, plus our own Compose rules in `.semgrep/compose-rules.yml` |
+| `osv-scanner` | OSV-Scanner | known vulnerabilities in `api/requirements.txt`, `mcp/requirements.txt` and `ui/package-lock.json` |
+| `gitleaks` | gitleaks | committed secrets in the whole git history |
+| `trivy-fs` | Trivy | known vulnerabilities in the lock files and misconfiguration in the Dockerfiles |
+| `trivy-image` | Trivy | known vulnerabilities in the `api` and `ui` images, built in the job |
+
+**What fails a job.** Only High or Critical findings, judged by
+`scripts/security_gate.py`: a Semgrep rule of severity `ERROR`, `HIGH` or
+`CRITICAL`; an OSV vulnerability with a CVSS score of 7.0 or more, or rated
+`HIGH` or `CRITICAL` by its advisory when it has no score; any gitleaks
+finding; a Trivy vulnerability or failed misconfiguration rated `HIGH` or
+`CRITICAL`. Lower findings are reported and don't fail anything.
+
+**Compose files.** Trivy has no Compose checks, and the registry's Compose
+rules need a top-level `version:` key that our files don't have, so
+`.semgrep/compose-rules.yml` checks the `docker-compose*.yml` files: a
+privileged service, a mounted Docker socket, a service without
+`no-new-privileges:true`, and seccomp or SELinux turned off. Its rules are
+`MEDIUM`, so they are reported, never gated.
+
+**Reading findings.** A failing job's log lists the findings it failed on.
+Every finding, at every severity, is uploaded as SARIF: on a pull request in
+its code-scanning check, and under Security, Code scanning (one category per
+job). Each run also keeps the SARIF (and JSON) report as an artifact named
+`security-scan-<job>`, for anyone without Security access.
+
+**Suppressing a finding.** Use the narrowest ignore, always with the reason
+next to it, and only once its issue has decided the finding is a false
+positive:
+
+| Tool | Ignore |
+|---|---|
+| Semgrep | a `nosemgrep: <rule-id>` comment on the line, with the reason |
+| OSV-Scanner | an `[[IgnoredVulns]]` entry with `id`, `reason` and an `effectiveUntil` date in an `osv-scanner.toml` next to the lock file it applies to (for example `ui/osv-scanner.toml`) |
+| gitleaks | the finding's fingerprint in `.gitleaksignore`, with a `#` comment giving the reason |
+| Trivy | the ID in `.trivyignore`, with a `#` comment giving the reason |
+
+**Pins.** The actions are pinned to commit SHAs, which Dependabot moves (its
+`github-actions` entry). The tools are pinned by hand in the workflow: Semgrep
+by image digest, and OSV-Scanner, gitleaks and Trivy by release version and
+the sha256 the release publishes, checked before they run. To move one, change
+the version and its sha256 together, from the release's checksums file.
 
 ## Dependency management
 

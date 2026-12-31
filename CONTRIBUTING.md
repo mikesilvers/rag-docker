@@ -53,6 +53,10 @@ documentation improvements are all welcome.
 - Update `README.md` or the relevant spec when behaviour changes.
 - Say which verification run you did (full or `RAG_SKIP_SLOW=1`) and whether it
   passed.
+- Every pull request to `develop` also runs the security scans (Semgrep,
+  OSV-Scanner, gitleaks, Trivy). A High or Critical finding fails its job; see
+  [Security scans](README.md#security-scans) for reading and suppressing
+  findings.
 
 The maintainer merges pull requests. When the maintainer's own agents may merge a
 PR is in [CLAUDE.md](CLAUDE.md#merging-into-develop).
