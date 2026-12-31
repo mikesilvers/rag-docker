@@ -253,6 +253,7 @@
         "IMPLEMENTATION.md",
         "exports/.gitkeep",
         "scripts/tests/test_audit.py",
+        "scripts/tests/test_pii_patterns.py",
         "ui/src/pages/AuditPage.tsx"
       ]
     },

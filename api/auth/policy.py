@@ -128,6 +128,7 @@ ACCESS: dict[tuple[str, str], str] = {
     # The audit log (#29): Engineers, in a browser session only (HUMAN_ONLY).
     ("GET", "/audit"): ENGINEER,
     ("GET", "/audit.csv"): ENGINEER,
+    ("GET", "/audit/guardrail-blocks"): ENGINEER,                         # #1115
     # FastAPI's own API docs (N5).
     ("GET", "/docs"): ENGINEER,
     ("GET", "/docs/oauth2-redirect"): ENGINEER,
@@ -148,7 +149,8 @@ ACCESS: dict[tuple[str, str], str] = {
 HUMAN_ONLY = frozenset(path for _, path in ACCESS
                        if path.startswith(("/auth/users", "/auth/service-principals", "/auth/mfa",
                                            "/auth/groups"))) | {
-    "/auth/logout", "/auth/password", "/audit", "/audit.csv", "/collections/{name}/access",
+    "/auth/logout", "/auth/password", "/audit", "/audit.csv", "/audit/guardrail-blocks",
+    "/collections/{name}/access",
     "/anonymous-qa/settings"}
 
 

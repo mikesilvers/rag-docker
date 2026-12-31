@@ -222,6 +222,9 @@ services:
       AUDIT_LOG_QUESTIONS: "false"
       AUDIT_LOG_MAX_BYTES: "10485760"
       AUDIT_LOG_KEEP: "10"
+      # Guardrail decisions (#1115) go to day files beside audit.jsonl, each kept
+      # GUARDRAIL_LOG_RETENTION_DAYS UTC days (1-3650), then deleted.
+      GUARDRAIL_LOG_RETENTION_DAYS: "30"
       # The preparation area (#638): raw documents and their prepared parts, in
       # the rag_preparation volume until deleted. MAX_PREPARATION_BYTES (20 GiB)
       # is the most they may hold together, checked before each upload and each
@@ -1717,6 +1720,9 @@ class Settings(BaseSettings):
     # are kept (audit.jsonl.1 newest), the oldest beyond them deleted.
     audit_log_max_bytes: int = 10 * 1024 * 1024
     audit_log_keep: int = 10
+    # Guardrail events (#1115) are kept in day files (guardrail-YYYY-MM-DD.jsonl,
+    # beside audit.jsonl) for this many UTC days, today included, then deleted.
+    guardrail_log_retention_days: int = 30
     # The preparation area (#638): raw documents uploaded for preparation and
     # their prepared parts, in the rag_preparation volume, until deleted.
     preparation_dir: str = "/app/preparation"
@@ -1800,6 +1806,13 @@ class Settings(BaseSettings):
     def _rotation_keep(cls, value):
         if not 1 <= value <= 1000:
             raise ValueError("AUDIT_LOG_KEEP must be 1 to 1000")
+        return value
+
+    @field_validator("guardrail_log_retention_days")
+    @classmethod
+    def _guardrail_retention(cls, value):
+        if not 1 <= value <= 3650:
+            raise ValueError("GUARDRAIL_LOG_RETENTION_DAYS must be 1 to 3650")
         return value
 
     @field_validator("anonymous_qa_per_address_per_minute", "anonymous_qa_per_minute", "anonymous_qa_per_day",
@@ -22448,7 +22461,7 @@ from auth import access
 
 from models.schemas import QueryRequest, QueryResponse
 from config import settings
-from services import audit, metrics
+from services import audit, metrics, pii_patterns
 from services.answer_config import InvalidAnswerSettings
 from services.reference_source import InvalidReferenceSource
 from services import rag_pipeline
@@ -22512,10 +22525,10 @@ def _hosted_failure(collection: str, exc: AnswerModelError) -> JSONResponse:
 @router.post("", response_model=QueryResponse, response_model_exclude_unset=True)
 async def run_query(body: QueryRequest, request: Request = None):
     # The audit record's parameters (#29); the question only when the operator
-    # turned AUDIT_LOG_QUESTIONS on, and never the answer.
+    # turned AUDIT_LOG_QUESTIONS on, PII-scrubbed (#1115), and never the answer.
     audit.note(collection=body.collection, retrieval_mode=body.retrieval_mode, top_k=body.top_k,
                alpha=body.alpha, response_format=body.response_format, include_citations=body.include_citations,
-               **({"question": body.question} if settings.audit_log_questions else {}))
+               **({"question": pii_patterns.scrub(body.question)} if settings.audit_log_questions else {}))
     # A collection the caller may not use answers as one that doesn't exist (#606).
     if not await access.check(request, body.collection):
         return api_error(404, "COLLECTION_NOT_FOUND", f"Collection '{body.collection}' not found.")
@@ -25029,6 +25042,7 @@ ACCESS: dict[tuple[str, str], str] = {
     # The audit log (#29): Engineers, in a browser session only (HUMAN_ONLY).
     ("GET", "/audit"): ENGINEER,
     ("GET", "/audit.csv"): ENGINEER,
+    ("GET", "/audit/guardrail-blocks"): ENGINEER,                         # #1115
     # FastAPI's own API docs (N5).
     ("GET", "/docs"): ENGINEER,
     ("GET", "/docs/oauth2-redirect"): ENGINEER,
@@ -25049,7 +25063,8 @@ ACCESS: dict[tuple[str, str], str] = {
 HUMAN_ONLY = frozenset(path for _, path in ACCESS
                        if path.startswith(("/auth/users", "/auth/service-principals", "/auth/mfa",
                                            "/auth/groups"))) | {
-    "/auth/logout", "/auth/password", "/audit", "/audit.csv", "/collections/{name}/access",
+    "/auth/logout", "/auth/password", "/audit", "/audit.csv", "/audit/guardrail-blocks",
+    "/collections/{name}/access",
     "/anonymous-qa/settings"}
 
 
@@ -27728,7 +27743,130 @@ async def delete_group(name: str, request: Request):
     return {"name": target, "collections": collections}
 ```
 
-The audit log (#29). `api/services/audit.py` writes, rotates and reads the log and records each audited request in its middleware; `api/routers/audit.py` serves it to AI Engineers. See SPECIFICATIONS.md §3.1.9.
+The audit log (#29). `api/services/audit.py` writes, rotates and reads the log and records each audited request in its middleware; `api/routers/audit.py` serves it to AI Engineers. See SPECIFICATIONS.md §3.1.9. Guardrail decisions (#1115) go to day files beside it, their questions scrubbed by `api/services/pii_patterns.py`.
+
+### api/services/pii_patterns.py
+
+```python
+"""Pattern-based PII scrubber (#1115), phase 1 of the answer guardrails.
+
+find() locates email addresses, phone numbers, street addresses and ID numbers
+(US Social Security numbers, card numbers that pass the Luhn check, and any
+other run of nine or more digits) in a text; scrub() replaces each with a
+placeholder: [EMAIL], [PHONE], [ADDRESS] or [ID].
+
+It is regular expressions only, standard library, no model. It misses names and
+unusual formats (an address with no number, a phone number written in words);
+the second phase (RD-361) adds a model-based recognizer. It errs toward
+scrubbing: a few plain phrases that look like a street address are replaced
+too. The guardrail audit log stores questions through scrub(), and the ingest
+scan (RD-358) reuses find().
+
+No pattern nests an unbounded repetition, so the time is linear in the text.
+"""
+import re
+from typing import NamedTuple
+
+KINDS = ("email", "phone", "address", "id")
+PLACEHOLDER = {"email": "[EMAIL]", "phone": "[PHONE]", "address": "[ADDRESS]", "id": "[ID]"}
+
+
+class Match(NamedTuple):
+    kind: str
+    start: int
+    end: int
+
+
+_NB = r"(?<!\d)"          # a number pattern never starts or ends inside a longer number
+_NE = r"(?!\d)"
+
+_STREET_TYPES = ("street|st|avenue|ave|road|rd|boulevard|blvd|lane|ln|drive|dr|court|ct|way|place|pl|"
+                 "terrace|ter|circle|cir|highway|hwy|parkway|pkwy")
+_WORD_ES = r"[A-Za-z\u00C0-\u00FF'-]+"
+
+# (kind, pattern, check): check(text of the match) decides a candidate the
+# pattern alone can't (digit counts, Luhn); None keeps every match.
+_PATTERNS: list[tuple[str, re.Pattern, object]] = []
+
+
+def _digits(text: str) -> str:
+    return "".join(ch for ch in text if ch.isdecimal())     # \d matches any script's digits
+
+
+def _luhn(number: str) -> bool:
+    total = 0
+    for i, ch in enumerate(reversed(number)):
+        n = int(ch)
+        if i % 2:
+            n *= 2
+            if n > 9:
+                n -= 9
+        total += n
+    return total % 10 == 0
+
+
+def _international(text: str) -> bool:
+    return 8 <= len(_digits(text)) <= 15
+
+
+def _card(text: str) -> bool:
+    digits = _digits(text)
+    return 13 <= len(digits) <= 19 and _luhn(digits)
+
+
+def _add(kind: str, pattern: str, check=None, flags: int = 0) -> None:
+    _PATTERNS.append((kind, re.compile(pattern, flags), check))
+
+
+# The look-behind starts a match only at the start of a run, so a long run
+# with no @ is scanned once, not once per position.
+_add("email", r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}")
+# North American numbers: an optional +1 or 1, a three-digit area code (in
+# parentheses or not), separated by one space, dot or dash, or not at all.
+_add("phone", _NB + r"(?:\+?1[\s.-]?)?(?:\(\d{3}\)\s?|\d{3}[\s.-]?)\d{3}[\s.-]?\d{4}" + _NE)
+# International: a leading + and 8 to 15 digits in groups.
+_add("phone", r"(?<![\w+])\+\d{1,3}(?:[\s.-]?\d{1,4}){2,5}" + _NE, _international)
+_add("id", _NB + r"\d{3}([- ])\d{2}\1\d{4}" + _NE)                    # SSN
+_add("id", _NB + r"\d(?:[ -]?\d){12,18}" + _NE, _card)                # card numbers
+_add("id", _NB + r"\d{9,}" + _NE)                                     # other long numbers
+_add("address", _NB + r"\d{1,6}[A-Za-z]?\s+(?:[A-Za-z0-9.'-]+\s+){1,4}?(?:" + _STREET_TYPES + r")\b\.?"
+     r"(?:\s*,?\s*(?:apt|suite|unit|#)\.?\s*[A-Za-z0-9-]+)?", flags=re.IGNORECASE)
+_add("address", r"\b(?:calle|avenida|carretera|carr|camino)\.?\s+" + _WORD_ES + r"(?:\s+" + _WORD_ES
+     + r"){0,3}?\s+#?\s*\d{1,6}" + _NE, flags=re.IGNORECASE)
+_add("address", r"\bp\.?\s?o\.?\s+box\s+\d{1,10}" + _NE, flags=re.IGNORECASE)
+
+
+def find(text: str) -> list[Match]:
+    """The PII in `text`, sorted by start, never overlapping. Where candidates
+    overlap, the one that starts first wins, then the longer, then the kind
+    first in KINDS."""
+    candidates = []
+    for kind, pattern, check in _PATTERNS:
+        for found in pattern.finditer(text):
+            if found.end() == found.start() or (check is not None and not check(found.group())):
+                continue
+            candidates.append(Match(kind, found.start(), found.end()))
+    candidates.sort(key=lambda m: (m.start, m.start - m.end, KINDS.index(m.kind)))
+    kept: list[Match] = []
+    end = 0
+    for match in candidates:
+        if match.start >= end:
+            kept.append(match)
+            end = match.end
+    return kept
+
+
+def scrub(text: str) -> str:
+    """`text` with every match of find() replaced by its kind's placeholder."""
+    parts = []
+    last = 0
+    for match in find(text):
+        parts.append(text[last:match.start])
+        parts.append(PLACEHOLDER[match.kind])
+        last = match.end
+    parts.append(text[last:])
+    return "".join(parts)
+```
 
 ### api/services/audit.py
 
@@ -27738,7 +27876,8 @@ The audit log (#29). `api/services/audit.py` writes, rotates and reads the log a
 Append-only JSON Lines in `settings.audit_dir` (`/app/uploads/audit/` on the
 ingest_uploads volume): `audit.jsonl`, rotated by size to `audit.jsonl.1`
 (newest) ... `audit.jsonl.<keep>` (oldest), the oldest beyond that deleted.
-Nothing edits or deletes a record otherwise. SPECIFICATIONS.md §3.1.9.
+Nothing edits or deletes a record otherwise (guardrail
+day files, below, expire by age). SPECIFICATIONS.md §3.1.9.
 
 **What writes a record.** `AuditMiddleware` records each request to a route in
 ACTIONS once its answer has been sent: the actor from the server-side
@@ -27782,6 +27921,18 @@ user, so each attempt, accepted or failed, is its own record with that user as
 the actor and `details.method` (`totp` or `recovery`). A request with no live
 challenge names nobody and writes nothing. The login throttle and nginx's
 per-address limit bound how many can be written.
+
+**Guardrail events (#1115).** Each pass or block decision of an answer
+guardrail gate (`GATES`) is one line written by `guardrail()` to its own day
+file, `guardrail-YYYY-MM-DD.jsonl` (the UTC date of its time) in the same
+folder, under the same locks and with ids from the same sequence as
+`audit.jsonl`. The question it carries is PII-scrubbed (`pii_patterns.scrub`)
+and cut to GUARDRAIL_QUESTION_MAX; an event of the anonymous Q&A route keeps
+only its gate, decision, reason and collection (#1109). Day files are deleted
+once older than GUARDRAIL_LOG_RETENTION_DAYS (`sweep_guardrail_files`, every
+hour), which writes one `guardrail.expire` record; `audit.jsonl` keeps no time
+limit. `GET /audit` never lists them; `guardrail_block_counts` counts blocks
+per day and gate for `GET /audit/guardrail-blocks`.
 """
 from __future__ import annotations
 
@@ -27797,10 +27948,11 @@ import re
 import secrets
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from config import settings
+from services import pii_patterns
 
 _log = logging.getLogger("audit")
 
@@ -27858,18 +28010,21 @@ ACTIONS: dict[tuple[str, str], str] = {
     ("POST", "/auth/groups/{name}/delete"): "admin.group.delete",
     ("GET", "/audit"): "audit.view",
     ("GET", "/audit.csv"): "audit.download",
+    ("GET", "/audit/guardrail-blocks"): "audit.blocks",                    # #1115
 }
 # A refused use of a restricted collection on a route that has no action of its
 # own (#606); on an audited route the refusal is that route's record.
 ACCESS_REFUSED = "collection.access.refused"
 # An export package deleted after its download or when it expired (#677).
 PACKAGE_DELETE = "package.delete"
+# Guardrail day files deleted after GUARDRAIL_LOG_RETENTION_DAYS (#1115).
+GUARDRAIL_EXPIRE = "guardrail.expire"
 # The operator commands: python -m auth's (#25), and python -m loader's load (#670).
 OPERATOR_ACTIONS = ("bootstrap", "create-user", "reset-password", "set-role", "disable", "enable", "reset-mfa",
                     "load")
 # Every action name, for the API's filter and the UI's list.
 ALL_ACTIONS = tuple(sorted(set(ACTIONS.values()) | {"operator." + a for a in OPERATOR_ACTIONS}
-                          | {"system.start", ACCESS_REFUSED, PACKAGE_DELETE}))
+                          | {"system.start", ACCESS_REFUSED, PACKAGE_DELETE, GUARDRAIL_EXPIRE}))
 RESULTS = ("success", "refused", "error", "accepted", "succeeded", "failed", "interrupted")
 # A job's final status and the result its end record carries.
 JOB_RESULT = {"completed": "succeeded", "failed": "failed", "partial": "failed", "cancelled": "failed"}
@@ -27877,6 +28032,21 @@ KEYS = ("id", "time", "actor", "actor_kind", "role", "key_id", "client_ip", "act
         "result", "status_code", "job_id", "details")
 CSV_COLUMNS = KEYS[1:]
 ID = re.compile(r"\d{19}-[0-9a-f]{6}")
+# Guardrail events (#1115): the gates that decide pass or block, the record's
+# keys in order, and the day files' names.
+GATES = ("ingest_scan", "input_filter", "question_gate", "retrieval_gate", "output_filter", "grounding_check")
+DECISIONS = ("pass", "block")
+GUARDRAIL_KEYS = ("id", "time", "gate", "decision", "reason", "collection", "target", "actor", "actor_kind", "role",
+                  "key_id", "client_ip", "anonymous", "question", "question_truncated")
+GUARDRAIL_QUESTION_MAX = 2000
+GUARDRAIL_TARGET_MAX = 256
+GUARDRAIL_FILE = re.compile(r"guardrail-(\d{4}-\d{2}-\d{2})\.jsonl")
+GUARDRAIL_SWEEP_INTERVAL_S = 3600
+# A reason is a short code, never free text (so it can't carry a question).
+_REASON = re.compile(r"[a-z0-9][a-z0-9_.:-]{0,63}")
+# The anonymous Q&A route (#1109): not audited, so its gates' events are
+# recognised by the request's own method and path.
+ANONYMOUS_ROUTE = ("POST", "/anonymous-qa/query")
 # Enough of an error answer to read its envelope's code.
 _BODY_LIMIT = 64 * 1024
 
@@ -28035,7 +28205,10 @@ def _rotate(folder: Path) -> None:
     os.replace(folder / FILE, folder / f"{FILE}.1")
 
 
-def _append(fields: dict) -> None:
+def _write_line(keys: tuple, fields: dict, file_name, rotate: bool) -> None:
+    """Append one record of `keys` (in that order) under the locks, its id and
+    time assigned there. `file_name(time)` names the file; `rotate` applies
+    audit.jsonl's size rotation to it."""
     folder = Path(settings.audit_dir)
     with _lock:
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -28043,10 +28216,10 @@ def _append(fields: dict) -> None:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
             record_id, stamp = _next_id(folder)
-            record = {key: None for key in KEYS}
+            record = {key: None for key in keys}
             record.update(fields, id=record_id, time=stamp)
             line = (json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode()
-            fd = os.open(folder / FILE, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+            fd = os.open(folder / file_name(stamp), os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
             try:
                 end = os.fstat(fd).st_size
                 if end and os.pread(fd, 1, end - 1) != b"\n":
@@ -28055,10 +28228,14 @@ def _append(fields: dict) -> None:
                 size = os.fstat(fd).st_size
             finally:
                 os.close(fd)
-            if size >= settings.audit_log_max_bytes:
+            if rotate and size >= settings.audit_log_max_bytes:
                 _rotate(folder)
         finally:
             os.close(lock_fd)                        # releases the flock too
+
+
+def _append(fields: dict) -> None:
+    _write_line(KEYS, fields, lambda _stamp: FILE, rotate=True)
 
 
 def record(action: str, *, result: str, actor: str | None = None, actor_kind: str = "anonymous",
@@ -28151,6 +28328,152 @@ async def login_flusher() -> None:
         await asyncio.sleep(1)
         if _logins:
             await asyncio.to_thread(flush_logins, True)
+
+
+# ── guardrail events (#1115) ─────────────────────────────────────────────────
+
+def _guardrail_file(stamp: str) -> str:
+    return f"guardrail-{stamp[:10]}.jsonl"
+
+
+def _cut(text: str, limit: int) -> tuple[str, bool]:
+    return (text[:limit], True) if len(text) > limit else (text, False)
+
+
+def guardrail(gate: str, decision: str, reason: str, *, question: str | None = None,
+              collection: str | None = None, target: str | None = None, request=None,
+              anonymous: bool = False) -> bool:
+    """Write one guardrail decision to today's day file. A gate or decision not
+    in GATES or DECISIONS raises ValueError; nothing else does: a failure is
+    logged and counted and returns False, and the gate's decision stands.
+
+    `reason` is a short code (stored as `unrecognized` if it isn't one);
+    `question` is stored PII-scrubbed and cut; `target` is a name (a file or
+    source name), never content, scrubbed too. The actor comes from `request`
+    when given, else from the audited request in progress. An anonymous event
+    (`anonymous`, or a request to the anonymous Q&A route) keeps only the gate,
+    decision, reason and collection."""
+    global _failed
+    if gate not in GATES:
+        raise ValueError(f"unknown guardrail gate {gate!r}")
+    if decision not in DECISIONS:
+        raise ValueError(f"unknown guardrail decision {decision!r}")
+    try:
+        code = (reason or "").strip().lower() if isinstance(reason, str) else ""
+        fields = {"gate": gate, "decision": decision,
+                  "reason": code if _REASON.fullmatch(code) else "unrecognized",
+                  "collection": collection, "anonymous": False}
+        scope = getattr(request, "scope", None)
+        if scope is None:
+            ctx = _current.get()
+            scope = ctx["scope"] if ctx is not None else None
+        if anonymous or (scope is not None and (scope.get("method"), scope.get("path")) == ANONYMOUS_ROUTE):
+            fields["anonymous"] = True
+        else:
+            if scope is not None:
+                fields.update(_scope_actor(scope))
+            if question is not None:
+                text, cut = _cut(pii_patterns.scrub(str(question)), GUARDRAIL_QUESTION_MAX)
+                fields.update(question=text, question_truncated=cut)
+            if target is not None:
+                fields["target"] = _cut(pii_patterns.scrub(str(target)), GUARDRAIL_TARGET_MAX)[0]
+        _write_line(GUARDRAIL_KEYS, fields, _guardrail_file, rotate=False)
+        return True
+    except Exception as exc:                          # noqa: BLE001 - logged and counted, never raised
+        with _lock:
+            _failed += 1
+        _log.error("Could not write the guardrail event of %s: %s", gate, type(exc).__name__)
+        return False
+
+
+def _guardrail_files(folder: Path) -> dict[date, Path]:
+    """The day files in `folder` by date: only exact guardrail-YYYY-MM-DD.jsonl
+    names that are real dates."""
+    found = {}
+    try:
+        entries = list(folder.iterdir())
+    except FileNotFoundError:
+        return found
+    for path in entries:
+        name = GUARDRAIL_FILE.fullmatch(path.name)
+        if name is None:
+            continue
+        try:
+            found[date.fromisoformat(name.group(1))] = path
+        except ValueError:
+            continue
+    return found
+
+
+def _utc_today() -> date:
+    return datetime.now(timezone.utc).date()
+
+
+def sweep_guardrail_files(today: date | None = None) -> list[str]:
+    """Delete the day files older than the last GUARDRAIL_LOG_RETENTION_DAYS UTC
+    days (today included) and return their names, oldest first. Anything else in
+    the folder, and a file named for a later date, is never touched. When any
+    were deleted, one guardrail.expire record says which."""
+    today = today or _utc_today()
+    keep = settings.guardrail_log_retention_days
+    oldest_kept = today - timedelta(days=keep - 1)
+    folder = Path(settings.audit_dir)
+    if not folder.is_dir():
+        return []
+    deleted = []
+    with _lock:
+        lock_fd = os.open(folder / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            for day, path in sorted(_guardrail_files(folder).items()):
+                if day < oldest_kept and path.is_file():
+                    path.unlink(missing_ok=True)
+                    deleted.append(path.name)
+        finally:
+            os.close(lock_fd)                        # releases the flock too
+    if deleted:                                      # after the locks: record() takes _lock
+        record(GUARDRAIL_EXPIRE, result="success", actor="system", actor_kind="system",
+               details={"files": deleted, "retention_days": keep})
+    return deleted
+
+
+async def guardrail_sweeper() -> None:
+    """The API's background task: a sweep at once, then every hour."""
+    while True:
+        try:
+            deleted = await asyncio.to_thread(sweep_guardrail_files)
+            if deleted:
+                _log.warning("Deleted %d guardrail log file(s) older than %d days", len(deleted),
+                             settings.guardrail_log_retention_days)
+        except Exception:                             # noqa: BLE001 - the next run tries again
+            _log.exception("The guardrail log retention sweep failed")
+        await asyncio.sleep(GUARDRAIL_SWEEP_INTERVAL_S)
+
+
+def guardrail_block_counts(days: int, today: date | None = None) -> list[dict]:
+    """Blocks per UTC day and gate for the `days` days ending today, oldest
+    first; a day with no file counts 0. Anonymous events count; passes don't.
+    Read without the writers' lock: each append is one whole line, and a line
+    that isn't a JSON object (a partial last one) is skipped."""
+    today = today or _utc_today()
+    folder = Path(settings.audit_dir)
+    counts = []
+    for back in range(days - 1, -1, -1):
+        day = today - timedelta(days=back)
+        by_gate = dict.fromkeys(GATES, 0)
+        try:
+            with open(folder / f"guardrail-{day.isoformat()}.jsonl", "rb") as handle:
+                for raw in handle:
+                    try:
+                        item = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if isinstance(item, dict) and item.get("decision") == "block" and item.get("gate") in by_gate:
+                        by_gate[item["gate"]] += 1
+        except FileNotFoundError:
+            pass
+        counts.append({"date": day.isoformat(), "blocks": sum(by_gate.values()), "by_gate": by_gate})
+    return counts
 
 
 # ── jobs ─────────────────────────────────────────────────────────────────────
@@ -28429,10 +28752,11 @@ class AuditMiddleware:
 
 ```python
 """The audit log's API (#29): AI Engineers, browser sessions only (auth/policy.py
-puts both routes in HUMAN_ONLY, so every API key gets 403 KEY_NOT_ALLOWED).
+puts every route in HUMAN_ONLY, so every API key gets 403 KEY_NOT_ALLOWED).
 
-    GET /audit       a page of records, newest first, with a cursor
-    GET /audit.csv   every matching record as CSV
+    GET /audit                    a page of records, newest first, with a cursor
+    GET /audit.csv                every matching record as CSV
+    GET /audit/guardrail-blocks   guardrail blocks per UTC day and gate (#1115)
 
 Both take the filters from, to (ISO 8601; without an offset, UTC; from
 inclusive, to exclusive), actor, action, collection and result (exact matches);
@@ -28440,7 +28764,8 @@ inclusive, to exclusive), actor, action, collection and result (exact matches);
 older than it). Parameters are read from the query string by name, since
 `from` can't be a Python parameter. Each route is itself recorded (audit.view,
 audit.download) once it has answered, so a page or a file never holds its own
-record. SPECIFICATIONS.md §3.1.9.
+record. /audit/guardrail-blocks takes days (1-90, default 30) and is recorded
+as audit.blocks. SPECIFICATIONS.md §3.1.9.
 """
 from __future__ import annotations
 
@@ -28452,6 +28777,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import iterate_in_threadpool
 
+from config import settings
 from services import audit
 from utils import api_error
 
@@ -28518,6 +28844,22 @@ async def audit_csv(request: Request):
     name = time.strftime("audit-%Y%m%dT%H%M%SZ.csv", time.gmtime())
     return StreamingResponse(iterate_in_threadpool(audit.csv_lines(filters)), media_type="text/csv; charset=utf-8",
                              headers={**_NO_STORE, "Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@router.get("/audit/guardrail-blocks")
+async def guardrail_blocks(request: Request):
+    """Guardrail blocks per UTC day and gate for the last `days` days (#1115),
+    oldest first, from the guardrail day files still kept."""
+    given = _read(request, ("days",))
+    days = 30
+    if given["days"] is not None:
+        # ASCII digits only, as limit above.
+        if not re.fullmatch(r"[0-9]+", given["days"]) or not 1 <= int(given["days"]) <= 90:
+            return api_error(422, "INVALID_PARAMETER", "days must be a whole number from 1 to 90.")
+        days = int(given["days"])
+    counts = await asyncio.to_thread(audit.guardrail_block_counts, days)
+    return JSONResponse({"days": days, "retention_days": settings.guardrail_log_retention_days, "counts": counts},
+                        headers=_NO_STORE)
 ```
 
 ### api/main.py
@@ -28548,6 +28890,7 @@ async def lifespan(app: FastAPI):
     app.state.telemetry = runtime
     flusher = None
     sweeper = None
+    guardrail_sweeper = None
     checker = None
     try:
         import logging
@@ -28677,7 +29020,11 @@ async def lifespan(app: FastAPI):
                                 actor_kind="system",
                                 details={"question_text_logged": settings.audit_log_questions,
                                          "max_bytes": settings.audit_log_max_bytes,
-                                         "keep": settings.audit_log_keep})
+                                         "keep": settings.audit_log_keep,
+                                         "guardrail_retention_days": settings.guardrail_log_retention_days})
+        # Guardrail day files older than GUARDRAIL_LOG_RETENTION_DAYS are deleted
+        # (#1115): a sweep now, then every hour.
+        guardrail_sweeper = asyncio.create_task(audit.guardrail_sweeper())
         # Writes the count records of repeated failed logins as their windows
         # close; the open ones are written at shutdown, below (#577).
         flusher = asyncio.create_task(audit.login_flusher())
@@ -28697,6 +29044,8 @@ async def lifespan(app: FastAPI):
         try:
             if sweeper is not None:
                 sweeper.cancel()
+            if guardrail_sweeper is not None:
+                guardrail_sweeper.cancel()
             if checker is not None:
                 checker.cancel()
             if flusher is not None:
@@ -34558,11 +34907,11 @@ const ACTIONS = [
   'admin.key.issue', 'admin.key.revoke', 'admin.mfa.policy', 'admin.principal.create', 'admin.principal.disable',
   'admin.principal.enable', 'admin.principal.set-role', 'admin.user.create', 'admin.user.disable',
   'admin.user.enable', 'admin.user.reset-mfa', 'admin.user.reset-password', 'admin.user.set-role',
-  'anonymous-qa.settings', 'answer.config', 'audit.download',
+  'anonymous-qa.settings', 'answer.config', 'audit.blocks', 'audit.download',
   'audit.view', 'auth.login', 'auth.logout', 'auth.mfa', 'auth.mfa.disable', 'auth.mfa.enroll',
   'auth.mfa.recovery-codes', 'auth.password', 'collection.access', 'collection.access.refused', 'collection.create',
   'collection.delete', 'export',
-  'goldstandard.download', 'goldstandard.save', 'import', 'ingest', 'ingest.config', 'operator.bootstrap',
+  'goldstandard.download', 'goldstandard.save', 'guardrail.expire', 'import', 'ingest', 'ingest.config', 'operator.bootstrap',
   'operator.create-user', 'operator.disable', 'operator.enable', 'operator.load', 'operator.reset-mfa', 'operator.reset-password',
   'operator.set-role', 'package.delete', 'package.download', 'prepare.cancel', 'prepare.delete', 'prepare.download', 'prepare.import', 'prepare.start',
   'prepare.upload', 'query', 'retrieval.config', 'system.start', 'tune.rechunk', 'tune.reembed', 'tune.reindex',
@@ -40150,13 +40499,15 @@ operator=""
 [ -n "$(volume_removal_refusal_reason)" ] || operator=--operator
 stack() { _rag_require_lock_owner; python3 ./audit_stack.py "$@" $operator; }
 
-section "Audit units: records, rotation, writers, settings, jobs, middleware, API, CSV, operator command"
+section "Audit units: records, rotation, writers, settings, jobs, middleware, API, CSV, operator command, guardrail events"
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_audit.py)
 check "test_audit.py registered regression checks" $?
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_pii_patterns.py)
+check "test_pii_patterns.py: the guardrail log's PII scrubber (#1115)" $?
 
 section "Who may read it"
 stack access
-check "End User and Developer get 403 on /audit and /audit.csv; an engineer-role key gets KEY_NOT_ALLOWED (and is recorded)" $?
+check "End User and Developer get 403 on /audit, /audit.csv and /audit/guardrail-blocks; an engineer-role key gets KEY_NOT_ALLOWED (and is recorded)" $?
 
 section "What is recorded"
 stack start-record
@@ -40323,7 +40674,7 @@ def check_access(operator_ok):
     wrong = []
     for role in ("end_user", "developer"):
         token = role_token(role)
-        for path in ("/audit", "/audit.csv"):
+        for path in ("/audit", "/audit.csv", "/audit/guardrail-blocks"):
             status, raw, _ = code("GET", path, token=token)
             if (status, error_code(raw)) != (403, "FORBIDDEN"):
                 wrong.append("{} {} -> {} {}".format(role, path, status, error_code(raw)))
@@ -40331,7 +40682,7 @@ def check_access(operator_ok):
     admin = role_token("engineer")
     name, key_id, key = new_principal(admin, "engineer")
     try:
-        for path in ("/audit", "/audit.csv"):
+        for path in ("/audit", "/audit.csv", "/audit/guardrail-blocks"):
             status, raw, _ = code("GET", path, headers=bearer(key))
             if (status, error_code(raw)) != (403, "KEY_NOT_ALLOWED"):
                 wrong.append("engineer key {} -> {} {}".format(path, status, error_code(raw)))
@@ -40341,6 +40692,11 @@ def check_access(operator_ok):
         status, raw, _ = code("GET", "/audit?limit=1", token=admin)
         if status != 200:
             wrong.append("engineer session /audit -> {}".format(status))
+        # The guardrail block counts (#1115): 30 days by default.
+        status, raw, _ = code("GET", "/audit/guardrail-blocks", token=admin)
+        counts = json.loads(raw).get("counts") if status == 200 else None
+        if status != 200 or not isinstance(counts, list) or len(counts) != 30:
+            wrong.append("engineer session /audit/guardrail-blocks -> {} {}".format(status, raw[:200]))
     finally:
         code("POST", "/auth/service-principals/{}/keys/{}/revoke".format(name, key_id), token=admin)
         code("POST", "/auth/service-principals/{}/disable".format(name), token=admin)
@@ -47957,7 +48313,7 @@ class PolicyTests(unittest.TestCase):
         counts = {}
         for access in policy.ACCESS.values():
             counts[access] = counts.get(access, 0) + 1
-        self.assertEqual(counts, {"public": 5, "session": 3, "mfa": 5, "end_user": 3, "developer": 39, "engineer": 37})
+        self.assertEqual(counts, {"public": 5, "session": 3, "mfa": 5, "end_user": 3, "developer": 39, "engineer": 38})
         self.assertEqual(policy.ACCESS[("GET", "/health")], "public")
         self.assertEqual(policy.ACCESS[("GET", "/health/details")], "developer")   # #750
         self.assertEqual(policy.ACCESS[("DELETE", "/collections/{name}")], "engineer")
@@ -48011,7 +48367,8 @@ class PolicyTests(unittest.TestCase):
                  if path.startswith(("/auth/users", "/auth/service-principals", "/auth/mfa", "/auth/groups"))}
         self.assertTrue({"/auth/groups", "/auth/groups/{name}/members"} <= admin)
         self.assertEqual(policy.HUMAN_ONLY, admin | {"/auth/logout", "/auth/password", "/audit", "/audit.csv",
-                                                     "/collections/{name}/access", "/anonymous-qa/settings"})
+                                                     "/audit/guardrail-blocks", "/collections/{name}/access",
+                                                     "/anonymous-qa/settings"})
         self.assertNotIn("/auth/me", policy.HUMAN_ONLY)
 
     def test_each_template_resolves_to_itself(self):
@@ -54312,6 +54669,8 @@ PROTECTED = (
     ("POST", "/auth/users/nobody/reset-mfa"),
     # The anonymous Q&A setting (#1109); its question route is public.
     ("GET", "/anonymous-qa/settings"), ("PUT", "/anonymous-qa/settings"),
+    # The guardrail block counts (#1115).
+    ("GET", "/audit/guardrail-blocks"),
 )
 
 
@@ -76956,7 +77315,7 @@ ENUMS = {
 SPAN_NAMES = frozenset("rag." + v for v in ENUMS["rag.operation"])
 
 # Explicit code-owned vocabulary. Raw URL/path values never enter this schema.
-ROUTES = frozenset(('DELETE /collections/{name}', 'DELETE /prepare/documents/{document_id}', 'DELETE /prepare/documents/{document_id}/prepared', 'GET /anonymous-qa/settings', 'GET /answer/config/{collection}', 'GET /audit', 'GET /audit.csv', 'GET /auth/groups', 'GET /auth/me', 'GET /auth/mfa', 'GET /auth/service-principals', 'GET /auth/status', 'GET /auth/users', 'GET /collections', 'GET /collections/{name}/access', 'GET /export/job/{job_id}', 'GET /export/jobs', 'GET /goldstandard/diagnostics', 'GET /goldstandard/download/{filename}', 'GET /goldstandard/session/{session_id}', 'GET /goldstandard/sessions', 'GET /health', 'GET /health/details', 'GET /help/transfer', 'GET /import/job/{job_id}', 'GET /import/jobs', 'GET /ingest/config/{collection}', 'GET /ingest/job/{job_id}', 'GET /ingest/jobs', 'GET /metrics/latency', 'GET /packages', 'GET /packages/{filename}', 'GET /prepare/documents', 'GET /prepare/documents/{document_id}', 'GET /prepare/documents/{document_id}/prepared', 'GET /prepare/documents/{document_id}/raw', 'GET /prepare/job/{job_id}', 'GET /prepare/jobs', 'GET /retrieval/config/{collection}', 'GET /tune/job/{job_id}', 'GET /tune/{collection}', 'PATCH /goldstandard/session/{session_id}/pair/{pair_id}', 'POST /anonymous-qa/query', 'POST /answer/config', 'POST /auth/groups', 'POST /auth/groups/{name}/delete', 'POST /auth/groups/{name}/rename', 'POST /auth/login', 'POST /auth/login/mfa', 'POST /auth/logout', 'POST /auth/mfa/disable', 'POST /auth/mfa/enroll', 'POST /auth/mfa/enroll/confirm', 'POST /auth/mfa/policy', 'POST /auth/mfa/recovery-codes', 'POST /auth/password', 'POST /auth/service-principals', 'POST /auth/service-principals/{name}/disable', 'POST /auth/service-principals/{name}/enable', 'POST /auth/service-principals/{name}/keys', 'POST /auth/service-principals/{name}/keys/{key_id}/revoke', 'POST /auth/service-principals/{name}/role', 'POST /auth/users', 'POST /auth/users/{username}/disable', 'POST /auth/users/{username}/enable', 'POST /auth/users/{username}/reset-mfa', 'POST /auth/users/{username}/reset-password', 'POST /auth/users/{username}/role', 'POST /collections', 'POST /export', 'POST /goldstandard/generate', 'POST /goldstandard/regenerate', 'POST /goldstandard/save', 'POST /import', 'POST /ingest/config', 'POST /ingest/upload', 'POST /prepare/import', 'POST /prepare/job/{job_id}/cancel', 'POST /prepare/jobs', 'POST /prepare/upload', 'POST /query', 'POST /retrieval/config', 'POST /tune/rechunk', 'POST /tune/reembed', 'POST /tune/reindex', 'PUT /anonymous-qa/settings', 'PUT /auth/groups/{name}/members', 'PUT /collections/{name}/access'))
+ROUTES = frozenset(('DELETE /collections/{name}', 'DELETE /prepare/documents/{document_id}', 'DELETE /prepare/documents/{document_id}/prepared', 'GET /anonymous-qa/settings', 'GET /answer/config/{collection}', 'GET /audit', 'GET /audit.csv', 'GET /audit/guardrail-blocks', 'GET /auth/groups', 'GET /auth/me', 'GET /auth/mfa', 'GET /auth/service-principals', 'GET /auth/status', 'GET /auth/users', 'GET /collections', 'GET /collections/{name}/access', 'GET /export/job/{job_id}', 'GET /export/jobs', 'GET /goldstandard/diagnostics', 'GET /goldstandard/download/{filename}', 'GET /goldstandard/session/{session_id}', 'GET /goldstandard/sessions', 'GET /health', 'GET /health/details', 'GET /help/transfer', 'GET /import/job/{job_id}', 'GET /import/jobs', 'GET /ingest/config/{collection}', 'GET /ingest/job/{job_id}', 'GET /ingest/jobs', 'GET /metrics/latency', 'GET /packages', 'GET /packages/{filename}', 'GET /prepare/documents', 'GET /prepare/documents/{document_id}', 'GET /prepare/documents/{document_id}/prepared', 'GET /prepare/documents/{document_id}/raw', 'GET /prepare/job/{job_id}', 'GET /prepare/jobs', 'GET /retrieval/config/{collection}', 'GET /tune/job/{job_id}', 'GET /tune/{collection}', 'PATCH /goldstandard/session/{session_id}/pair/{pair_id}', 'POST /anonymous-qa/query', 'POST /answer/config', 'POST /auth/groups', 'POST /auth/groups/{name}/delete', 'POST /auth/groups/{name}/rename', 'POST /auth/login', 'POST /auth/login/mfa', 'POST /auth/logout', 'POST /auth/mfa/disable', 'POST /auth/mfa/enroll', 'POST /auth/mfa/enroll/confirm', 'POST /auth/mfa/policy', 'POST /auth/mfa/recovery-codes', 'POST /auth/password', 'POST /auth/service-principals', 'POST /auth/service-principals/{name}/disable', 'POST /auth/service-principals/{name}/enable', 'POST /auth/service-principals/{name}/keys', 'POST /auth/service-principals/{name}/keys/{key_id}/revoke', 'POST /auth/service-principals/{name}/role', 'POST /auth/users', 'POST /auth/users/{username}/disable', 'POST /auth/users/{username}/enable', 'POST /auth/users/{username}/reset-mfa', 'POST /auth/users/{username}/reset-password', 'POST /auth/users/{username}/role', 'POST /collections', 'POST /export', 'POST /goldstandard/generate', 'POST /goldstandard/regenerate', 'POST /goldstandard/save', 'POST /import', 'POST /ingest/config', 'POST /ingest/upload', 'POST /prepare/import', 'POST /prepare/job/{job_id}/cancel', 'POST /prepare/jobs', 'POST /prepare/upload', 'POST /query', 'POST /retrieval/config', 'POST /tune/rechunk', 'POST /tune/reembed', 'POST /tune/reindex', 'PUT /anonymous-qa/settings', 'PUT /auth/groups/{name}/members', 'PUT /collections/{name}/access'))
 ENUMS.update({"http.route": ROUTES | {"unmatched"},
               "rag.tuning_operation": frozenset(("rechunk", "reembed", "reindex")),
               "http.status_class": frozenset(("1xx", "2xx", "3xx", "4xx", "5xx"))})

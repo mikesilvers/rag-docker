@@ -112,7 +112,7 @@ def check_access(operator_ok):
     wrong = []
     for role in ("end_user", "developer"):
         token = role_token(role)
-        for path in ("/audit", "/audit.csv"):
+        for path in ("/audit", "/audit.csv", "/audit/guardrail-blocks"):
             status, raw, _ = code("GET", path, token=token)
             if (status, error_code(raw)) != (403, "FORBIDDEN"):
                 wrong.append("{} {} -> {} {}".format(role, path, status, error_code(raw)))
@@ -120,7 +120,7 @@ def check_access(operator_ok):
     admin = role_token("engineer")
     name, key_id, key = new_principal(admin, "engineer")
     try:
-        for path in ("/audit", "/audit.csv"):
+        for path in ("/audit", "/audit.csv", "/audit/guardrail-blocks"):
             status, raw, _ = code("GET", path, headers=bearer(key))
             if (status, error_code(raw)) != (403, "KEY_NOT_ALLOWED"):
                 wrong.append("engineer key {} -> {} {}".format(path, status, error_code(raw)))
@@ -130,6 +130,11 @@ def check_access(operator_ok):
         status, raw, _ = code("GET", "/audit?limit=1", token=admin)
         if status != 200:
             wrong.append("engineer session /audit -> {}".format(status))
+        # The guardrail block counts (#1115): 30 days by default.
+        status, raw, _ = code("GET", "/audit/guardrail-blocks", token=admin)
+        counts = json.loads(raw).get("counts") if status == 200 else None
+        if status != 200 or not isinstance(counts, list) or len(counts) != 30:
+            wrong.append("engineer session /audit/guardrail-blocks -> {} {}".format(status, raw[:200]))
     finally:
         code("POST", "/auth/service-principals/{}/keys/{}/revoke".format(name, key_id), token=admin)
         code("POST", "/auth/service-principals/{}/disable".format(name), token=admin)

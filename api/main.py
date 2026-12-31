@@ -23,6 +23,7 @@ async def lifespan(app: FastAPI):
     app.state.telemetry = runtime
     flusher = None
     sweeper = None
+    guardrail_sweeper = None
     checker = None
     try:
         import logging
@@ -152,7 +153,11 @@ async def lifespan(app: FastAPI):
                                 actor_kind="system",
                                 details={"question_text_logged": settings.audit_log_questions,
                                          "max_bytes": settings.audit_log_max_bytes,
-                                         "keep": settings.audit_log_keep})
+                                         "keep": settings.audit_log_keep,
+                                         "guardrail_retention_days": settings.guardrail_log_retention_days})
+        # Guardrail day files older than GUARDRAIL_LOG_RETENTION_DAYS are deleted
+        # (#1115): a sweep now, then every hour.
+        guardrail_sweeper = asyncio.create_task(audit.guardrail_sweeper())
         # Writes the count records of repeated failed logins as their windows
         # close; the open ones are written at shutdown, below (#577).
         flusher = asyncio.create_task(audit.login_flusher())
@@ -172,6 +177,8 @@ async def lifespan(app: FastAPI):
         try:
             if sweeper is not None:
                 sweeper.cancel()
+            if guardrail_sweeper is not None:
+                guardrail_sweeper.cancel()
             if checker is not None:
                 checker.cancel()
             if flusher is not None:

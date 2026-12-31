@@ -352,7 +352,8 @@ question text is left out unless the operator sets `AUDIT_LOG_QUESTIONS` to
 `true` in `docker-compose.yml` (exactly `true` or `false`; the default is
 `false`). Some clients want questions logged and others don't; the Audit page
 says which applies, and each API start records it. There is no switch in the
-UI.
+UI. A logged question has email addresses, phone numbers, street addresses
+and ID numbers replaced (see Guardrail events below).
 
 **Where it is.** `audit.jsonl` (JSON Lines, one record per line) in the
 `ingest_uploads` volume, under `audit/`, readable only inside the api
@@ -388,6 +389,22 @@ Linux the address normally does too.
 
 The `docker compose logs api` lines for logins and account changes are
 unchanged; the audit log is the durable record.
+
+**Guardrail events (#1115).** Each pass or block by an answer guardrail
+(ingest scan, input filter, question gate, retrieval gate, output filter,
+grounding check) is one line in its own day file,
+`audit/guardrail-YYYY-MM-DD.jsonl` (UTC), apart from `audit.jsonl`: the gate,
+the decision, a short reason code, the collection, who asked and from where,
+and the question. Before it is written, the question has email addresses,
+phone numbers, street addresses and ID numbers (SSNs, card numbers, long digit
+runs) replaced with `[EMAIL]`, `[PHONE]`, `[ADDRESS]` and `[ID]`, and is cut to
+2,000 characters. This is a pattern scan: it doesn't catch names or unusual
+formats. An anonymous question (#1109) leaves only the gate, decision, reason
+and collection. Day files older than `GUARDRAIL_LOG_RETENTION_DAYS` (30, today
+included) are deleted at start and every hour, and each deletion is a
+`guardrail.expire` record in `audit.jsonl`. `GET /api/audit/guardrail-blocks`
+(`days`, 1-90, default 30; an AI Engineer's browser session, never an API key)
+answers the blocks per day and gate.
 
 ### Calling the API from the command line
 
@@ -1119,7 +1136,9 @@ Good to know:
   shared with signed-in users: the running limit keeps anonymous questions from
   taking all of it.
 - **Privacy.** Questions, answers and client addresses aren't stored or
-  logged: not in the audit log (even with `AUDIT_LOG_QUESTIONS=true`), not in
+  logged: not in the audit log (even with `AUDIT_LOG_QUESTIONS=true`; a
+  guardrail event for one keeps only its gate, decision, reason and
+  collection), not in
   the proxy's access log (off for this route), not on disk. An address is held
   in memory for the minute its limit needs. The proxy's error log may name an
   address when the proxy itself fails. The metrics page counts anonymous
@@ -2030,6 +2049,7 @@ The API's settings are environment variables. Most are set in the api service's 
 | `AUDIT_LOG_QUESTIONS` | `false` | Whether the [audit log](#audit-log) records a query's question text. Exactly `true` or `false`; anything else stops the API |
 | `AUDIT_LOG_MAX_BYTES` | `10485760` (10 MiB) | The size at which `audit.jsonl` is rotated; at least 4096 |
 | `AUDIT_LOG_KEEP` | `10` | How many rotated audit files are kept (1-1000); the oldest beyond them is deleted |
+| `GUARDRAIL_LOG_RETENTION_DAYS` | `30` | How many UTC days of guardrail event files are kept, today included (1-3650); older ones are deleted (#1115) |
 | `PREPARATION_DIR` | `/app/preparation` | Container path of the preparation area, the `rag_preparation` volume |
 | `MAX_PREPARATION_BYTES` | `21474836480` (20 GiB) | The most the preparation area may hold, raw and prepared documents together; at least 1048576. Checked before each upload and each prepared part is written; uploads and preparation running at the same time may pass it briefly. Over it, `PREPARATION_STORAGE_FULL` |
 | `HF_HUB_OFFLINE` | `1` | Keeps the image's pre-cached sentence-transformers model from contacting huggingface.co; set to `0` only if you change the model and want it downloaded at runtime |
