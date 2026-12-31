@@ -2085,7 +2085,7 @@ one may. The role of a request is the one stored for its user at that moment, ne
 | any session, after a due password change (also one with a two-step set-up due) | `GET /auth/mfa`, `POST /auth/mfa/enroll`, `POST /auth/mfa/enroll/confirm`, `POST /auth/mfa/recovery-codes`, `POST /auth/mfa/disable` |
 | `end_user` | `GET /collections`, `POST /query`, `GET /retrieval/config/{collection}` |
 | `developer` | `GET /health/details`; `POST /collections`; `POST /ingest/upload`, `GET /ingest/job/{job_id}`, `GET /ingest/jobs`, `GET /ingest/config/{collection}`, `POST /ingest/config`; `POST /retrieval/config`; `GET /answer/config/{collection}`, `POST /answer/config`; `POST /goldstandard/generate`, `GET /goldstandard/session/{session_id}`, `GET /goldstandard/sessions`, `PATCH /goldstandard/session/{session_id}/pair/{pair_id}`, `POST /goldstandard/regenerate`, `POST /goldstandard/save`, `GET /goldstandard/download/{filename}`; `POST /export`, `GET /export/job/{job_id}`, `GET /export/jobs`, `POST /import`, `GET /import/job/{job_id}`, `GET /import/jobs`, `GET /packages`, `GET /packages/{filename}` (#677), `GET /help/transfer`; `GET /tune/{collection}`; document preparation (§3.1.11): `POST /prepare/upload`, `GET /prepare/documents`, `GET /prepare/documents/{document_id}`, `GET /prepare/documents/{document_id}/raw`, `GET /prepare/documents/{document_id}/prepared`, `DELETE /prepare/documents/{document_id}`, `DELETE /prepare/documents/{document_id}/prepared`, `POST /prepare/jobs`, `GET /prepare/jobs`, `GET /prepare/job/{job_id}`, `POST /prepare/job/{job_id}/cancel`, `POST /prepare/import` |
-| `engineer` | `DELETE /collections/{name}`; per-collection access (#606, browser sessions only): `GET /collections/{name}/access`, `PUT /collections/{name}/access`; anonymous questions (#1109, §2.9, browser sessions only): `GET /anonymous-qa/settings`, `PUT /anonymous-qa/settings`; `POST /tune/rechunk`, `POST /tune/reembed`, `POST /tune/reindex`, `GET /tune/job/{job_id}`; `GET /metrics/latency`; `GET /goldstandard/diagnostics`; FastAPI's `GET /docs`, `GET /docs/oauth2-redirect`, `GET /redoc`, `GET /openapi.json`; account administration: `GET /auth/users`, `POST /auth/users`, `POST /auth/users/{username}/reset-password`, `POST /auth/users/{username}/role`, `POST /auth/users/{username}/disable`, `POST /auth/users/{username}/enable`, `POST /auth/users/{username}/reset-mfa`, `POST /auth/mfa/policy`; service principals and keys: `GET /auth/service-principals`, `POST /auth/service-principals`, `POST /auth/service-principals/{name}/role`, `POST /auth/service-principals/{name}/disable`, `POST /auth/service-principals/{name}/enable`, `POST /auth/service-principals/{name}/keys`, `POST /auth/service-principals/{name}/keys/{key_id}/revoke`; groups for collection access (#784, browser sessions only): `GET /auth/groups`, `POST /auth/groups`, `POST /auth/groups/{name}/rename`, `PUT /auth/groups/{name}/members`, `POST /auth/groups/{name}/delete`; the audit log (§3.1.9): `GET /audit`, `GET /audit.csv` |
+| `engineer` | `DELETE /collections/{name}`; per-collection access (#606, browser sessions only): `GET /collections/{name}/access`, `PUT /collections/{name}/access`; anonymous questions (#1109, §2.9, browser sessions only): `GET /anonymous-qa/settings`, `PUT /anonymous-qa/settings`; `POST /tune/rechunk`, `POST /tune/reembed`, `POST /tune/reindex`, `GET /tune/job/{job_id}`; `GET /metrics/latency`; `GET /goldstandard/diagnostics`; FastAPI's `GET /docs`, `GET /docs/oauth2-redirect`, `GET /redoc`, `GET /openapi.json`; account administration: `GET /auth/users`, `POST /auth/users`, `POST /auth/users/{username}/reset-password`, `POST /auth/users/{username}/role`, `POST /auth/users/{username}/disable`, `POST /auth/users/{username}/enable`, `POST /auth/users/{username}/reset-mfa`, `POST /auth/mfa/policy`; service principals and keys: `GET /auth/service-principals`, `POST /auth/service-principals`, `POST /auth/service-principals/{name}/role`, `POST /auth/service-principals/{name}/disable`, `POST /auth/service-principals/{name}/enable`, `POST /auth/service-principals/{name}/keys`, `POST /auth/service-principals/{name}/keys/{key_id}/revoke`; groups for collection access (#784, browser sessions only): `GET /auth/groups`, `POST /auth/groups`, `POST /auth/groups/{name}/rename`, `PUT /auth/groups/{name}/members`, `POST /auth/groups/{name}/delete`; the audit log (§3.1.9): `GET /audit`, `GET /audit.csv`, `GET /audit/guardrail-blocks` (#1115) |
 
 The matrix is one table in `api/auth/policy.py`. A route without an entry is refused for everyone (`403
 FORBIDDEN`), and a registered check fails when a route lacks an entry or an entry names no route. Jobs and
@@ -2181,8 +2181,8 @@ matching, not revoked, not expired, its principal enabled) runs as its principal
 moment, so a role change applies at once, disabling stops all the principal's keys and enabling restores the
 unrevoked, unexpired ones. Refusals, first that applies: `503 SETUP_REQUIRED`; `401 KEY_INVALID` "The API key is
 invalid, expired or revoked." for every reason; `403 KEY_NOT_ALLOWED` on every `/auth/users...` and
-`/auth/service-principals...` route, `POST /auth/logout`, `POST /auth/password`, `GET /audit` and `GET
-/audit.csv`, whatever the role; `403
+`/auth/service-principals...` route, `POST /auth/logout`, `POST /auth/password`, `GET /audit`, `GET
+/audit.csv` and `GET /audit/guardrail-blocks`, whatever the role; `403
 FORBIDDEN` when the role is too low; `403 QUERY_ONLY` in query-only mode (§2.6). A key request has no origin check and no password-change check. Public
 routes ignore the header. Failed key requests are neither logged one by one nor throttled.
 
@@ -2408,8 +2408,9 @@ It is separate from OpenTelemetry, which is operational and never durable audit 
 **Storage.** JSON Lines in `/app/uploads/audit/` on the `ingest_uploads` volume (`AUDIT_DIR`): `audit.jsonl`, and
 after rotation `audit.jsonl.1` (newest) to `audit.jsonl.<AUDIT_LOG_KEEP>` (oldest). Folder mode 0700, files 0600.
 After an append leaves `audit.jsonl` at `AUDIT_LOG_MAX_BYTES` or more (default 10485760, at least 4096) the files
-shift by one and the one beyond `AUDIT_LOG_KEEP` (default 10, 1-1000) is deleted. No time-based retention; no
-route edits or deletes a record. Records survive restarts and `docker compose down` without `-v`. The folder is on
+shift by one and the one beyond `AUDIT_LOG_KEEP` (default 10, 1-1000) is deleted. No time-based retention for
+`audit.jsonl`; no route edits or deletes a record. Guardrail events (below) are kept apart, in day files that do
+expire. Records survive restarts and `docker compose down` without `-v`. The folder is on
 the `ingest_uploads` volume, which `scripts/backup.sh` backs up (#848).
 
 **Record.** One JSON object per line with exactly these keys, `null` where a value doesn't apply:
@@ -2450,10 +2451,11 @@ code attempt that reaches a live challenge, never counted in a window: actor the
 `admin.group.rename` (`target` the old name, `details.name` the new), `admin.group.members` (`added` and `removed`,
 each `{users, service_principals}`), `admin.group.delete` (`details.collections`: those whose grant to it was
 removed; `details.removed`: the members it removed, `{users, service_principals}`); `audit.view`,
-`audit.download`; `operator.bootstrap`, `operator.create-user`,
+`audit.download`, `audit.blocks` (#1115, `details.days` when given); `guardrail.expire` (#1115: guardrail day files
+deleted by age, actor `system`, `details.files` and `details.retention_days`); `operator.bootstrap`, `operator.create-user`,
 `operator.reset-password`, `operator.set-role`, `operator.disable`, `operator.enable`, `operator.reset-mfa` (`python -m auth`; not `list`,
 not usage errors); `operator.load` (`python -m loader`, §2.6; not usage errors); `system.start` (each API start, after the job records are loaded, with `question_text_logged`,
-`max_bytes` and `keep`); document preparation (§3.1.11): `prepare.upload` (names, count, bytes), `prepare.start`
+`max_bytes`, `keep` and `guardrail_retention_days`); document preparation (§3.1.11): `prepare.upload` (names, count, bytes), `prepare.start`
 (the ids or `all`; the job's `accepted` and end records), `prepare.cancel`, `prepare.import` (collection and part
 names; the ingest job's records), `prepare.download` and `prepare.delete` (two routes each, `target` the
 document's name, `details.kind` `raw`/`prepared` or `document`/`prepared`). Nothing else: no other GET, no job
@@ -2477,8 +2479,8 @@ record with the same actor and job id: `succeeded` for `completed`, `failed` for
 this feature get no end record.
 
 **Details.** `query`: `retrieval_mode`, `top_k`, `alpha`, `response_format`, `include_citations`, and `question`
-only when `AUDIT_LOG_QUESTIONS=true` (exactly `true` or `false`, default `false`; anything else stops the API);
-never the answer. `ingest`: `files` (names), `file_count`, `total_bytes`. `export`: `include_models`, `encrypted`,
+only when `AUDIT_LOG_QUESTIONS=true` (exactly `true` or `false`, default `false`; anything else stops the API),
+PII-scrubbed as guardrail questions are (#1115, below); never the answer. `ingest`: `files` (names), `file_count`, `total_bytes`. `export`: `include_models`, `encrypted`,
 `encryption` (`key`, `passphrase` or `none`, #676), and at the end `package` and `fidelity`. `import`: `package`,
 `on_conflict`, `encrypted`, `encryption` (by the secret sent, never the secret); the end record's
 `collection` is the one imported into. `tune.*`: `operation`. `goldstandard.save` and `goldstandard.download`:
@@ -2512,6 +2514,42 @@ during it can't make it repeat or miss a record that existed when it started.
 Header `time,actor,actor_kind,role,key_id,client_ip,action,collection,target,result,status_code,job_id,details`,
 then every matching record newest first, `details` as compact JSON, empty cells for `null`; a cell starting with
 `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`.
+
+**Guardrail events (#1115).** Each pass or block decision of an answer guardrail gate is one JSON line in
+`guardrail-YYYY-MM-DD.jsonl` in the same folder (the UTC date of its `time`), written by `audit.guardrail()` under
+the same locks, with ids from the same sequence as `audit.jsonl`. Folder 0700, files 0600, no size rotation.
+`GET /audit`, `GET /audit.csv` and the rotation never read or list these files. Gates: `ingest_scan`,
+`input_filter`, `question_gate`, `retrieval_gate`, `output_filter`, `grounding_check`; decisions `pass` and `block`
+(anything else is a programming error, `ValueError`). Keys, in order: `id`, `time`, `gate`, `decision`, `reason`
+(a short code matching `[a-z0-9][a-z0-9_.:-]{0,63}` after trimming and lowercasing, else `unrecognized`, so it
+never carries free text), `collection`, `target` (a file or source name, never content, scrubbed and cut to 256
+characters), `actor`, `actor_kind`, `role`, `key_id`, `client_ip` (from the request given, else the audited request
+in progress, else `null`), `anonymous`, `question` (PII-scrubbed, then cut to 2,000 characters) and
+`question_truncated`.
+
+- **Scrubbing** (`api/services/pii_patterns.py`, standard library only): email addresses, phone numbers (North
+  American, and international with a leading `+` and 8-15 digits), street addresses (US-style number, words and
+  street type with an optional unit; `Calle`, `Avenida`, `Carretera`, `Carr`, `Camino` lines; PO boxes) and ID
+  numbers (SSNs, Luhn-valid card numbers of 13-19 digits, any other run of 9 or more digits) become `[EMAIL]`,
+  `[PHONE]`, `[ADDRESS]` and `[ID]`. Years, dates, short numbers, statute and verse references and money are kept.
+  It is a pattern scan: it misses names and unusual formats (phase 2, RD-361, adds a model-based recognizer), and
+  errs toward scrubbing a phrase that looks like an address.
+- **Anonymous questions** (#1109): an event with `anonymous=True`, or for a `POST /anonymous-qa/query` request,
+  keeps only `id`, `time`, `gate`, `decision`, `reason`, `collection` and `anonymous: true`; every actor field,
+  `question`, `question_truncated` and `target` are `null`. It still counts as a block.
+- **Write failures** never change the gate's decision: one `ERROR` line naming the gate (never the question), one
+  more in `failed_writes`, and `guardrail()` returns `False`.
+- **Retention:** `GUARDRAIL_LOG_RETENTION_DAYS` (default 30, 1-3650; anything else stops the API). A day file is
+  kept while its date is one of the last N UTC days, today included: with 30, on 2026-12-31 the files from
+  2026-12-02 on are kept. The API sweeps at start and every hour, under the writers' locks, deleting only exact
+  `guardrail-YYYY-MM-DD.jsonl` names with a real, past date, and writes one `guardrail.expire` record when it
+  deletes any.
+- **`GET /audit/guardrail-blocks`** (engineer sessions; every API key `403 KEY_NOT_ALLOWED`; recorded as
+  `audit.blocks`): `days` 1-90 in ASCII digits, default 30, else `422 INVALID_PARAMETER`. Answer
+  (`Cache-Control: no-store`): `{"days": N, "retention_days": R, "counts": [{"date": "YYYY-MM-DD", "blocks": n,
+  "by_gate": {"ingest_scan": 0, ...}}]}`, one entry per UTC day ending today, oldest first, every gate listed,
+  blocks only (anonymous ones included), a day with no file `0`. RD-363's alert reads the same counts in the API
+  process (`audit.guardrail_block_counts`).
 
 #### 3.1.10 Running and recent jobs (#617)
 
@@ -4668,7 +4706,7 @@ rag-docker/
 │   ├── routers/
 │   │   ├── __init__.py
 │   │   ├── auth.py              # /auth/status, login, logout, me, password, users, service principals
-│   │   ├── audit.py             # /audit and /audit.csv, for Engineers (#29)
+│   │   ├── audit.py             # /audit, /audit.csv and /audit/guardrail-blocks, for Engineers (#29, #1115)
 │   │   ├── health.py
 │   │   ├── collections.py
 │   │   ├── ingest.py
@@ -4716,7 +4754,8 @@ rag-docker/
 │   │   ├── exporter.py          # Export job lifecycle and the per-collection guard
 │   │   ├── jobstore.py          # Job records that survive an API restart
 │   │   ├── job_lists.py         # The running and recent jobs a caller may list (#617)
-│   │   ├── audit.py             # The audit log: records, rotation, reading, the request middleware (#29)
+│   │   ├── audit.py             # The audit log: records, rotation, reading, the request middleware (#29); guardrail events (#1115)
+│   │   ├── pii_patterns.py      # Pattern PII scrubber for guardrail questions (#1115)
 │   │   ├── importer.py          # Import job: validation order, conflicts, atomicity
 │   │   ├── model_bundle.py      # Ollama manifest + blob copy, both directions
 │   │   ├── tuning.py            # Re-chunk / re-embed / re-index, staged rebuilds
@@ -5821,6 +5860,14 @@ Two-step verification (#607). These are ticked once the tests reviewer's full `s
   escaped formula cells (tab and carriage return included); a read that spans a rotation neither repeats nor misses
   a record.
   *Evidence: `test_audit.py` `ApiTests` (suite 19); `audit_stack.py filters` (suite 19).*
+- [ ] Guardrail events (#1115): one line per gate decision in a UTC day file, PII-scrubbed question cut to 2,000
+  characters, free-text reasons stored as `unrecognized`, anonymous events with no actor, address, question or
+  target; day files deleted after `GUARDRAIL_LOG_RETENTION_DAYS` with one `guardrail.expire` record;
+  `GET /audit/guardrail-blocks` counts blocks per day and gate for engineer sessions only; a recorded `query`
+  question is scrubbed. Ticked once the tests reviewer's full run passes.
+  *Evidence: `test_pii_patterns.py`; `test_audit.py` `GuardrailEventTests`, `GuardrailRetentionTests`,
+  `GuardrailCountTests`, `MiddlewareTests.test_query_question_is_pii_scrubbed` (suite 19); `audit_stack.py access`
+  (suite 19).*
 - [x] Records survive an API restart, which writes a new `system.start` (with `RAG_ALLOW_RESTART=1`).
   *Evidence: `audit_stack.py restart-prepare` and `restart-verify` (suite 19).*
 - [x] The Audit page: an engineer-only entry in the nav's Admin menu (after Service keys) and route; the records and paging; filters applied and

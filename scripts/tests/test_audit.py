@@ -25,7 +25,9 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import date, datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 API_DIR = os.environ.get("RAG_TEST_API_DIR") or str(Path(__file__).resolve().parents[2] / "api")
@@ -358,6 +360,18 @@ class MiddlewareTests(AuditTestCase):
         self.assertEqual((off["collection"], off["result"]), ("Docs", "refused"))
         self.assertEqual(on["details"]["question"], body["question"])
         self.assertEqual(sum(body["question"] in json.dumps(r) for r in self.records()), 1)
+
+    def test_query_question_is_pii_scrubbed(self):
+        # #1115: a recorded question never keeps an email, phone, address or ID number.
+        body = {"question": "Is jo@example.com at 12 Oak Street, SSN 123-45-6789, phone (410) 555-0123?",
+                "collection": "Docs"}
+        with patch("services.weaviate_client.collection_exists", AsyncMock(return_value=False)), \
+                patch.object(settings, "audit_log_questions", True):
+            self.client.post("/query", headers=self.session("user"), json=body)
+        self.assertEqual(self.last("query")["details"]["question"],
+                         "Is [EMAIL] at [ADDRESS], SSN [ID], phone [PHONE]?")
+        for secret in ("jo@example.com", "Oak Street", "6789", "555-0123"):
+            self.assertNotIn(secret, self.raw())
 
     def test_export_records_encryption_never_the_passphrase(self):
         with patch("services.weaviate_client.collection_exists", AsyncMock(return_value=False)):
@@ -746,12 +760,14 @@ class ReviewerCoverageTests(AuditTestCase):
             # A collection's answer settings (#1106).
             "answer.config",
             # Anonymous questions (#1109): which collection is open to them.
-            "anonymous-qa.settings"})
+            "anonymous-qa.settings",
+            # Guardrail block counts (#1115).
+            "audit.blocks"})
         # Not recorded (D3): other GETs, job polling, gold-standard generate/edit/regenerate.
         # A preparation job's cancel is an action, not polling (#638).
         for method, path in audit.ACTIONS:
             self.assertFalse(method == "GET" and path not in (
-                "/goldstandard/download/{filename}", "/audit", "/audit.csv",
+                "/goldstandard/download/{filename}", "/audit", "/audit.csv", "/audit/guardrail-blocks",
                 "/prepare/documents/{document_id}/raw", "/prepare/documents/{document_id}/prepared",
                 "/packages/{filename}"), path)
             if path != "/prepare/job/{job_id}/cancel":
@@ -1188,6 +1204,322 @@ class IdOrderTests(AuditTestCase):
         self.assertEqual(audit._last_logged_ns(self.root / "nothing"), 0)
 
 
+class GuardrailEventTests(AuditTestCase):
+    """Guardrail events (#1115): one line per decision in a UTC day file."""
+
+    def scope(self, method="POST", path="/query", principal=None, ip="10.0.0.2"):
+        return SimpleNamespace(scope={"method": method, "path": path, "state": {"auth": principal},
+                                      "client": (ip, 5000), "headers": []})
+
+    def events(self):
+        lines = []
+        for path in sorted(self.audit_dir.glob("guardrail-*.jsonl")):
+            lines += [json.loads(line) for line in path.read_text().splitlines()]
+        return lines
+
+    def test_shape_key_order_and_file(self):
+        user = SimpleNamespace(username="eng", kind="user", role="engineer", key_id=None)
+        self.assertTrue(audit.guardrail("question_gate", "block", "Out_Of_Scope ", question="Hi",
+                                        collection="Docs", target="notes.txt", request=self.scope(principal=user)))
+        (item,) = self.events()
+        self.assertEqual(list(item), list(audit.GUARDRAIL_KEYS))
+        self.assertRegex(item["id"], ID)
+        self.assertRegex(item["time"], TIME)
+        self.assertEqual({k: item[k] for k in audit.GUARDRAIL_KEYS[2:]}, {
+            "gate": "question_gate", "decision": "block", "reason": "out_of_scope", "collection": "Docs",
+            "target": "notes.txt", "actor": "eng", "actor_kind": "user", "role": "engineer", "key_id": None,
+            "client_ip": "10.0.0.2", "anonymous": False, "question": "Hi", "question_truncated": False})
+        (path,) = self.audit_dir.glob("guardrail-*.jsonl")
+        self.assertEqual(path.name, f"guardrail-{item['time'][:10]}.jsonl")
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.audit_dir.stat().st_mode), 0o700)
+        # audit.jsonl and GET /audit never hold guardrail events.
+        self.assertFalse((self.audit_dir / "audit.jsonl").exists())
+        self.assertEqual(self.records(), [])
+        self.assertNotIn(path, audit._files())
+
+    def test_day_file_is_the_utc_date_of_the_time(self):
+        ns = int(datetime(2026, 12, 31, 23, 59, 59, 999000, tzinfo=timezone.utc).timestamp() * 1e9)
+        with patch.object(audit.time, "time_ns", return_value=ns):
+            audit.guardrail("input_filter", "pass", "ok")
+        self.assertEqual([p.name for p in self.audit_dir.glob("guardrail-*")], ["guardrail-2026-12-31.jsonl"])
+        with patch.object(audit.time, "time_ns", return_value=ns + 2_000_000):
+            audit.guardrail("input_filter", "pass", "ok")
+        self.assertEqual(sorted(p.name for p in self.audit_dir.glob("guardrail-*")),
+                         ["guardrail-2026-12-31.jsonl", "guardrail-2027-01-01.jsonl"])
+
+    def test_question_at_the_limit_is_not_cut(self):
+        # Reviewer (#1115): the boundary of GUARDRAIL_QUESTION_MAX, and the
+        # scrubbed length (not the original) is what is cut.
+        audit.guardrail("question_gate", "pass", "ok", question="q" * audit.GUARDRAIL_QUESTION_MAX)
+        item = self.events()[-1]
+        self.assertEqual((len(item["question"]), item["question_truncated"]), (audit.GUARDRAIL_QUESTION_MAX, False))
+        email = "jo@example.com"
+        audit.guardrail("question_gate", "pass", "ok",
+                        question="q" * (audit.GUARDRAIL_QUESTION_MAX - len(" [EMAIL]")) + " " + email)
+        item = self.events()[-1]
+        self.assertFalse(item["question_truncated"])
+        self.assertTrue(item["question"].endswith("[EMAIL]"))
+
+    def test_question_is_scrubbed_then_cut(self):
+        audit.guardrail("question_gate", "pass", "ok", question="Mail jo@example.com or call 410-555-0123")
+        self.assertEqual(self.events()[-1]["question"], "Mail [EMAIL] or call [PHONE]")
+        long = "x" * (audit.GUARDRAIL_QUESTION_MAX - 3) + " jo@example.com tail"
+        audit.guardrail("question_gate", "pass", "ok", question=long)
+        item = self.events()[-1]
+        self.assertEqual(len(item["question"]), audit.GUARDRAIL_QUESTION_MAX)
+        self.assertTrue(item["question_truncated"])
+        self.assertNotIn("@", item["question"])
+        self.assertTrue(item["question"].endswith(" [E"))
+        audit.guardrail("ingest_scan", "block", "pii", target="call 410-555-0123.pdf" + "y" * 400)
+        item = self.events()[-1]
+        self.assertTrue(item["target"].startswith("call [PHONE].pdf"))
+        self.assertEqual(len(item["target"]), audit.GUARDRAIL_TARGET_MAX)
+        self.assertIsNone(item["question"])
+
+    def test_bad_gate_or_decision_raises(self):
+        for gate, decision in (("lookup", "pass"), ("question_gate", "allow"), ("", "block")):
+            with self.subTest(gate=gate, decision=decision), self.assertRaises(ValueError):
+                audit.guardrail(gate, decision, "x")
+        self.assertEqual(self.events(), [])
+
+    def test_free_text_reason_is_unrecognized(self):
+        for reason in ("The model said: patient John has cancer", "", "-lead", "a" * 65, None, 7):
+            with self.subTest(reason=reason):
+                audit.guardrail("output_filter", "block", reason)
+                self.assertEqual(self.events()[-1]["reason"], "unrecognized")
+        audit.guardrail("output_filter", "block", "pii:email")
+        self.assertEqual(self.events()[-1]["reason"], "pii:email")
+
+    def test_anonymous_events_keep_only_the_decision(self):
+        user = SimpleNamespace(username="eng", kind="user", role="engineer", key_id="k1")
+        audit.guardrail("question_gate", "block", "off_topic", question="my SSN is 123-45-6789", collection="Pub",
+                        target="t", request=self.scope(principal=user), anonymous=True)
+        audit.guardrail("retrieval_gate", "pass", "ok", question="hello", collection="Pub", target="t",
+                        request=self.scope("POST", "/anonymous-qa/query"))
+        for item in self.events():
+            with self.subTest(gate=item["gate"]):
+                self.assertTrue(item["anonymous"])
+                self.assertEqual(item["collection"], "Pub")
+                for key in ("actor", "actor_kind", "role", "key_id", "client_ip", "question",
+                            "question_truncated", "target"):
+                    self.assertIsNone(item[key], key)
+        self.assertNotIn("10.0.0.2", "".join(p.read_text() for p in self.audit_dir.glob("guardrail-*")))
+
+    def test_actor_from_the_audited_request_in_progress(self):
+        self.setup_roles()
+
+        async def gate(*_args, **_kwargs):
+            audit.guardrail("question_gate", "block", "off_topic", question="What now?")
+            return False
+
+        with patch("services.weaviate_client.collection_exists", gate):
+            self.client.post("/query", headers={**self.session("user"), "X-Real-IP": "192.168.1.9"},
+                             json={"question": "What now?", "collection": "Docs"})
+        (item,) = self.events()
+        self.assertEqual((item["actor"], item["actor_kind"], item["role"], item["client_ip"], item["question"]),
+                         ("user", "user", "end_user", "192.168.1.9", "What now?"))
+
+    def test_ids_follow_audit_jsonl(self):
+        audit.record("query", result="success")
+        audit.guardrail("input_filter", "pass", "ok")
+        audit.record("query", result="success")
+        ids = [self.records()[0]["id"], self.events()[0]["id"], self.records()[1]["id"]]
+        self.assertEqual(ids, sorted(ids))
+        self.assertEqual(len(set(ids)), 3)
+
+    def test_torn_last_line_starts_a_new_line(self):
+        audit.guardrail("input_filter", "pass", "ok")
+        (path,) = self.audit_dir.glob("guardrail-*.jsonl")
+        with open(path, "a") as handle:
+            handle.write('{"id":"torn')
+        audit.guardrail("input_filter", "block", "x")
+        lines = path.read_text().splitlines()
+        self.assertEqual((len(lines), json.loads(lines[-1])["decision"]), (3, "block"))
+
+    def test_write_failure_is_counted_and_logged_never_raised(self):
+        blocker = self.root / "file"
+        blocker.write_text("not a folder")
+        before = audit.failed_writes()
+        with patch.object(settings, "audit_dir", str(blocker / "audit")), \
+                self.assertLogs("audit", level="ERROR") as logs:
+            self.assertFalse(audit.guardrail("grounding_check", "block", "x", question="secret question"))
+        self.assertEqual(audit.failed_writes(), before + 1)
+        self.assertIn("grounding_check", logs.output[0])
+        self.assertNotIn("secret question", "".join(logs.output))
+
+
+class GuardrailRetentionTests(AuditTestCase):
+    """Day files older than GUARDRAIL_LOG_RETENTION_DAYS are deleted (#1115)."""
+
+    def test_keeps_the_last_n_days_and_records_the_deletion(self):
+        self.audit_dir.mkdir(mode=0o700)
+        days = ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-31", "2027-01-05"]
+        for day in days:
+            (self.audit_dir / f"guardrail-{day}.jsonl").write_text("{}\n")
+        others = ["audit.jsonl", "audit.jsonl.1", "guardrail-2026-02-30.jsonl", "guardrail-2026-11-01.jsonl.bak",
+                  "guardrail-2026-1-01.jsonl", "notes.txt"]
+        for name in others:
+            (self.audit_dir / name).write_text("")
+        with patch.object(settings, "guardrail_log_retention_days", 30):
+            deleted = audit.sweep_guardrail_files(today=date(2026, 12, 31))
+        self.assertEqual(deleted, ["guardrail-2026-11-30.jsonl", "guardrail-2026-12-01.jsonl"])
+        left = sorted(p.name for p in self.audit_dir.iterdir())
+        self.assertEqual(left, sorted([".lock", "guardrail-2026-12-02.jsonl", "guardrail-2026-12-31.jsonl",
+                                       "guardrail-2027-01-05.jsonl", *others]))
+        record = self.last("guardrail.expire")
+        self.assertEqual((record["actor"], record["actor_kind"], record["result"], record["details"]),
+                         ("system", "system", "success", {"files": deleted, "retention_days": 30}))
+        # Nothing more to delete: no second record.
+        with patch.object(settings, "guardrail_log_retention_days", 30):
+            self.assertEqual(audit.sweep_guardrail_files(today=date(2026, 12, 31)), [])
+        self.assertEqual(sum(r["action"] == "guardrail.expire" for r in self.records()), 1)
+
+    def test_one_day_keeps_only_today(self):
+        self.audit_dir.mkdir(mode=0o700)
+        for day in ("2026-12-30", "2026-12-31"):
+            (self.audit_dir / f"guardrail-{day}.jsonl").write_text("")
+        with patch.object(settings, "guardrail_log_retention_days", 1):
+            self.assertEqual(audit.sweep_guardrail_files(today=date(2026, 12, 31)), ["guardrail-2026-12-30.jsonl"])
+
+    def test_missing_folder_deletes_nothing(self):
+        self.assertEqual(audit.sweep_guardrail_files(), [])
+        self.assertFalse(self.audit_dir.exists())
+
+    def test_setting_range(self):
+        self.assertEqual(config.Settings().guardrail_log_retention_days, 30)
+        for value in (0, 3651, -1):
+            with self.subTest(value=value), self.assertRaises(ValidationError) as caught:
+                config.Settings(guardrail_log_retention_days=value)
+            self.assertIn("GUARDRAIL_LOG_RETENTION_DAYS must be 1 to 3650", str(caught.exception))
+        self.assertEqual(config.Settings(guardrail_log_retention_days=3650).guardrail_log_retention_days, 3650)
+
+    def test_compose_and_start_wiring(self):
+        root = Path(API_DIR).parent
+        self.assertIn('GUARDRAIL_LOG_RETENTION_DAYS: "30"', (root / "docker-compose.yml").read_text())
+        main = (root / "api" / "main.py").read_text()
+        self.assertIn('"guardrail_retention_days": settings.guardrail_log_retention_days', main)
+        self.assertIn("asyncio.create_task(audit.guardrail_sweeper())", main)
+        self.assertIn("guardrail_sweeper.cancel()", main)
+
+    def test_the_api_sweeps_at_start(self):
+        # Reviewer (#1115): the real lifespan, in another process, with
+        # GUARDRAIL_LOG_RETENTION_DAYS from the environment: its start record
+        # names the retention, and its sweep deletes an expired day file at once.
+        self.audit_dir.mkdir(mode=0o700)
+        today = datetime.now(timezone.utc).date()
+        old = self.audit_dir / "guardrail-2000-01-01.jsonl"
+        kept = self.audit_dir / f"guardrail-{today.isoformat()}.jsonl"
+        old.write_text("{}\n")
+        kept.write_text("{}\n")
+        script = """
+import asyncio, sys
+from unittest.mock import AsyncMock, patch
+sys.path.insert(0, sys.argv[1])
+from main import app, lifespan
+from services import importer, packager, weaviate_client as wc
+async def run():
+    with patch.object(wc, 'sweep_staging', new=AsyncMock(return_value=[])), \\
+         patch.object(importer, 'sweep_interrupted_imports', return_value=[]), \\
+         patch.object(importer, 'sweep_stale_workdirs', return_value=[]), \\
+         patch.object(packager, 'sweep_build_leftovers', return_value=[]), \\
+         patch.object(wc, 'close_client'):
+        async with lifespan(app):
+            await asyncio.sleep(2)
+asyncio.run(run())
+"""
+        env = {**os.environ, "AUDIT_DIR": str(self.audit_dir), "AUTH_DIR": str(self.root / "auth"),
+               "UPLOAD_DIR": str(self.root / "uploads"), "EXPORTS_DIR": str(self.root / "exports"),
+               "GUARDRAIL_LOG_RETENTION_DAYS": "7"}
+        result = subprocess.run([sys.executable, "-c", script, API_DIR], capture_output=True, text=True,
+                                timeout=120, cwd=API_DIR, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(old.exists())
+        self.assertTrue(kept.exists())
+        self.assertEqual(self.last("system.start")["details"]["guardrail_retention_days"], 7)
+        self.assertEqual(self.last("guardrail.expire")["details"],
+                         {"files": ["guardrail-2000-01-01.jsonl"], "retention_days": 7})
+
+    def test_sweeper_carries_on_after_a_failed_sweep(self):
+        # Reviewer (#1115): a sweep that raises is logged, and the next hour's runs.
+        import asyncio
+        calls, sleeps = [], []
+
+        def sweep():
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError("disk gone")
+            return []
+
+        async def sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) == 2:
+                raise asyncio.CancelledError
+
+        with patch.object(audit, "sweep_guardrail_files", sweep), patch.object(audit.asyncio, "sleep", sleep), \
+                self.assertLogs("audit", level="ERROR") as logs:
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(audit.guardrail_sweeper())
+        self.assertEqual((len(calls), sleeps), (2, [audit.GUARDRAIL_SWEEP_INTERVAL_S] * 2))
+        self.assertIn("retention sweep failed", logs.output[0])
+
+
+class GuardrailCountTests(AuditTestCase):
+    """Blocks per UTC day and gate (#1115), and GET /audit/guardrail-blocks."""
+
+    def write(self, day, *items, extra=b""):
+        self.audit_dir.mkdir(mode=0o700, exist_ok=True)
+        with open(self.audit_dir / f"guardrail-{day}.jsonl", "ab") as handle:
+            for item in items:
+                handle.write((json.dumps(item) + "\n").encode())
+            handle.write(extra)
+
+    def test_counts_per_day_and_gate(self):
+        self.write("2026-12-30", {"gate": "question_gate", "decision": "block"},
+                   {"gate": "question_gate", "decision": "block", "anonymous": True},
+                   {"gate": "output_filter", "decision": "block"}, {"gate": "output_filter", "decision": "pass"},
+                   {"gate": "lookup", "decision": "block"}, [1, 2], extra=b'not json\n{"gate":"inp')
+        counts = audit.guardrail_block_counts(3, today=date(2026, 12, 31))
+        self.assertEqual([c["date"] for c in counts], ["2026-12-29", "2026-12-30", "2026-12-31"])
+        self.assertEqual([c["blocks"] for c in counts], [0, 3, 0])
+        self.assertEqual(counts[1]["by_gate"], {**dict.fromkeys(audit.GATES, 0), "question_gate": 2,
+                                                "output_filter": 1})
+        self.assertEqual(counts[0]["by_gate"], dict.fromkeys(audit.GATES, 0))
+        self.assertEqual(list(counts[0]["by_gate"]), list(audit.GATES))
+
+    def test_written_events_are_counted(self):
+        audit.guardrail("input_filter", "block", "x")
+        audit.guardrail("input_filter", "block", "x", anonymous=True)
+        audit.guardrail("input_filter", "pass", "x")
+        (today,) = audit.guardrail_block_counts(1)
+        self.assertEqual((today["blocks"], today["by_gate"]["input_filter"]), (2, 2))
+
+    def get(self, path, user="eng"):
+        return self.client.get(path, headers=self.session(user))
+
+    def test_route(self):
+        self.make("eng", "engineer")
+        self.make("dev", "developer")
+        audit.guardrail("question_gate", "block", "x")
+        answer = self.get("/audit/guardrail-blocks")
+        self.assertEqual(answer.status_code, 200)
+        self.assertEqual(answer.headers["cache-control"], "no-store")
+        body = answer.json()
+        self.assertEqual((body["days"], body["retention_days"], len(body["counts"])), (30, 30, 30))
+        self.assertEqual((body["counts"][-1]["blocks"], body["counts"][-1]["by_gate"]["question_gate"]), (1, 1))
+        self.assertEqual(len(self.get("/audit/guardrail-blocks?days=1").json()["counts"]), 1)
+        self.assertEqual(len(self.get("/audit/guardrail-blocks?days=90").json()["counts"]), 90)
+        for query in ("days=0", "days=91", "days=x", "days=%C2%B2", "days=%D9%A3", "days=-1"):
+            with self.subTest(query=query):
+                answer = self.get("/audit/guardrail-blocks?" + query)
+                self.assertEqual((answer.status_code, answer.json()["error"]["code"]), (422, "INVALID_PARAMETER"))
+        record = self.last("audit.blocks")
+        self.assertEqual((record["actor"], record["details"]), ("eng", {"days": "-1", "code": "INVALID_PARAMETER"}))
+        self.assertEqual(self.get("/audit/guardrail-blocks", "dev").status_code, 403)
+        # The blocks route never lists events: GET /audit shows only audit records.
+        self.assertNotIn("question_gate", self.get("/audit").text)
+
+
 class VocabularyTests(unittest.TestCase):
     def test_every_audited_route_is_in_the_telemetry_route_vocabulary(self):
         # #577 item 2: a missing route is labelled "unmatched" in spans and metrics.
@@ -1208,7 +1540,7 @@ class ImplementationCopyTests(unittest.TestCase):
         root = Path(API_DIR).parent
         document = (root / "IMPLEMENTATION.md").read_text()
         for name in ("api/services/audit.py", "api/routers/audit.py", "ui/src/pages/AuditPage.tsx",
-                     "scripts/verify/19_audit.sh", "scripts/verify/audit_stack.py"):
+                     "scripts/verify/19_audit.sh", "scripts/verify/audit_stack.py", "api/services/pii_patterns.py"):
             with self.subTest(name=name):
                 header = "### " + name + "\n\n```"
                 start = document.index("\n", document.index(header) + len(header)) + 1

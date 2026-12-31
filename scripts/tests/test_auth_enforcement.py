@@ -62,6 +62,8 @@ PROTECTED = (
     ("POST", "/auth/users/nobody/reset-mfa"),
     # The anonymous Q&A setting (#1109); its question route is public.
     ("GET", "/anonymous-qa/settings"), ("PUT", "/anonymous-qa/settings"),
+    # The guardrail block counts (#1115).
+    ("GET", "/audit/guardrail-blocks"),
 )
 
 

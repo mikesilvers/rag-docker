@@ -271,6 +271,12 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
 - **Reading it:** `GET /api/audit` (paged, filters by time, actor, action, collection and result) and
   `GET /api/audit.csv` (CSV with formula cells escaped), AI Engineers in a browser session only;
   the Audit page. Where: `api/routers/audit.py`, `ui/src/pages/AuditPage.tsx`.
+- **Guardrail events (#1115):** each answer-guardrail pass or block in a UTC day file
+  (`guardrail-YYYY-MM-DD.jsonl`), the question PII-scrubbed (email, phone, address, ID numbers) and
+  cut to 2,000 characters; anonymous questions keep no actor, address or question. Kept
+  `GUARDRAIL_LOG_RETENTION_DAYS` (default 30); `GET /api/audit/guardrail-blocks` counts blocks per
+  day and gate for AI Engineers' browser sessions. Where: `api/services/audit.py`,
+  `api/services/pii_patterns.py`, `api/routers/audit.py`.
 
 ## Encryption
 

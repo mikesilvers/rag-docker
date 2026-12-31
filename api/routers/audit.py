@@ -1,8 +1,9 @@
 """The audit log's API (#29): AI Engineers, browser sessions only (auth/policy.py
-puts both routes in HUMAN_ONLY, so every API key gets 403 KEY_NOT_ALLOWED).
+puts every route in HUMAN_ONLY, so every API key gets 403 KEY_NOT_ALLOWED).
 
-    GET /audit       a page of records, newest first, with a cursor
-    GET /audit.csv   every matching record as CSV
+    GET /audit                    a page of records, newest first, with a cursor
+    GET /audit.csv                every matching record as CSV
+    GET /audit/guardrail-blocks   guardrail blocks per UTC day and gate (#1115)
 
 Both take the filters from, to (ISO 8601; without an offset, UTC; from
 inclusive, to exclusive), actor, action, collection and result (exact matches);
@@ -10,7 +11,8 @@ inclusive, to exclusive), actor, action, collection and result (exact matches);
 older than it). Parameters are read from the query string by name, since
 `from` can't be a Python parameter. Each route is itself recorded (audit.view,
 audit.download) once it has answered, so a page or a file never holds its own
-record. SPECIFICATIONS.md §3.1.9.
+record. /audit/guardrail-blocks takes days (1-90, default 30) and is recorded
+as audit.blocks. SPECIFICATIONS.md §3.1.9.
 """
 from __future__ import annotations
 
@@ -22,6 +24,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import iterate_in_threadpool
 
+from config import settings
 from services import audit
 from utils import api_error
 
@@ -88,3 +91,19 @@ async def audit_csv(request: Request):
     name = time.strftime("audit-%Y%m%dT%H%M%SZ.csv", time.gmtime())
     return StreamingResponse(iterate_in_threadpool(audit.csv_lines(filters)), media_type="text/csv; charset=utf-8",
                              headers={**_NO_STORE, "Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@router.get("/audit/guardrail-blocks")
+async def guardrail_blocks(request: Request):
+    """Guardrail blocks per UTC day and gate for the last `days` days (#1115),
+    oldest first, from the guardrail day files still kept."""
+    given = _read(request, ("days",))
+    days = 30
+    if given["days"] is not None:
+        # ASCII digits only, as limit above.
+        if not re.fullmatch(r"[0-9]+", given["days"]) or not 1 <= int(given["days"]) <= 90:
+            return api_error(422, "INVALID_PARAMETER", "days must be a whole number from 1 to 90.")
+        days = int(given["days"])
+    counts = await asyncio.to_thread(audit.guardrail_block_counts, days)
+    return JSONResponse({"days": days, "retention_days": settings.guardrail_log_retention_days, "counts": counts},
+                        headers=_NO_STORE)
