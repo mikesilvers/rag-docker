@@ -1248,6 +1248,19 @@ class GuardrailEventTests(AuditTestCase):
         self.assertEqual(sorted(p.name for p in self.audit_dir.glob("guardrail-*")),
                          ["guardrail-2026-12-31.jsonl", "guardrail-2027-01-01.jsonl"])
 
+    def test_question_at_the_limit_is_not_cut(self):
+        # Reviewer (#1115): the boundary of GUARDRAIL_QUESTION_MAX, and the
+        # scrubbed length (not the original) is what is cut.
+        audit.guardrail("question_gate", "pass", "ok", question="q" * audit.GUARDRAIL_QUESTION_MAX)
+        item = self.events()[-1]
+        self.assertEqual((len(item["question"]), item["question_truncated"]), (audit.GUARDRAIL_QUESTION_MAX, False))
+        email = "jo@example.com"
+        audit.guardrail("question_gate", "pass", "ok",
+                        question="q" * (audit.GUARDRAIL_QUESTION_MAX - len(" [EMAIL]")) + " " + email)
+        item = self.events()[-1]
+        self.assertFalse(item["question_truncated"])
+        self.assertTrue(item["question"].endswith("[EMAIL]"))
+
     def test_question_is_scrubbed_then_cut(self):
         audit.guardrail("question_gate", "pass", "ok", question="Mail jo@example.com or call 410-555-0123")
         self.assertEqual(self.events()[-1]["question"], "Mail [EMAIL] or call [PHONE]")
@@ -1388,6 +1401,67 @@ class GuardrailRetentionTests(AuditTestCase):
         self.assertIn('"guardrail_retention_days": settings.guardrail_log_retention_days', main)
         self.assertIn("asyncio.create_task(audit.guardrail_sweeper())", main)
         self.assertIn("guardrail_sweeper.cancel()", main)
+
+    def test_the_api_sweeps_at_start(self):
+        # Reviewer (#1115): the real lifespan, in another process, with
+        # GUARDRAIL_LOG_RETENTION_DAYS from the environment: its start record
+        # names the retention, and its sweep deletes an expired day file at once.
+        self.audit_dir.mkdir(mode=0o700)
+        today = datetime.now(timezone.utc).date()
+        old = self.audit_dir / "guardrail-2000-01-01.jsonl"
+        kept = self.audit_dir / f"guardrail-{today.isoformat()}.jsonl"
+        old.write_text("{}\n")
+        kept.write_text("{}\n")
+        script = """
+import asyncio, sys
+from unittest.mock import AsyncMock, patch
+sys.path.insert(0, sys.argv[1])
+from main import app, lifespan
+from services import importer, packager, weaviate_client as wc
+async def run():
+    with patch.object(wc, 'sweep_staging', new=AsyncMock(return_value=[])), \\
+         patch.object(importer, 'sweep_interrupted_imports', return_value=[]), \\
+         patch.object(importer, 'sweep_stale_workdirs', return_value=[]), \\
+         patch.object(packager, 'sweep_build_leftovers', return_value=[]), \\
+         patch.object(wc, 'close_client'):
+        async with lifespan(app):
+            await asyncio.sleep(2)
+asyncio.run(run())
+"""
+        env = {**os.environ, "AUDIT_DIR": str(self.audit_dir), "AUTH_DIR": str(self.root / "auth"),
+               "UPLOAD_DIR": str(self.root / "uploads"), "EXPORTS_DIR": str(self.root / "exports"),
+               "GUARDRAIL_LOG_RETENTION_DAYS": "7"}
+        result = subprocess.run([sys.executable, "-c", script, API_DIR], capture_output=True, text=True,
+                                timeout=120, cwd=API_DIR, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(old.exists())
+        self.assertTrue(kept.exists())
+        self.assertEqual(self.last("system.start")["details"]["guardrail_retention_days"], 7)
+        self.assertEqual(self.last("guardrail.expire")["details"],
+                         {"files": ["guardrail-2000-01-01.jsonl"], "retention_days": 7})
+
+    def test_sweeper_carries_on_after_a_failed_sweep(self):
+        # Reviewer (#1115): a sweep that raises is logged, and the next hour's runs.
+        import asyncio
+        calls, sleeps = [], []
+
+        def sweep():
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError("disk gone")
+            return []
+
+        async def sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) == 2:
+                raise asyncio.CancelledError
+
+        with patch.object(audit, "sweep_guardrail_files", sweep), patch.object(audit.asyncio, "sleep", sleep), \
+                self.assertLogs("audit", level="ERROR") as logs:
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(audit.guardrail_sweeper())
+        self.assertEqual((len(calls), sleeps), (2, [audit.GUARDRAIL_SWEEP_INTERVAL_S] * 2))
+        self.assertIn("retention sweep failed", logs.output[0])
 
 
 class GuardrailCountTests(AuditTestCase):

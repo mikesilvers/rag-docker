@@ -791,6 +791,8 @@ class TelemetryTests(unittest.TestCase):
                                     ollama_startup=SimpleNamespace(log_missing_models=lambda:asyncio.sleep(3600)),
                                     audit=SimpleNamespace(record=lambda *args,**kwargs:order.append('audit'),
                                                           login_flusher=lambda:asyncio.sleep(3600),
+                                                          # The guardrail retention sweep (#1115), cancelled at shutdown.
+                                                          guardrail_sweeper=lambda:asyncio.sleep(3600),
                                                           flush_logins=lambda:order.append('flush')))
             modules={'services':service,'services.telemetry':SimpleNamespace(bootstrap=lambda:(order.append('bootstrap') or runtime))}
             async def exercise():

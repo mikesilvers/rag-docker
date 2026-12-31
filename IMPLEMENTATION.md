@@ -40873,6 +40873,9 @@ def check_start_record(operator_ok):
         expect(item, "no system.start record")
         expect(item[0]["details"].get("question_text_logged") is False and item[0]["actor"] == "system",
                "the start record is {}".format(item[0]))
+        # The guardrail day files' retention (#1115), as docker-compose.yml sets it.
+        expect(item[0]["details"].get("guardrail_retention_days") == 30,
+               "the start record names no 30-day guardrail retention: {}".format(item[0]))
     finally:
         request("POST", "/auth/logout", token=admin)
 
@@ -79095,6 +79098,8 @@ class TelemetryTests(unittest.TestCase):
                                     ollama_startup=SimpleNamespace(log_missing_models=lambda:asyncio.sleep(3600)),
                                     audit=SimpleNamespace(record=lambda *args,**kwargs:order.append('audit'),
                                                           login_flusher=lambda:asyncio.sleep(3600),
+                                                          # The guardrail retention sweep (#1115), cancelled at shutdown.
+                                                          guardrail_sweeper=lambda:asyncio.sleep(3600),
                                                           flush_logins=lambda:order.append('flush')))
             modules={'services':service,'services.telemetry':SimpleNamespace(bootstrap=lambda:(order.append('bootstrap') or runtime))}
             async def exercise():
