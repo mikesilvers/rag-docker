@@ -17828,11 +17828,15 @@ def _run(job_id: str, collection: str, include_models: bool,
     def progress(written: int) -> None:
         job["chunks_written"] = written
 
+    # The terminal fields, written by the `finally` once the registration and
+    # the collection's slot are free (#1162).
+    outcome: dict = {}
+
     def finish(**fields) -> None:
         # The registration ends before the status turns terminal, so a client
         # that sees the export finish can delete the collection at once (#40).
         collection_writes.end_job("export", job_id)
-        job.update(fields)
+        outcome.update(fields)
 
     try:
         # The whole build holds the collection's writer guard (#509), so a
@@ -17906,6 +17910,10 @@ def _run(job_id: str, collection: str, include_models: bool,
             # Only clear the slot if it is still ours.
             if _active.get(collection) == job_id:
                 del _active[collection]
+        # Last, in one write: a client that sees the export end can start the
+        # next export of the collection at once, or delete it (#1162).
+        if outcome:
+            job.update(outcome)
 
 
 def _worker(job_id: str, collection: str, include_models: bool,
@@ -21092,11 +21100,15 @@ def _run(job_id: str, collection: str, operation: str, params: dict, *, source_c
     def progress(n: int) -> None:
         job["chunks_written"] = n
 
+    # The terminal fields, written by the `finally` once the temporary files are
+    # closed and the registration and the collection's slot are free (#1162).
+    outcome: dict = {}
+
     def finish(**fields) -> None:
         # The registration ends before the status turns terminal, so a client
         # that sees the job finish can delete the collection at once (#40).
         collection_writes.end_job("tune", job_id)
-        job.update(fields)
+        outcome.update(fields)
 
     records = None
     properties = None
@@ -21214,6 +21226,10 @@ def _run(job_id: str, collection: str, operation: str, params: dict, *, source_c
         collection_writes.end_job("tune", job_id)
         with _lock:
             _active.discard(collection)
+        # Last, in one write: a client that sees the job end can start the next
+        # tune of the collection at once, or delete it (#1162).
+        if outcome:
+            job.update(outcome)
 
 
 async def start_tune_job(collection: str, operation: str, params: dict) -> str:

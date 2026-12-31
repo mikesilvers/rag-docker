@@ -73,11 +73,15 @@ def _run(job_id: str, collection: str, include_models: bool,
     def progress(written: int) -> None:
         job["chunks_written"] = written
 
+    # The terminal fields, written by the `finally` once the registration and
+    # the collection's slot are free (#1162).
+    outcome: dict = {}
+
     def finish(**fields) -> None:
         # The registration ends before the status turns terminal, so a client
         # that sees the export finish can delete the collection at once (#40).
         collection_writes.end_job("export", job_id)
-        job.update(fields)
+        outcome.update(fields)
 
     try:
         # The whole build holds the collection's writer guard (#509), so a
@@ -151,6 +155,10 @@ def _run(job_id: str, collection: str, include_models: bool,
             # Only clear the slot if it is still ours.
             if _active.get(collection) == job_id:
                 del _active[collection]
+        # Last, in one write: a client that sees the export end can start the
+        # next export of the collection at once, or delete it (#1162).
+        if outcome:
+            job.update(outcome)
 
 
 def _worker(job_id: str, collection: str, include_models: bool,

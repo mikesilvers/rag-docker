@@ -2942,7 +2942,9 @@ attached to telemetry or returned (the key file and its download excepted); the 
   *different* collections run concurrently. A request that arrives while that
   export is still storing its first record waits for it, at most 30 s, so the
   named `job_id` can always be read; if that start is cancelled instead, or its
-  record write fails, the request starts its own export (#326, #347).
+  record write fails, the request starts its own export (#326, #347). Once
+  `GET /export/job/{id}` reports a terminal status, that export's slot is free:
+  a new export of the collection is accepted (#1162).
 - **409 `EXPORT_STARTING`** if that export is still storing its first record
   after the 30 s wait. `detail` is null: no `job_id`, since that job can't be
   read yet. Retry shortly (#338).
@@ -3185,7 +3187,10 @@ Chunking fields (`chunking_strategy`, `chunk_size`, `chunk_overlap`,
 ingest default.
 
 - **404 `COLLECTION_NOT_FOUND`** for an unknown collection.
-- **409 `TUNE_IN_PROGRESS`** if the collection is already being tuned.
+- **409 `TUNE_IN_PROGRESS`** if the collection is already being tuned. Once
+  `GET /tune/job/{id}` reports a terminal status, that job's slot is free: a new
+  tune of the collection is accepted, and may read `queued` for a moment while
+  the ending job releases the collection's writer guard (#1162).
 - **409 `COLLECTION_DELETING`** while a delete of the collection is in progress
   (§3.1.2; #302). No job is created.
 - **409 `SOURCES_REQUIRED`** from `/tune/rechunk`, and from `/tune/reembed` with
@@ -5308,6 +5313,8 @@ now lives once, in `api/services/ingest_config.py`.
       *`test_batch_recovery.py`: `test_import_cancelled_before_the_target_claim_fails_and_claims_nothing`, `test_import_cancelled_while_building_a_new_target_removes_it`, `test_import_cancelled_with_a_failed_cleanup_keeps_the_marker_for_startup` and `test_import_cancelled_after_the_replace_reports_the_retained_copy`; `test_import_guard.py`: `test_an_import_cancelled_before_its_worker_runs_is_settled`, `test_an_import_whose_task_fails_before_its_worker_runs_is_settled` and `test_an_import_whose_worker_started_is_not_settled_by_its_task`.*
 - [x] An import job reads `running` until its cleanup is done and its package, its target and its registration are free, then gets its whole outcome in one write, whether it completed, was refused, failed or was cancelled: once `GET /import/job/{id}` reports a terminal status, that job can't refuse a new import of the same package or target, and its cleanup can't race one. A cleanup step that raises still frees the claims and ends the job (#1161).
       *`test_import_guard.py`: `test_a_completed_import_ends_after_its_cleanup`, `test_a_completed_import_frees_its_claims_before_its_status`, the same two for a refused, a failed and a cancelled import, and `test_a_failing_cleanup_still_frees_the_claims_and_ends_the_job`.*
+- [x] An export or tune job reads `running` until its registration and its collection's slot are free (a tune's temporary files closed first), then gets its whole outcome in one write, whether it completed, was refused, failed or was cancelled: once `GET /export/job/{id}` or `GET /tune/job/{id}` reports a terminal status, that job can't refuse a new export or tune of the collection, or its delete (#1162).
+      *`test_delete_busy.py` `EndingOrderTests`: `test_a_completed_export_frees_its_slot_before_its_status`, the same for a refused, a failed and a cancelled export, `test_a_completed_tune_frees_its_slot_before_its_status`, the same for a refused, a failed and a cancelled tune and `test_a_tune_with_invalid_answer_settings_frees_its_slot_before_its_status`, `test_a_new_export_is_accepted_once_one_reads_terminal` and `test_a_new_tune_is_accepted_once_one_reads_terminal`.*
 - [x] A tuning rebuild's recovery copy keeps links inside the sources folder as links and never stores an outside file's bytes; a linked retained-sources folder, config or gold-standard session, dangling or not, is refused before cutover, naming its path relative to its volume, and the original is kept (#881, #886).
       *`test_batch_recovery.py`: `test_failed_cutover_copies_source_links_as_links_never_their_bytes`, `test_linked_sources_folder_is_refused_before_cutover`, `test_success_discards_copied_source_links_without_touching_targets`, `test_linked_config_sidecar_is_refused_before_cutover`, `test_dangling_source_link_is_copied_as_a_link` and `test_dangling_session_link_is_refused_naming_its_path`.*
 - [x] Export includes only approved/edited pairs; excluded count matches rejected + pending.

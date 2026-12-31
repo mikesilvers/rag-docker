@@ -616,7 +616,8 @@ completion, the written filename.
   cancelled instead, or its record write fails, the request starts its own
   export (#326, #347). If it is still storing that record after 30 s, the
   request fails with `EXPORT_STARTING`, with no `job_id`, and can be retried
-  shortly (#338).
+  shortly (#338). Once `GET /export/job/{id}` reports a terminal status, that
+  export's slot is free, so a new export of the collection is accepted (#1162).
 - The package is written to `/app/exports` (host `./exports`), never streamed.
 - Chunks are read with `include_vector=True`, paged, so memory does not scale
   with collection size.

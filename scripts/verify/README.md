@@ -930,7 +930,8 @@ shown) with no estimate.
 `scripts/tests/test_delete_busy.py` (#40) checks that `DELETE /collections/{name}` answers
 `409 COLLECTION_BUSY`, naming the job, while an ingest, export, import, tune or gold-standard
 generation job is active, and that each kind's registration ends before its status turns
-terminal. The request orderings are arranged with events: a job registered before the
+terminal. For an export or a tune, the collection's slot is free by then too, so a new job
+of the collection is accepted as soon as the first reads a terminal status (#1162). The request orderings are arranged with events: a job registered before the
 delete, one registered while the delete waits for the writer guard (refused within a
 second, not after the job), one registered once it holds the guard, and a job admitted
 after a completed delete, which fails with "collection '<name>' was deleted while this job

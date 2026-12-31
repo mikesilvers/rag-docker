@@ -747,11 +747,15 @@ def _run(job_id: str, collection: str, operation: str, params: dict, *, source_c
     def progress(n: int) -> None:
         job["chunks_written"] = n
 
+    # The terminal fields, written by the `finally` once the temporary files are
+    # closed and the registration and the collection's slot are free (#1162).
+    outcome: dict = {}
+
     def finish(**fields) -> None:
         # The registration ends before the status turns terminal, so a client
         # that sees the job finish can delete the collection at once (#40).
         collection_writes.end_job("tune", job_id)
-        job.update(fields)
+        outcome.update(fields)
 
     records = None
     properties = None
@@ -869,6 +873,10 @@ def _run(job_id: str, collection: str, operation: str, params: dict, *, source_c
         collection_writes.end_job("tune", job_id)
         with _lock:
             _active.discard(collection)
+        # Last, in one write: a client that sees the job end can start the next
+        # tune of the collection at once, or delete it (#1162).
+        if outcome:
+            job.update(outcome)
 
 
 async def start_tune_job(collection: str, operation: str, params: dict) -> str:

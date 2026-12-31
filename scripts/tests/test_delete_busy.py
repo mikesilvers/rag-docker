@@ -437,6 +437,141 @@ class KindRegistrationTests(BusyTestCase):
         self.assertEqual(writes.active_jobs("OwnedBusy"), [])
 
 
+class EndingOrderTests(BusyTestCase):
+    """An export or tune frees its slot and its registration before its status
+    turns terminal, so a client that sees it end can start the next one (#1162)."""
+
+    EXPORT_RESULT = {"filename": "x", "size_bytes": 1, "chunk_count": 1, "source_document_count": 0,
+                     "fidelity": "chunks-only", "models_bundled": False, "retrieve_script": None,
+                     "warnings": []}
+
+    def watched(self, module, job_id, held):
+        """Swap the job's record for one that notes, at each terminal status
+        written, whether the slot and the registration are still held. Done
+        before the loop runs the job's task, so the worker opens this one."""
+        seen = []
+
+        class Record(dict):
+            def update(self, *args, **kwargs):
+                self.note(dict(*args, **kwargs).get("status"))
+                dict.update(self, *args, **kwargs)
+
+            def __setitem__(self, field, value):
+                self.note(value if field == "status" else None)
+                dict.__setitem__(self, field, value)
+
+            def note(self, status):
+                if status in ("completed", "failed"):
+                    seen.append((status, held(), writes.active_jobs("OwnedBusy")))
+
+        module._jobs[job_id] = Record(module._jobs[job_id])
+        return seen
+
+    @staticmethod
+    def terminal(read):
+        wait_until(lambda: read()["status"] in ("completed", "failed"), timeout=5)
+        return read()
+
+    def export_ending(self, name):
+        """The build's side effect for an export that ends as `name` says, and
+        the (status, error_code) it must end with."""
+        return {
+            "completed": (lambda collection, **_: self.EXPORT_RESULT, ("completed", None)),
+            "refused": (exporter.packager.PackageError("EXPORT_REFUSED_TEST", "refused"),
+                        ("failed", "EXPORT_REFUSED_TEST")),
+            "failed": (RuntimeError("build failed"), ("failed", None)),
+            "cancelled": (asyncio.CancelledError(), ("failed", None)),
+        }[name]
+
+    def check_export_ending(self, name):
+        effect, end = self.export_ending(name)
+
+        async def run():
+            job_id = await exporter.start_export_job("OwnedBusy")
+            seen = self.watched(exporter, job_id, lambda: "OwnedBusy" in exporter._active)
+            job = await asyncio.to_thread(self.terminal, lambda: exporter.get_job(job_id))
+            return seen, job
+        with patch.object(exporter.packager, "build", side_effect=effect):
+            seen, job = asyncio.run(run())
+        self.assertEqual(seen, [(end[0], False, [])])
+        self.assertEqual((job["status"], job["error_code"]), end, job)
+
+    def test_a_completed_export_frees_its_slot_before_its_status(self):
+        self.check_export_ending("completed")
+
+    def test_a_refused_export_frees_its_slot_before_its_status(self):
+        self.check_export_ending("refused")
+
+    def test_a_failed_export_frees_its_slot_before_its_status(self):
+        self.check_export_ending("failed")
+
+    def test_a_cancelled_export_frees_its_slot_before_its_status(self):
+        self.check_export_ending("cancelled")
+
+    def tune_ending(self, name):
+        """The rebuild's side effect for a tune that ends as `name` says, and the
+        (status, error_code) it must end with."""
+        return {
+            "completed": (lambda *args, **kwargs: 1, ("completed", None)),
+            "refused": (tuning.PackageError("TUNE_REFUSED_TEST", "refused"), ("failed", "TUNE_REFUSED_TEST")),
+            "invalid answer settings": (tuning.answer_config.InvalidAnswerSettings("OwnedBusy", "rules"),
+                                        ("failed", "TUNE_FAILED")),
+            "failed": (RuntimeError("rebuild failed"), ("failed", "TUNE_FAILED")),
+            "cancelled": (asyncio.CancelledError(), ("failed", "TUNE_FAILED")),
+        }[name]
+
+    def check_tune_ending(self, name):
+        effect, end = self.tune_ending(name)
+        canonical = writes.canonical("OwnedBusy")
+
+        async def run():
+            job_id = await tuning.start_tune_job("OwnedBusy", "reembed", {"chunking": None})
+            seen = self.watched(tuning, job_id, lambda: canonical in tuning._active)
+            job = await asyncio.to_thread(self.terminal, lambda: tuning.get_job(job_id))
+            return seen, job
+        with patch.object(tuning, "_existing_chunks", return_value=[{"content": "Owned"}]), \
+             patch.object(tuning, "_rebuild", side_effect=effect):
+            seen, job = asyncio.run(run())
+        self.assertEqual(seen, [(end[0], False, [])])
+        self.assertEqual((job["status"], job["error_code"]), end, job)
+
+    def test_a_completed_tune_frees_its_slot_before_its_status(self):
+        self.check_tune_ending("completed")
+
+    def test_a_refused_tune_frees_its_slot_before_its_status(self):
+        self.check_tune_ending("refused")
+
+    def test_a_tune_with_invalid_answer_settings_frees_its_slot_before_its_status(self):
+        self.check_tune_ending("invalid answer settings")
+
+    def test_a_failed_tune_frees_its_slot_before_its_status(self):
+        self.check_tune_ending("failed")
+
+    def test_a_cancelled_tune_frees_its_slot_before_its_status(self):
+        self.check_tune_ending("cancelled")
+
+    def test_a_new_export_is_accepted_once_one_reads_terminal(self):
+        async def run():
+            first = await exporter.start_export_job("OwnedBusy")
+            await asyncio.to_thread(self.terminal, lambda: exporter.get_job(first))
+            second = await exporter.start_export_job("OwnedBusy")     # not ExportInProgressError
+            return await asyncio.to_thread(self.terminal, lambda: exporter.get_job(second))
+        with patch.object(exporter.packager, "build", side_effect=lambda collection, **_: self.EXPORT_RESULT):
+            job = asyncio.run(run())
+        self.assertEqual(job["status"], "completed", job)
+
+    def test_a_new_tune_is_accepted_once_one_reads_terminal(self):
+        async def run():
+            first = await tuning.start_tune_job("OwnedBusy", "reembed", {"chunking": None})
+            await asyncio.to_thread(self.terminal, lambda: tuning.get_job(first))
+            second = await tuning.start_tune_job("OwnedBusy", "reembed", {"chunking": None})  # not TuneInProgressError
+            return await asyncio.to_thread(self.terminal, lambda: tuning.get_job(second))
+        with patch.object(tuning, "_existing_chunks", return_value=[{"content": "Owned"}]), \
+             patch.object(tuning, "_rebuild", return_value=1):
+            job = asyncio.run(run())
+        self.assertEqual(job["status"], "completed", job)
+
+
 class InternalDeletionTests(BusyTestCase):
     def test_import_replace_deletes_its_own_target_through_the_real_path(self):
         # Through importer._run (#302): _run registers the job, then replace
