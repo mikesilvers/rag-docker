@@ -1398,7 +1398,18 @@ replaces a changed file instead of rewriting it, so a running proxy keeps readin
 docker compose down -v
 ```
 
-This removes Docker's volumes only. Two things stay on disk and must be removed by hand: the `exports/` folder in the checkout (export packages, which can hold original documents) and the backups (by default in `~/rag-docker-backups`, or the folder you gave `scripts/backup.sh` with `--dir`).
+This removes the containers and the volumes declared by the Compose files the command loads. Other places can still hold documents, secrets or keys. Remove by hand what you don't need:
+
+- **The `lan_certs` volume** (LAN mode's certificate and key). Only `docker-compose.lan.yml` declares it, so the command above leaves it unless your `COMPOSE_FILE` lists that file. If you have ever used [LAN mode](#sharing-with-your-office), run `docker compose -f docker-compose.yml -f docker-compose.lan.yml down -v` instead. If you have a `docker-compose.override.yml`, add `-f docker-compose.override.yml` between the two.
+- `exports/` in this folder: export packages, which can hold original documents, and their key files.
+- `references/` and `ingest-inbox/`: the texts and documents you put there.
+- `backups/` in this folder, if you [upgraded from 1.1.0](#upgrading-from-110-to-120): not encrypted, with documents, password hashes and sessions.
+- The backups from `scripts/backup.sh` (in `~/rag-docker-backups`, or the folder you gave with `--dir`), and their `.key` files wherever you moved them.
+- `.env` and `docker-compose.override.yml`, which can hold secrets.
+- `proxy/certs/`: your own certificate and its unencrypted key.
+- Key files you keep elsewhere for an overlay, such as the Anthropic API key file or a telemetry headers file.
+- `~/.rag-session` ([the cookie jar](#calling-the-api-from-the-command-line)) and the service keys your programs hold. They stop working now, but can work again if you restore the accounts from a backup.
+- Copies outside this folder: packages and keys you downloaded or copied, and other copies of the `rag-docker` folder (an old one you renamed, or a second install, which also has its own volumes).
 
 ### Local settings
 
