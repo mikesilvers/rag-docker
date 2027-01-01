@@ -178,16 +178,6 @@ async def ask(body: AnonymousQuestion, request: Request):
     if len(question) > limit:
         return api_error(422, "QUESTION_TOO_LONG", f"The question is longer than {limit} characters.",
                          detail={"max_chars": limit})
-    # The input filter (#1110); its events keep only the gate, decision, reason and collection.
-    cleaned = input_filter.clean(question)
-    if cleaned.refused:
-        input_filter.block(cleaned.refused, anonymous=True, collection=name)
-        return input_filter.refusal_response(cleaned.refused)
-    input_filter.events(cleaned, anonymous=True, collection=name)
-    question = cleaned.text.strip()
-    if not question:
-        return api_error(422, "QUESTION_EMPTY", "The question is empty.")
-
     # The proxy sets X-Real-IP to the client's address; X-Forwarded-For is never read.
     address = request.headers.get("x-real-ip") or (request.client.host if request.client else None) or "unknown"
     try:
@@ -202,6 +192,18 @@ async def ask(body: AnonymousQuestion, request: Request):
         return response
 
     try:
+        # The input filter (#1110), after the limiter, so a question it refuses
+        # is counted and no event is written past the limits; its events keep
+        # only the gate, decision, reason and collection.
+        cleaned = input_filter.clean(question)
+        if cleaned.refused:
+            input_filter.block(cleaned.refused, anonymous=True, collection=name)
+            return input_filter.refusal_response(cleaned.refused)
+        input_filter.events(cleaned, anonymous=True, collection=name)
+        question = cleaned.text.strip()
+        if not question:
+            input_filter.block("empty", anonymous=True, collection=name)
+            return api_error(422, "QUESTION_EMPTY", "The question is empty.")
         try:
             exists = await wc.collection_exists(name)
         except Exception:                               # noqa: BLE001

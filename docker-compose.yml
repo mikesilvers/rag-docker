@@ -182,6 +182,9 @@ services:
       # Guardrail decisions (#1115) go to day files beside audit.jsonl, each kept
       # GUARDRAIL_LOG_RETENTION_DAYS UTC days (1-3650), then deleted.
       GUARDRAIL_LOG_RETENTION_DAYS: "30"
+      # Each guardrail day file grows to at most GUARDRAIL_LOG_MAX_BYTES_PER_DAY
+      # (65536-10737418240, #1110); past it, that day's events are counted, not written.
+      GUARDRAIL_LOG_MAX_BYTES_PER_DAY: "52428800"
       # The input filter (#1110) on POST /query: QUERY_MAX_QUESTION_CHARS (0-100000)
       # characters in a question, and questions per signed-in user and per client
       # address in any 60 seconds (0-100000, in memory); 0 turns each off.

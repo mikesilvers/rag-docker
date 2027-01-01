@@ -55,7 +55,10 @@ file, `guardrail-YYYY-MM-DD.jsonl` (the UTC date of its time) in the same
 folder, under the same locks and with ids from the same sequence as
 `audit.jsonl`. The question it carries is PII-scrubbed (`pii_patterns.scrub`)
 and cut to GUARDRAIL_QUESTION_MAX; an event of the anonymous Q&A route keeps
-only its gate, decision, reason and collection (#1109). Day files are deleted
+only its gate, decision, reason and collection (#1109). A day file grows to
+at most GUARDRAIL_LOG_MAX_BYTES_PER_DAY (#1110): past it, events are counted in
+memory but not written, with one WARNING a day, and `guardrail_block_counts`
+still counts their blocks. Day files are deleted
 once older than GUARDRAIL_LOG_RETENTION_DAYS (`sweep_guardrail_files`, every
 hour), which writes one `guardrail.expire` record; `audit.jsonl` keeps no time
 limit. `GET /audit` never lists them; `guardrail_block_counts` counts blocks
@@ -181,6 +184,10 @@ _current: contextvars.ContextVar[dict | None] = contextvars.ContextVar("audit_re
 _lock = threading.Lock()
 _last_ns = 0
 _failed = 0
+# Guardrail events not written past GUARDRAIL_LOG_MAX_BYTES_PER_DAY (#1110):
+# (day, gate, decision) -> count, and the days whose WARNING was logged. Under _lock.
+_dropped: dict[tuple[str, str, str], int] = {}
+_dropped_warned: set[str] = set()
 # A record line starts with its id: `id` is the first key.
 _LINE_ID = re.compile(rb'\{"id":"(\d{19})-')
 
@@ -332,10 +339,12 @@ def _rotate(folder: Path) -> None:
     os.replace(folder / FILE, folder / f"{FILE}.1")
 
 
-def _write_line(keys: tuple, fields: dict, file_name, rotate: bool) -> None:
+def _write_line(keys: tuple, fields: dict, file_name, rotate: bool, max_bytes: int | None = None) -> str | None:
     """Append one record of `keys` (in that order) under the locks, its id and
     time assigned there. `file_name(time)` names the file; `rotate` applies
-    audit.jsonl's size rotation to it."""
+    audit.jsonl's size rotation to it. With `max_bytes`, a line that would take
+    the file past it isn't written, and the file's name is returned; otherwise
+    None."""
     folder = Path(settings.audit_dir)
     with _lock:
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -351,12 +360,15 @@ def _write_line(keys: tuple, fields: dict, file_name, rotate: bool) -> None:
                 end = os.fstat(fd).st_size
                 if end and os.pread(fd, 1, end - 1) != b"\n":
                     line = b"\n" + line              # after a torn last line, start a new one
+                if max_bytes is not None and end + len(line) > max_bytes:
+                    return file_name(stamp)
                 os.write(fd, line)
                 size = os.fstat(fd).st_size
             finally:
                 os.close(fd)
             if rotate and size >= settings.audit_log_max_bytes:
                 _rotate(folder)
+            return None
         finally:
             os.close(lock_fd)                        # releases the flock too
 
@@ -474,6 +486,9 @@ def guardrail(gate: str, decision: str, reason: str, *, question: str | None = N
     in GATES or DECISIONS raises ValueError; nothing else does: a failure is
     logged and counted and returns False, and the gate's decision stands.
 
+    Past GUARDRAIL_LOG_MAX_BYTES_PER_DAY in today's file, the event is counted
+    in memory, not written, and False is returned (#1110).
+
     `reason` is a short code (stored as `unrecognized` if it isn't one);
     `question` is stored PII-scrubbed and cut; `target` is a name (a file or
     source name), never content, scrubbed too. The actor comes from `request`
@@ -504,8 +519,20 @@ def guardrail(gate: str, decision: str, reason: str, *, question: str | None = N
                 fields.update(question=text, question_truncated=cut)
             if target is not None:
                 fields["target"] = _cut(pii_patterns.scrub(str(target)), GUARDRAIL_TARGET_MAX)[0]
-        _write_line(GUARDRAIL_KEYS, fields, _guardrail_file, rotate=False)
-        return True
+        limit = settings.guardrail_log_max_bytes_per_day
+        full = _write_line(GUARDRAIL_KEYS, fields, _guardrail_file, rotate=False, max_bytes=limit)
+        if full is None:
+            return True
+        day = GUARDRAIL_FILE.fullmatch(full).group(1)
+        with _lock:
+            key = (day, gate, decision)
+            _dropped[key] = _dropped.get(key, 0) + 1
+            warn = day not in _dropped_warned
+            _dropped_warned.add(day)
+        if warn:
+            _log.warning("The guardrail log %s reached GUARDRAIL_LOG_MAX_BYTES_PER_DAY (%d bytes); that day's "
+                         "further events are counted, not written", full, limit)
+        return False
     except Exception as exc:                          # noqa: BLE001 - logged and counted, never raised
         with _lock:
             _failed += 1
@@ -545,6 +572,10 @@ def sweep_guardrail_files(today: date | None = None) -> list[str]:
     keep = settings.guardrail_log_retention_days
     oldest_kept = today - timedelta(days=keep - 1)
     folder = Path(settings.audit_dir)
+    with _lock:                                      # the counts of events not written, for days no longer kept
+        for key in [key for key in _dropped if key[0] < oldest_kept.isoformat()]:
+            del _dropped[key]
+        _dropped_warned.difference_update({day for day in _dropped_warned if day < oldest_kept.isoformat()})
     if not folder.is_dir():
         return []
     deleted = []
@@ -584,6 +615,8 @@ def guardrail_block_counts(days: int, today: date | None = None) -> list[dict]:
     that isn't a JSON object (a partial last one) is skipped."""
     today = today or _utc_today()
     folder = Path(settings.audit_dir)
+    with _lock:
+        dropped = dict(_dropped)
     counts = []
     for back in range(days - 1, -1, -1):
         day = today - timedelta(days=back)
@@ -599,6 +632,8 @@ def guardrail_block_counts(days: int, today: date | None = None) -> list[dict]:
                         by_gate[item["gate"]] += 1
         except FileNotFoundError:
             pass
+        for gate in by_gate:                          # blocks counted but not written (#1110)
+            by_gate[gate] += dropped.get((day.isoformat(), gate, "block"), 0)
         counts.append({"date": day.isoformat(), "blocks": sum(by_gate.values()), "by_gate": by_gate})
     return counts
 

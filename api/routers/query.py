@@ -81,7 +81,21 @@ def _hosted_failure(collection: str, exc: AnswerModelError) -> JSONResponse:
 # Unset, not null: a citation leaves out what isn't known of its origin (#1108).
 @router.post("", response_model=QueryResponse, response_model_exclude_unset=True)
 async def run_query(body: QueryRequest, request: Request = None):
-    # The input filter (#1110): the length first, on the question as sent.
+    # How often the caller asks comes first, so every question it sends,
+    # refused or not, counts and no guardrail event is written past its limit
+    # (#1110). A call without a request, from code, isn't limited.
+    sent = body.question
+    where = {"request": request, "question": sent, "collection": body.collection}
+    if request is not None:
+        refusal = await input_filter.limiter.admit(input_filter.principal_key(request),
+                                                   input_filter.address_of(request))
+        if refusal is not None:
+            # A question over the length limit isn't scrubbed or stored, as for too_long.
+            limit = settings.query_max_question_chars
+            input_filter.block(refusal.code.lower(),
+                               **(where if not limit or len(sent) <= limit else {**where, "question": None}))
+            return input_filter.limited_response(refusal)
+    # The input filter (#1110): the length, on the question as sent.
     limit = settings.query_max_question_chars
     if limit and len(body.question) > limit:
         input_filter.block("too_long", request=request, collection=body.collection)
@@ -93,21 +107,12 @@ async def run_query(body: QueryRequest, request: Request = None):
                **({"question": pii_patterns.scrub(body.question)} if settings.audit_log_questions else {}))
     # Its characters and words; the cleaned text is what is answered. The
     # events hold the question as sent, scrubbed by audit.
-    sent = body.question
-    where = {"request": request, "question": sent, "collection": body.collection}
     cleaned = input_filter.clean(sent)
     if cleaned.refused:
         input_filter.block(cleaned.refused, **where)
         return input_filter.refusal_response(cleaned.refused)
     input_filter.events(cleaned, **where)
     body = body.model_copy(update={"question": cleaned.text})
-    # How often the caller asks (a call without a request, from code, isn't limited).
-    if request is not None:
-        refusal = await input_filter.limiter.admit(input_filter.principal_key(request),
-                                                   input_filter.address_of(request))
-        if refusal is not None:
-            input_filter.block(refusal.code.lower(), **where)
-            return input_filter.limited_response(refusal)
     # A collection the caller may not use answers as one that doesn't exist (#606).
     if not await access.check(request, body.collection):
         return api_error(404, "COLLECTION_NOT_FOUND", f"Collection '{body.collection}' not found.")

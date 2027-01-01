@@ -649,10 +649,10 @@ Each question on `POST /query` (§3.1.4) and `POST /anonymous-qa/query` (§2.9) 
 `api/services/input_filter.py`. Tuning, the gold standard, preparation and the reference lookup are unchanged. README
 "Question limits and spending cap" is the guide.
 
-**Order on `POST /query`**, before anything else the handler does: the length, on the question as sent; the audit
-note, as before; the characters and look-alike words, whose cleaned text replaces the question from here on; the rate
-limits; then the access and collection checks and the pipeline, as before. A call without a request (in-process)
-skips the rate limits.
+**Order on `POST /query`**, before anything else the handler does: the rate limits, so no guardrail event is written
+past them; the length, on the question as sent; the audit note, as before; the characters and look-alike words,
+whose cleaned text replaces the question from here on; then the access and collection checks and the pipeline, as
+before. A call without a request (in-process) skips the rate limits.
 
 **Length.** `QUERY_MAX_QUESTION_CHARS` 4000 (0-100000, 0 = off). Over it, 422 `QUESTION_TOO_LONG`, `The question is
 longer than <limit> characters.`, `detail.max_chars`, as on the anonymous route.
@@ -678,11 +678,13 @@ a Greek letter by name and passes.
 0 = off), in a sliding 60 s window in memory shared with §2.9's limiter (`api/services/rate_window.py`). Under one
 lock, the principal's count (its `user_id`: a person's sessions and a service principal's keys share it) and then
 the address's (`X-Real-IP`, else the connection's address): 429 `USER_RATE_LIMITED` or `ADDRESS_RATE_LIMITED`, with
-`Retry-After` until the oldest counted question leaves the window. A refused question counts toward nothing.
+`Retry-After` until the oldest counted question leaves the window. A question they refuse counts toward nothing; one
+they admit counts, whatever the filter then decides.
 
-**On the anonymous route** the characters and look-alike words are checked after its own empty and length checks; the
-cleaned text is trimmed again, and 422 `QUESTION_EMPTY` if nothing is left; then its limiter, unchanged. The rate
-limits above don't apply there.
+**On the anonymous route** its own empty and length checks come first, then its limiter (§2.9), unchanged in what it
+decides, and only then the characters and look-alike words, with the running place held and given back whatever the
+answer; the cleaned text is trimmed again, and 422 `QUESTION_EMPTY` if nothing is left. A question the filter refuses
+there is counted in the limiter's windows and today's count. The rate limits above don't apply there.
 
 **Daily spending cap** (`api/services/spend.py`). `DAILY_SPEND_CAP_USD` 0 (0-1000000, 0 = off),
 `ANTHROPIC_INPUT_USD_PER_MTOK` and `ANTHROPIC_OUTPUT_USD_PER_MTOK` 0 (0-10000): with `ANSWER_LLM_PROVIDER=anthropic`
@@ -692,7 +694,9 @@ call (whatever started it) first checks today's (UTC) total in `<upload_dir>/spe
 fails with reason `spend_cap`. After each call the API answered, its cost is added: (input + cache-write + cache-read
 tokens) × the input price + output tokens × the output price, over one million. A file that can't be read, or doesn't
 hold exactly those keys and types, refuses every hosted call with an ERROR line naming it (remove it to start today's
-count again). Calls already sent when the cap is reached finish and are added. `POST /query` answers the cap 503
+count again). A cost that can't be saved (the file can't be read, or the write fails) is kept in memory with an ERROR
+line: each check adds it to the file's total, and the next addition writes both and clears it once the write
+succeeds; a new UTC day starts at 0, and a restart forgets it. Calls already sent when the cap is reached finish and are added. `POST /query` answers the cap 503
 `SPEND_CAP_REACHED`, `Retry-After` to the next UTC midnight; the anonymous route its 503 `SERVICE_UNAVAILABLE`. The
 first addition of a day that reaches the cap raises the `spend_cap` alert, once a day.
 
@@ -709,9 +713,11 @@ error or in the audit log. `details` carry numbers and short codes, never a ques
 
 **Guardrail events** (§3.1.9), gate `input_filter`, written with `request=` on `/query` (the question as sent, scrubbed,
 except for `too_long`) and `anonymous=True` on the anonymous route: block `too_long`, `surrogate`, `private_use`,
-`unassigned`, `mixed_script`, `user_rate_limited`, `address_rate_limited`, `spend_cap`, `alert.spend_cap`; pass
-`invisible_removed`, `encoded_run` (one event each). Nothing is written for an unchanged, unflagged question, or for
-the anonymous route's own refusals.
+`unassigned`, `mixed_script`, `empty` (anonymous only: nothing left after cleaning), `user_rate_limited`,
+`address_rate_limited`, `spend_cap`, `alert.spend_cap`; pass `invisible_removed`, `encoded_run` (one event each).
+Nothing is written for an unchanged, unflagged question, or for the anonymous route's own refusals (§2.9). Every
+event but the rate limits' own is written after the limits admitted the question, and each day file is bounded by
+`GUARDRAIL_LOG_MAX_BYTES_PER_DAY` (§3.1.9).
 
 **Verify.** `scripts/tests/test_input_filter.py`, in suite 19 (§10).
 
@@ -2598,7 +2604,7 @@ then every matching record newest first, `details` as compact JSON, empty cells 
 
 **Guardrail events (#1115).** Each pass or block decision of an answer guardrail gate is one JSON line in
 `guardrail-YYYY-MM-DD.jsonl` in the same folder (the UTC date of its `time`), written by `audit.guardrail()` under
-the same locks, with ids from the same sequence as `audit.jsonl`. Folder 0700, files 0600, no size rotation.
+the same locks, with ids from the same sequence as `audit.jsonl`. Folder 0700, files 0600, no size rotation (a per-day bound, below).
 `GET /audit`, `GET /audit.csv` and the rotation never read or list these files. Gates: `ingest_scan`,
 `input_filter`, `question_gate`, `retrieval_gate`, `output_filter`, `grounding_check`; decisions `pass` and `block`
 (anything else is a programming error, `ValueError`). Keys, in order: `id`, `time`, `gate`, `decision`, `reason`
@@ -2625,6 +2631,11 @@ in progress, else `null`), `anonymous`, `question` (PII-scrubbed, then cut to 2,
   2026-12-02 on are kept. The API sweeps at start and every hour, under the writers' locks, deleting only exact
   `guardrail-YYYY-MM-DD.jsonl` names with a real, past date, and writes one `guardrail.expire` record when it
   deletes any.
+- **Day-file bound** (#1110): `GUARDRAIL_LOG_MAX_BYTES_PER_DAY` (default 52428800, 65536-10737418240; anything else
+  stops the API). An event is written only when the day file's size plus its line stays within it, under the writers'
+  locks. Past it, the event is counted in memory by day, gate and decision, `guardrail()` returns `False`,
+  `failed_writes` doesn't change, and the day's first such event logs one `WARNING` naming the file and the setting.
+  `GET /audit/guardrail-blocks` adds those blocks until a restart; the sweep drops the counts of days it deletes.
 - **`GET /audit/guardrail-blocks`** (engineer sessions; every API key `403 KEY_NOT_ALLOWED`; recorded as
   `audit.blocks`): `days` 1-90 in ASCII digits, default 30, else `422 INVALID_PARAMETER`. Answer
   (`Cache-Control: no-store`): `{"days": N, "retention_days": R, "counts": [{"date": "YYYY-MM-DD", "blocks": n,
@@ -4686,7 +4697,7 @@ The hosted answer model (#1105, §2.8) adds four API container settings:
 
 With `ollama` the last three are neither read nor checked.
 
-The input filter and limits (#1110, §2.10) add eight API container settings:
+The input filter and limits (#1110, §2.10) add nine API container settings:
 
 | Setting | Default | Accepted values |
 |---|---|---|
@@ -4698,6 +4709,7 @@ The input filter and limits (#1110, §2.10) add eight API container settings:
 | `ANTHROPIC_INPUT_USD_PER_MTOK` | `0` | 0 to 10000, finite |
 | `ANTHROPIC_OUTPUT_USD_PER_MTOK` | `0` | 0 to 10000, finite |
 | `ALERT_WEBHOOK_URL` | empty | Empty, or an `http://` or `https://` URL with a host, at most 2000 characters, no spaces or control characters; a secret |
+| `GUARDRAIL_LOG_MAX_BYTES_PER_DAY` | `52428800` | 65536 to 10737418240; the most bytes a guardrail day file grows to (§3.1.9) |
 
 A value outside its range fails API startup with `Settings refused: <NAME> must be <low> to <high>`.
 

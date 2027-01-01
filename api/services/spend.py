@@ -11,7 +11,10 @@ reaches the cap raises an alert (services/alerts.py), once a day.
 
 The total is one file, `<upload_dir>/spend/spend.json`, so a restart keeps it.
 A file that can't be used fails closed: no hosted call is sent until an
-operator removes it. With the cap at 0, nothing is read or written.
+operator removes it. An addition that can't be saved (the file can't be read,
+or the write fails) is kept in this process's memory and counted by `check()`,
+so the cap still holds; the next write that succeeds saves it. With the cap at
+0, nothing is read or written.
 """
 from __future__ import annotations
 
@@ -33,6 +36,8 @@ _INPUT_COUNTS = ("input_tokens", "cache_creation_input_tokens", "cache_read_inpu
 _OUTPUT_COUNT = "output_tokens"
 
 _lock = asyncio.Lock()
+# Today's additions not yet saved, and whether their alert was raised.
+_unsaved = {"day": None, "usd": 0.0, "alerted": False}
 
 
 class Unusable(Exception):
@@ -85,6 +90,17 @@ def _read(today: str) -> tuple[float, bool]:
     return float(saved["usd"]), saved["alerted"]
 
 
+def _pending(today: str) -> tuple[float, bool]:
+    """The unsaved (usd, alerted) of `today`; (0, False) for another day."""
+    if _unsaved["day"] != today:
+        return 0.0, False
+    return _unsaved["usd"], _unsaved["alerted"]
+
+
+def _keep(today: str, usd: float, alerted: bool) -> None:
+    _unsaved.update(day=today, usd=usd, alerted=alerted)
+
+
 def _write(today: str, usd: float, alerted: bool) -> None:
     _dir().mkdir(parents=True, exist_ok=True)
     settings_store.publish(path(), {"day": today, "usd": usd, "alerted": alerted})
@@ -116,8 +132,10 @@ async def check() -> None:
         return
     from services.anthropic_client import AnswerModelError
     async with _lock:
+        today = rate_window.utc_day(_now())
         try:
-            usd, _ = await asyncio.to_thread(_read, rate_window.utc_day(_now()))
+            usd, _ = await asyncio.to_thread(_read, today)
+            usd += _pending(today)[0]
         except Unusable as exc:
             _log.error("Hosted answers refused: the spending file %s can't be read; remove it to start "
                        "today's total again", exc)
@@ -137,19 +155,27 @@ async def add(usage) -> None:
         return
     async with _lock:
         today = rate_window.utc_day(_now())
+        unsaved, unsaved_alerted = _pending(today)
         try:
             usd, alerted = await asyncio.to_thread(_read, today)
         except Unusable as exc:
-            _log.error("The spending file %s can't be read; the call's cost isn't counted. Remove it to "
+            # check() refuses while the file can't be read; the amount is kept.
+            _keep(today, unsaved + amount, unsaved_alerted)
+            _log.error("The spending file %s can't be read; the call's cost is kept in memory. Remove it to "
                        "start today's total again", exc)
             return
-        usd += amount
+        usd += unsaved + amount
+        alerted = alerted or unsaved_alerted
         alert = usd >= cap and not alerted
         try:
             await asyncio.to_thread(_write, today, usd, alerted or alert)
         except OSError as exc:
-            _log.error("Could not write the spending file %s: %s", path(), type(exc).__name__)
-            return
+            # Kept in memory, so the cap still holds (check() adds it).
+            _keep(today, unsaved + amount, alerted or alert)
+            _log.error("Could not write the spending file %s: %s; the call's cost is kept in memory until "
+                       "a write succeeds", path(), type(exc).__name__)
+        else:
+            _keep(today, 0.0, False)
     if alert:
         from services import alerts
         alerts.raise_alert("spend_cap", gate="input_filter",

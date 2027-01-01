@@ -225,6 +225,9 @@ services:
       # Guardrail decisions (#1115) go to day files beside audit.jsonl, each kept
       # GUARDRAIL_LOG_RETENTION_DAYS UTC days (1-3650), then deleted.
       GUARDRAIL_LOG_RETENTION_DAYS: "30"
+      # Each guardrail day file grows to at most GUARDRAIL_LOG_MAX_BYTES_PER_DAY
+      # (65536-10737418240, #1110); past it, that day's events are counted, not written.
+      GUARDRAIL_LOG_MAX_BYTES_PER_DAY: "52428800"
       # The input filter (#1110) on POST /query: QUERY_MAX_QUESTION_CHARS (0-100000)
       # characters in a question, and questions per signed-in user and per client
       # address in any 60 seconds (0-100000, in memory); 0 turns each off.
@@ -1768,6 +1771,9 @@ class Settings(BaseSettings):
     # Guardrail events (#1115) are kept in day files (guardrail-YYYY-MM-DD.jsonl,
     # beside audit.jsonl) for this many UTC days, today included, then deleted.
     guardrail_log_retention_days: int = 30
+    # A day file grows to at most this many bytes (#1110): past it, that day's
+    # events are counted in memory, not written.
+    guardrail_log_max_bytes_per_day: int = 50 * 1024 * 1024
     # The input filter (#1110), on POST /query: the characters in a question,
     # and questions admitted per signed-in user and per client address in any
     # 60 seconds (in memory). 0 turns each off.
@@ -1875,6 +1881,14 @@ class Settings(BaseSettings):
     def _guardrail_retention(cls, value):
         if not 1 <= value <= 3650:
             raise ValueError("GUARDRAIL_LOG_RETENTION_DAYS must be 1 to 3650")
+        return value
+
+    @field_validator("guardrail_log_max_bytes_per_day")
+    @classmethod
+    def _guardrail_day_bytes(cls, value):
+        # Room for the longest event (a 2,000-character question), up to 10 GiB.
+        if not 65536 <= value <= 10 * 1024 ** 3:
+            raise ValueError("GUARDRAIL_LOG_MAX_BYTES_PER_DAY must be 65536 to 10737418240")
         return value
 
     @field_validator("anonymous_qa_per_address_per_minute", "anonymous_qa_per_minute", "anonymous_qa_per_day",
@@ -22610,7 +22624,21 @@ def _hosted_failure(collection: str, exc: AnswerModelError) -> JSONResponse:
 # Unset, not null: a citation leaves out what isn't known of its origin (#1108).
 @router.post("", response_model=QueryResponse, response_model_exclude_unset=True)
 async def run_query(body: QueryRequest, request: Request = None):
-    # The input filter (#1110): the length first, on the question as sent.
+    # How often the caller asks comes first, so every question it sends,
+    # refused or not, counts and no guardrail event is written past its limit
+    # (#1110). A call without a request, from code, isn't limited.
+    sent = body.question
+    where = {"request": request, "question": sent, "collection": body.collection}
+    if request is not None:
+        refusal = await input_filter.limiter.admit(input_filter.principal_key(request),
+                                                   input_filter.address_of(request))
+        if refusal is not None:
+            # A question over the length limit isn't scrubbed or stored, as for too_long.
+            limit = settings.query_max_question_chars
+            input_filter.block(refusal.code.lower(),
+                               **(where if not limit or len(sent) <= limit else {**where, "question": None}))
+            return input_filter.limited_response(refusal)
+    # The input filter (#1110): the length, on the question as sent.
     limit = settings.query_max_question_chars
     if limit and len(body.question) > limit:
         input_filter.block("too_long", request=request, collection=body.collection)
@@ -22622,21 +22650,12 @@ async def run_query(body: QueryRequest, request: Request = None):
                **({"question": pii_patterns.scrub(body.question)} if settings.audit_log_questions else {}))
     # Its characters and words; the cleaned text is what is answered. The
     # events hold the question as sent, scrubbed by audit.
-    sent = body.question
-    where = {"request": request, "question": sent, "collection": body.collection}
     cleaned = input_filter.clean(sent)
     if cleaned.refused:
         input_filter.block(cleaned.refused, **where)
         return input_filter.refusal_response(cleaned.refused)
     input_filter.events(cleaned, **where)
     body = body.model_copy(update={"question": cleaned.text})
-    # How often the caller asks (a call without a request, from code, isn't limited).
-    if request is not None:
-        refusal = await input_filter.limiter.admit(input_filter.principal_key(request),
-                                                   input_filter.address_of(request))
-        if refusal is not None:
-            input_filter.block(refusal.code.lower(), **where)
-            return input_filter.limited_response(refusal)
     # A collection the caller may not use answers as one that doesn't exist (#606).
     if not await access.check(request, body.collection):
         return api_error(404, "COLLECTION_NOT_FOUND", f"Collection '{body.collection}' not found.")
@@ -22966,16 +22985,6 @@ async def ask(body: AnonymousQuestion, request: Request):
     if len(question) > limit:
         return api_error(422, "QUESTION_TOO_LONG", f"The question is longer than {limit} characters.",
                          detail={"max_chars": limit})
-    # The input filter (#1110); its events keep only the gate, decision, reason and collection.
-    cleaned = input_filter.clean(question)
-    if cleaned.refused:
-        input_filter.block(cleaned.refused, anonymous=True, collection=name)
-        return input_filter.refusal_response(cleaned.refused)
-    input_filter.events(cleaned, anonymous=True, collection=name)
-    question = cleaned.text.strip()
-    if not question:
-        return api_error(422, "QUESTION_EMPTY", "The question is empty.")
-
     # The proxy sets X-Real-IP to the client's address; X-Forwarded-For is never read.
     address = request.headers.get("x-real-ip") or (request.client.host if request.client else None) or "unknown"
     try:
@@ -22990,6 +22999,18 @@ async def ask(body: AnonymousQuestion, request: Request):
         return response
 
     try:
+        # The input filter (#1110), after the limiter, so a question it refuses
+        # is counted and no event is written past the limits; its events keep
+        # only the gate, decision, reason and collection.
+        cleaned = input_filter.clean(question)
+        if cleaned.refused:
+            input_filter.block(cleaned.refused, anonymous=True, collection=name)
+            return input_filter.refusal_response(cleaned.refused)
+        input_filter.events(cleaned, anonymous=True, collection=name)
+        question = cleaned.text.strip()
+        if not question:
+            input_filter.block("empty", anonymous=True, collection=name)
+            return api_error(422, "QUESTION_EMPTY", "The question is empty.")
         try:
             exists = await wc.collection_exists(name)
         except Exception:                               # noqa: BLE001
@@ -28050,7 +28071,10 @@ file, `guardrail-YYYY-MM-DD.jsonl` (the UTC date of its time) in the same
 folder, under the same locks and with ids from the same sequence as
 `audit.jsonl`. The question it carries is PII-scrubbed (`pii_patterns.scrub`)
 and cut to GUARDRAIL_QUESTION_MAX; an event of the anonymous Q&A route keeps
-only its gate, decision, reason and collection (#1109). Day files are deleted
+only its gate, decision, reason and collection (#1109). A day file grows to
+at most GUARDRAIL_LOG_MAX_BYTES_PER_DAY (#1110): past it, events are counted in
+memory but not written, with one WARNING a day, and `guardrail_block_counts`
+still counts their blocks. Day files are deleted
 once older than GUARDRAIL_LOG_RETENTION_DAYS (`sweep_guardrail_files`, every
 hour), which writes one `guardrail.expire` record; `audit.jsonl` keeps no time
 limit. `GET /audit` never lists them; `guardrail_block_counts` counts blocks
@@ -28176,6 +28200,10 @@ _current: contextvars.ContextVar[dict | None] = contextvars.ContextVar("audit_re
 _lock = threading.Lock()
 _last_ns = 0
 _failed = 0
+# Guardrail events not written past GUARDRAIL_LOG_MAX_BYTES_PER_DAY (#1110):
+# (day, gate, decision) -> count, and the days whose WARNING was logged. Under _lock.
+_dropped: dict[tuple[str, str, str], int] = {}
+_dropped_warned: set[str] = set()
 # A record line starts with its id: `id` is the first key.
 _LINE_ID = re.compile(rb'\{"id":"(\d{19})-')
 
@@ -28327,10 +28355,12 @@ def _rotate(folder: Path) -> None:
     os.replace(folder / FILE, folder / f"{FILE}.1")
 
 
-def _write_line(keys: tuple, fields: dict, file_name, rotate: bool) -> None:
+def _write_line(keys: tuple, fields: dict, file_name, rotate: bool, max_bytes: int | None = None) -> str | None:
     """Append one record of `keys` (in that order) under the locks, its id and
     time assigned there. `file_name(time)` names the file; `rotate` applies
-    audit.jsonl's size rotation to it."""
+    audit.jsonl's size rotation to it. With `max_bytes`, a line that would take
+    the file past it isn't written, and the file's name is returned; otherwise
+    None."""
     folder = Path(settings.audit_dir)
     with _lock:
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -28346,12 +28376,15 @@ def _write_line(keys: tuple, fields: dict, file_name, rotate: bool) -> None:
                 end = os.fstat(fd).st_size
                 if end and os.pread(fd, 1, end - 1) != b"\n":
                     line = b"\n" + line              # after a torn last line, start a new one
+                if max_bytes is not None and end + len(line) > max_bytes:
+                    return file_name(stamp)
                 os.write(fd, line)
                 size = os.fstat(fd).st_size
             finally:
                 os.close(fd)
             if rotate and size >= settings.audit_log_max_bytes:
                 _rotate(folder)
+            return None
         finally:
             os.close(lock_fd)                        # releases the flock too
 
@@ -28469,6 +28502,9 @@ def guardrail(gate: str, decision: str, reason: str, *, question: str | None = N
     in GATES or DECISIONS raises ValueError; nothing else does: a failure is
     logged and counted and returns False, and the gate's decision stands.
 
+    Past GUARDRAIL_LOG_MAX_BYTES_PER_DAY in today's file, the event is counted
+    in memory, not written, and False is returned (#1110).
+
     `reason` is a short code (stored as `unrecognized` if it isn't one);
     `question` is stored PII-scrubbed and cut; `target` is a name (a file or
     source name), never content, scrubbed too. The actor comes from `request`
@@ -28499,8 +28535,20 @@ def guardrail(gate: str, decision: str, reason: str, *, question: str | None = N
                 fields.update(question=text, question_truncated=cut)
             if target is not None:
                 fields["target"] = _cut(pii_patterns.scrub(str(target)), GUARDRAIL_TARGET_MAX)[0]
-        _write_line(GUARDRAIL_KEYS, fields, _guardrail_file, rotate=False)
-        return True
+        limit = settings.guardrail_log_max_bytes_per_day
+        full = _write_line(GUARDRAIL_KEYS, fields, _guardrail_file, rotate=False, max_bytes=limit)
+        if full is None:
+            return True
+        day = GUARDRAIL_FILE.fullmatch(full).group(1)
+        with _lock:
+            key = (day, gate, decision)
+            _dropped[key] = _dropped.get(key, 0) + 1
+            warn = day not in _dropped_warned
+            _dropped_warned.add(day)
+        if warn:
+            _log.warning("The guardrail log %s reached GUARDRAIL_LOG_MAX_BYTES_PER_DAY (%d bytes); that day's "
+                         "further events are counted, not written", full, limit)
+        return False
     except Exception as exc:                          # noqa: BLE001 - logged and counted, never raised
         with _lock:
             _failed += 1
@@ -28540,6 +28588,10 @@ def sweep_guardrail_files(today: date | None = None) -> list[str]:
     keep = settings.guardrail_log_retention_days
     oldest_kept = today - timedelta(days=keep - 1)
     folder = Path(settings.audit_dir)
+    with _lock:                                      # the counts of events not written, for days no longer kept
+        for key in [key for key in _dropped if key[0] < oldest_kept.isoformat()]:
+            del _dropped[key]
+        _dropped_warned.difference_update({day for day in _dropped_warned if day < oldest_kept.isoformat()})
     if not folder.is_dir():
         return []
     deleted = []
@@ -28579,6 +28631,8 @@ def guardrail_block_counts(days: int, today: date | None = None) -> list[dict]:
     that isn't a JSON object (a partial last one) is skipped."""
     today = today or _utc_today()
     folder = Path(settings.audit_dir)
+    with _lock:
+        dropped = dict(_dropped)
     counts = []
     for back in range(days - 1, -1, -1):
         day = today - timedelta(days=back)
@@ -28594,6 +28648,8 @@ def guardrail_block_counts(days: int, today: date | None = None) -> list[dict]:
                         by_gate[item["gate"]] += 1
         except FileNotFoundError:
             pass
+        for gate in by_gate:                          # blocks counted but not written (#1110)
+            by_gate[gate] += dropped.get((day.isoformat(), gate, "block"), 0)
         counts.append({"date": day.isoformat(), "blocks": sum(by_gate.values()), "by_gate": by_gate})
     return counts
 
@@ -29580,7 +29636,10 @@ reaches the cap raises an alert (services/alerts.py), once a day.
 
 The total is one file, `<upload_dir>/spend/spend.json`, so a restart keeps it.
 A file that can't be used fails closed: no hosted call is sent until an
-operator removes it. With the cap at 0, nothing is read or written.
+operator removes it. An addition that can't be saved (the file can't be read,
+or the write fails) is kept in this process's memory and counted by `check()`,
+so the cap still holds; the next write that succeeds saves it. With the cap at
+0, nothing is read or written.
 """
 from __future__ import annotations
 
@@ -29602,6 +29661,8 @@ _INPUT_COUNTS = ("input_tokens", "cache_creation_input_tokens", "cache_read_inpu
 _OUTPUT_COUNT = "output_tokens"
 
 _lock = asyncio.Lock()
+# Today's additions not yet saved, and whether their alert was raised.
+_unsaved = {"day": None, "usd": 0.0, "alerted": False}
 
 
 class Unusable(Exception):
@@ -29654,6 +29715,17 @@ def _read(today: str) -> tuple[float, bool]:
     return float(saved["usd"]), saved["alerted"]
 
 
+def _pending(today: str) -> tuple[float, bool]:
+    """The unsaved (usd, alerted) of `today`; (0, False) for another day."""
+    if _unsaved["day"] != today:
+        return 0.0, False
+    return _unsaved["usd"], _unsaved["alerted"]
+
+
+def _keep(today: str, usd: float, alerted: bool) -> None:
+    _unsaved.update(day=today, usd=usd, alerted=alerted)
+
+
 def _write(today: str, usd: float, alerted: bool) -> None:
     _dir().mkdir(parents=True, exist_ok=True)
     settings_store.publish(path(), {"day": today, "usd": usd, "alerted": alerted})
@@ -29685,8 +29757,10 @@ async def check() -> None:
         return
     from services.anthropic_client import AnswerModelError
     async with _lock:
+        today = rate_window.utc_day(_now())
         try:
-            usd, _ = await asyncio.to_thread(_read, rate_window.utc_day(_now()))
+            usd, _ = await asyncio.to_thread(_read, today)
+            usd += _pending(today)[0]
         except Unusable as exc:
             _log.error("Hosted answers refused: the spending file %s can't be read; remove it to start "
                        "today's total again", exc)
@@ -29706,19 +29780,27 @@ async def add(usage) -> None:
         return
     async with _lock:
         today = rate_window.utc_day(_now())
+        unsaved, unsaved_alerted = _pending(today)
         try:
             usd, alerted = await asyncio.to_thread(_read, today)
         except Unusable as exc:
-            _log.error("The spending file %s can't be read; the call's cost isn't counted. Remove it to "
+            # check() refuses while the file can't be read; the amount is kept.
+            _keep(today, unsaved + amount, unsaved_alerted)
+            _log.error("The spending file %s can't be read; the call's cost is kept in memory. Remove it to "
                        "start today's total again", exc)
             return
-        usd += amount
+        usd += unsaved + amount
+        alerted = alerted or unsaved_alerted
         alert = usd >= cap and not alerted
         try:
             await asyncio.to_thread(_write, today, usd, alerted or alert)
         except OSError as exc:
-            _log.error("Could not write the spending file %s: %s", path(), type(exc).__name__)
-            return
+            # Kept in memory, so the cap still holds (check() adds it).
+            _keep(today, unsaved + amount, alerted or alert)
+            _log.error("Could not write the spending file %s: %s; the call's cost is kept in memory until "
+                       "a write succeeds", path(), type(exc).__name__)
+        else:
+            _keep(today, 0.0, False)
     if alert:
         from services import alerts
         alerts.raise_alert("spend_cap", gate="input_filter",
@@ -30175,10 +30257,20 @@ class QueryLimitTests(FilterCase):
             self.assertEqual(self.query(who="dev", address=None).status_code, 429)
             self.assertEqual(self.query(who="dev", address="203.0.113.9").status_code, 200)
 
-    def test_refused_questions_come_before_the_limits(self):
-        with patch.object(settings, "query_per_user_per_minute", 1):
-            self.assertEqual(self.query("x\ue000").status_code, 422)
-            self.assertEqual(self.query().status_code, 200)
+    def test_the_limits_come_before_the_filter(self):
+        # A refused question takes its place in the window, and past the limit
+        # no filter event is written: only the limit's own (#1110 review).
+        with patch.object(settings, "query_per_user_per_minute", 2):
+            for _ in range(2):
+                self.assertEqual(self.query("x\ue000").status_code, 422)
+            for text in ("x\ue000", "x" * 4001, "pаypal"):
+                self.assertEqual(self.query(text).status_code, 429)
+        found = self.events()
+        self.assertEqual(short(found), [("input_filter", "block", "private_use")] * 2
+                         + [("input_filter", "block", "user_rate_limited")] * 3)
+        # The one over the length limit keeps no question, as a too_long event.
+        self.assertEqual([e["question"] is None for e in found[2:]], [False, True, False])
+        self.pipeline.assert_not_called()
 
     def test_a_call_from_code_is_not_limited(self):
         from models.schemas import QueryRequest
@@ -30241,9 +30333,19 @@ class AnonymousTests(FilterCase):
             self.assertEqual((event["anonymous"], event["collection"], event["actor"], event["question"],
                               event["client_ip"]), (True, anon.OPEN, None, None, None))
 
-    def test_refused_questions_are_not_counted(self):
+    def test_refused_questions_are_counted(self):
+        # The #1109 limiter runs first (#1110 review): a refused question counts
+        # and gives its running place back.
         self.assertEqual(self.ask("x\ue000").status_code, 422)
-        self.assertEqual(anonymous_qa.read_usage(DAY), 0)
+        self.assertEqual(anonymous_qa.read_usage(DAY), 1)
+        self.assertEqual(anonymous_qa.limiter.running, 0)
+
+    def test_past_the_address_limit_no_event_is_written(self):
+        limit = settings.anonymous_qa_per_address_per_minute
+        answers = [self.ask("x\ue000").status_code for _ in range(limit + 1)]
+        self.assertEqual(answers, [422] * limit + [429])
+        self.assertEqual(short(self.events()), [("input_filter", "block", "private_use")] * limit)
+        self.assertEqual(anonymous_qa.limiter.running, 0)
 
     def test_the_cleaned_question_is_answered(self):
         answer = self.ask(f"  What\u200b is {EncodedTests.BASE64} ")
@@ -30257,6 +30359,11 @@ class AnonymousTests(FilterCase):
         answer = self.ask("\u200b \u200d")
         self.assertEqual((answer.status_code, answer.json()["error"]["code"]), (422, "QUESTION_EMPTY"))
         self.pipeline.assert_not_called()
+        # The filter's own refusal: a minimal event after its pass event (#1110 review).
+        found = self.events()
+        self.assertEqual(short(found), [("input_filter", "pass", "invisible_removed"),
+                                        ("input_filter", "block", "empty")])
+        self.assertTrue(all(e["anonymous"] and e["question"] is None for e in found))
 
     def test_the_cap_is_the_busy_reply_with_an_event(self):
         self.pipeline.side_effect = AnswerModelError("spend_cap")
@@ -30294,6 +30401,7 @@ class SpendCase(unittest.TestCase):
                             ("anthropic_output_usd_per_mtok", 15.0), ("alert_webhook_url", SecretStr(""))):
             self.start(patch.object(settings, name, value))
         self.start(patch.object(spend, "_now", lambda: self.now))
+        self.start(patch.dict(spend._unsaved, {"day": None, "usd": 0.0, "alerted": False}))
         (self.root / "uploads").mkdir()
 
     def start(self, target):
@@ -30400,6 +30508,40 @@ class SpendTests(SpendCase):
                 Logs() as logs:
             self.add(self.usage(0, 1000))
         self.assertIn("Could not write the spending file", logs.getvalue())
+        self.assertIn("kept in memory", logs.getvalue())
+
+    def test_an_unsaved_cost_still_counts(self):
+        # A write that fails doesn't open the cap (#1110 review): the amount is
+        # kept in memory, checked, raises the alert, and saved by the next write.
+        with patch.object(spend.settings_store, "publish", side_effect=OSError(28, "No space left")), \
+                patch.object(alerts, "raise_alert") as raised, Logs():
+            self.add(self.usage(0, 40_000))                      # 0.6
+            self.check()
+            self.add(self.usage(0, 40_000))                      # 1.2
+            with self.assertRaises(AnswerModelError):
+                self.check()
+        self.assertEqual(raised.call_count, 1)
+        self.assertFalse(spend.path().exists())
+        with patch.object(alerts, "raise_alert") as raised:
+            self.add(self.usage(0, 1000))                        # saved: 1.215, already alerted
+        raised.assert_not_called()
+        self.assertEqual(self.saved()["alerted"], True)
+        self.assertAlmostEqual(self.saved()["usd"], 1.215)
+        self.assertEqual(spend._unsaved["usd"], 0.0)
+        with self.assertRaises(AnswerModelError):
+            self.check()
+        self.now = NOW + 60                                      # a new UTC day starts at 0
+        self.check()
+
+    def test_an_unreadable_file_keeps_the_cost(self):
+        spend.path().parent.mkdir(parents=True)
+        spend.path().write_text("{")
+        with Logs() as logs:
+            self.add(self.usage(0, 1000))
+        self.assertIn("kept in memory", logs.getvalue())
+        spend.path().unlink()                                    # the operator's reset
+        self.add(self.usage(0, 1000))
+        self.assertAlmostEqual(self.saved()["usd"], 0.03)
 
     def test_checks_and_additions_at_once(self):
         async def many():

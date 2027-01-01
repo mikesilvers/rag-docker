@@ -184,6 +184,9 @@ class Settings(BaseSettings):
     # Guardrail events (#1115) are kept in day files (guardrail-YYYY-MM-DD.jsonl,
     # beside audit.jsonl) for this many UTC days, today included, then deleted.
     guardrail_log_retention_days: int = 30
+    # A day file grows to at most this many bytes (#1110): past it, that day's
+    # events are counted in memory, not written.
+    guardrail_log_max_bytes_per_day: int = 50 * 1024 * 1024
     # The input filter (#1110), on POST /query: the characters in a question,
     # and questions admitted per signed-in user and per client address in any
     # 60 seconds (in memory). 0 turns each off.
@@ -291,6 +294,14 @@ class Settings(BaseSettings):
     def _guardrail_retention(cls, value):
         if not 1 <= value <= 3650:
             raise ValueError("GUARDRAIL_LOG_RETENTION_DAYS must be 1 to 3650")
+        return value
+
+    @field_validator("guardrail_log_max_bytes_per_day")
+    @classmethod
+    def _guardrail_day_bytes(cls, value):
+        # Room for the longest event (a 2,000-character question), up to 10 GiB.
+        if not 65536 <= value <= 10 * 1024 ** 3:
+            raise ValueError("GUARDRAIL_LOG_MAX_BYTES_PER_DAY must be 65536 to 10737418240")
         return value
 
     @field_validator("anonymous_qa_per_address_per_minute", "anonymous_qa_per_minute", "anonymous_qa_per_day",

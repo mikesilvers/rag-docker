@@ -400,7 +400,10 @@ phone numbers, street addresses and ID numbers (SSNs, card numbers, long digit
 runs) replaced with `[EMAIL]`, `[PHONE]`, `[ADDRESS]` and `[ID]`, and is cut to
 2,000 characters. This is a pattern scan: it doesn't catch names or unusual
 formats. An anonymous question (#1109) leaves only the gate, decision, reason
-and collection. Day files older than `GUARDRAIL_LOG_RETENTION_DAYS` (30, today
+and collection. A day file grows to at most `GUARDRAIL_LOG_MAX_BYTES_PER_DAY`
+(50 MiB): past it, that day's events are counted but not written, with one
+warning in the API log, and the blocks count below still includes them until a
+restart. Day files older than `GUARDRAIL_LOG_RETENTION_DAYS` (30, today
 included) are deleted at start and every hour, and each deletion is a
 `guardrail.expire` record in `audit.jsonl`. `GET /api/audit/guardrail-blocks`
 (`days`, 1-90, default 30; an AI Engineer's browser session, never an API key)
@@ -1130,8 +1133,9 @@ outside its range stops the API with a `Settings refused:` line:
 
 A question over a limit gets `429` with a code naming it
 (`ADDRESS_RATE_LIMITED`, `RATE_LIMITED`, `DAILY_LIMIT_REACHED`,
-`TOO_MANY_RUNNING`) and a `Retry-After` header; a refused question counts
-toward nothing. The minute and running limits are kept in the API's memory, so
+`TOO_MANY_RUNNING`) and a `Retry-After` header; a question these limits refuse
+counts toward nothing. One the [input filter](#question-limits-and-spending-cap)
+refuses, checked after them, is counted. The minute and running limits are kept in the API's memory, so
 a restart clears them. Today's count is on disk and survives a restart.
 
 Good to know:
@@ -1195,8 +1199,9 @@ question needs are dealt with:
 | `QUERY_PER_USER_PER_MINUTE` | 30 | 0-100000 | questions from one account (all its sessions, or all a service principal's keys) in any 60 seconds; over it `429 USER_RATE_LIMITED` |
 | `QUERY_PER_ADDRESS_PER_MINUTE` | 60 | 0-100000 | questions from one client address in any 60 seconds; over it `429 ADDRESS_RATE_LIMITED` |
 
-`0` turns a limit off. A `429` has a `Retry-After` header, and a refused
-question isn't counted. The counts are kept in the API's memory, so a restart
+`0` turns a limit off. The limits are checked first, so every question sent
+counts, one the filter refuses included; a `429` has a `Retry-After` header,
+and a question a limit refuses isn't counted. The counts are kept in the API's memory, so a restart
 clears them. Client addresses come from the proxy (`X-Real-IP`), so the notes
 on shared addresses under [anonymous
 questions](#anonymous-questions-one-collection) apply here too.
@@ -1221,7 +1226,9 @@ SPEND_CAP_REACHED` with a `Retry-After` of the seconds to midnight UTC
 already under way when the cap is reached still finish and count, so the total
 can pass the cap a little. The total is in `./uploads/spend/spend.json`; if it
 is damaged, no hosted call is sent and the API logs the file's path: remove
-the file to start today's count again. The cap covers every call to the
+the file to start today's count again. A cost that can't be saved (a full
+disk, say) is kept in the API's memory and still counts toward the cap, with
+an `ERROR` line, until a later save succeeds; a restart forgets it. The cap covers every call to the
 answer model, tuning and the gold standard included.
 
 **Alerts.** When the cap is reached, the API logs one `ERROR` line starting
@@ -2152,6 +2159,7 @@ The API's settings are environment variables. Most are set in the api service's 
 | `AUDIT_LOG_MAX_BYTES` | `10485760` (10 MiB) | The size at which `audit.jsonl` is rotated; at least 4096 |
 | `AUDIT_LOG_KEEP` | `10` | How many rotated audit files are kept (1-1000); the oldest beyond them is deleted |
 | `GUARDRAIL_LOG_RETENTION_DAYS` | `30` | How many UTC days of guardrail event files are kept, today included (1-3650); older ones are deleted (#1115) |
+| `GUARDRAIL_LOG_MAX_BYTES_PER_DAY` | `52428800` | The most bytes a guardrail day file grows to (65536-10737418240); past it, that day's events are counted, not written, with one warning (#1110) |
 | `QUERY_MAX_QUESTION_CHARS` | `4000` | Characters in a signed-in question, 0 to 100000; `0` is no limit. See [Question limits and spending cap](#question-limits-and-spending-cap) (#1110) |
 | `QUERY_PER_USER_PER_MINUTE` | `30` | Signed-in questions from one account in any 60 seconds, 0 to 100000; `0` is no limit |
 | `QUERY_PER_ADDRESS_PER_MINUTE` | `60` | Signed-in questions from one client address in any 60 seconds, 0 to 100000; `0` is no limit |

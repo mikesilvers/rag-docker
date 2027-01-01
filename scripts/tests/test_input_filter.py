@@ -368,10 +368,20 @@ class QueryLimitTests(FilterCase):
             self.assertEqual(self.query(who="dev", address=None).status_code, 429)
             self.assertEqual(self.query(who="dev", address="203.0.113.9").status_code, 200)
 
-    def test_refused_questions_come_before_the_limits(self):
-        with patch.object(settings, "query_per_user_per_minute", 1):
-            self.assertEqual(self.query("x\ue000").status_code, 422)
-            self.assertEqual(self.query().status_code, 200)
+    def test_the_limits_come_before_the_filter(self):
+        # A refused question takes its place in the window, and past the limit
+        # no filter event is written: only the limit's own (#1110 review).
+        with patch.object(settings, "query_per_user_per_minute", 2):
+            for _ in range(2):
+                self.assertEqual(self.query("x\ue000").status_code, 422)
+            for text in ("x\ue000", "x" * 4001, "pаypal"):
+                self.assertEqual(self.query(text).status_code, 429)
+        found = self.events()
+        self.assertEqual(short(found), [("input_filter", "block", "private_use")] * 2
+                         + [("input_filter", "block", "user_rate_limited")] * 3)
+        # The one over the length limit keeps no question, as a too_long event.
+        self.assertEqual([e["question"] is None for e in found[2:]], [False, True, False])
+        self.pipeline.assert_not_called()
 
     def test_a_call_from_code_is_not_limited(self):
         from models.schemas import QueryRequest
@@ -434,9 +444,19 @@ class AnonymousTests(FilterCase):
             self.assertEqual((event["anonymous"], event["collection"], event["actor"], event["question"],
                               event["client_ip"]), (True, anon.OPEN, None, None, None))
 
-    def test_refused_questions_are_not_counted(self):
+    def test_refused_questions_are_counted(self):
+        # The #1109 limiter runs first (#1110 review): a refused question counts
+        # and gives its running place back.
         self.assertEqual(self.ask("x\ue000").status_code, 422)
-        self.assertEqual(anonymous_qa.read_usage(DAY), 0)
+        self.assertEqual(anonymous_qa.read_usage(DAY), 1)
+        self.assertEqual(anonymous_qa.limiter.running, 0)
+
+    def test_past_the_address_limit_no_event_is_written(self):
+        limit = settings.anonymous_qa_per_address_per_minute
+        answers = [self.ask("x\ue000").status_code for _ in range(limit + 1)]
+        self.assertEqual(answers, [422] * limit + [429])
+        self.assertEqual(short(self.events()), [("input_filter", "block", "private_use")] * limit)
+        self.assertEqual(anonymous_qa.limiter.running, 0)
 
     def test_the_cleaned_question_is_answered(self):
         answer = self.ask(f"  What\u200b is {EncodedTests.BASE64} ")
@@ -450,6 +470,11 @@ class AnonymousTests(FilterCase):
         answer = self.ask("\u200b \u200d")
         self.assertEqual((answer.status_code, answer.json()["error"]["code"]), (422, "QUESTION_EMPTY"))
         self.pipeline.assert_not_called()
+        # The filter's own refusal: a minimal event after its pass event (#1110 review).
+        found = self.events()
+        self.assertEqual(short(found), [("input_filter", "pass", "invisible_removed"),
+                                        ("input_filter", "block", "empty")])
+        self.assertTrue(all(e["anonymous"] and e["question"] is None for e in found))
 
     def test_the_cap_is_the_busy_reply_with_an_event(self):
         self.pipeline.side_effect = AnswerModelError("spend_cap")
@@ -487,6 +512,7 @@ class SpendCase(unittest.TestCase):
                             ("anthropic_output_usd_per_mtok", 15.0), ("alert_webhook_url", SecretStr(""))):
             self.start(patch.object(settings, name, value))
         self.start(patch.object(spend, "_now", lambda: self.now))
+        self.start(patch.dict(spend._unsaved, {"day": None, "usd": 0.0, "alerted": False}))
         (self.root / "uploads").mkdir()
 
     def start(self, target):
@@ -593,6 +619,40 @@ class SpendTests(SpendCase):
                 Logs() as logs:
             self.add(self.usage(0, 1000))
         self.assertIn("Could not write the spending file", logs.getvalue())
+        self.assertIn("kept in memory", logs.getvalue())
+
+    def test_an_unsaved_cost_still_counts(self):
+        # A write that fails doesn't open the cap (#1110 review): the amount is
+        # kept in memory, checked, raises the alert, and saved by the next write.
+        with patch.object(spend.settings_store, "publish", side_effect=OSError(28, "No space left")), \
+                patch.object(alerts, "raise_alert") as raised, Logs():
+            self.add(self.usage(0, 40_000))                      # 0.6
+            self.check()
+            self.add(self.usage(0, 40_000))                      # 1.2
+            with self.assertRaises(AnswerModelError):
+                self.check()
+        self.assertEqual(raised.call_count, 1)
+        self.assertFalse(spend.path().exists())
+        with patch.object(alerts, "raise_alert") as raised:
+            self.add(self.usage(0, 1000))                        # saved: 1.215, already alerted
+        raised.assert_not_called()
+        self.assertEqual(self.saved()["alerted"], True)
+        self.assertAlmostEqual(self.saved()["usd"], 1.215)
+        self.assertEqual(spend._unsaved["usd"], 0.0)
+        with self.assertRaises(AnswerModelError):
+            self.check()
+        self.now = NOW + 60                                      # a new UTC day starts at 0
+        self.check()
+
+    def test_an_unreadable_file_keeps_the_cost(self):
+        spend.path().parent.mkdir(parents=True)
+        spend.path().write_text("{")
+        with Logs() as logs:
+            self.add(self.usage(0, 1000))
+        self.assertIn("kept in memory", logs.getvalue())
+        spend.path().unlink()                                    # the operator's reset
+        self.add(self.usage(0, 1000))
+        self.assertAlmostEqual(self.saved()["usd"], 0.03)
 
     def test_checks_and_additions_at_once(self):
         async def many():
