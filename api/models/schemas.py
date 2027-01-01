@@ -580,8 +580,9 @@ class _ChunkingFields(BaseModel):
         # Fields are already checked, so only the overlap rule can fail here.
         # A plain ValueError keeps the nested model's input out of the error.
         try:
+            # The scan (#1114) isn't a chunking field; IngestConfig's default serves.
             IngestConfig(**{name: getattr(self, name) for name in IngestConfig.model_fields
-                            if getattr(self, name) is not None})
+                            if name != "scan" and getattr(self, name) is not None})
         except ValidationError:
             raise ValueError(OVERLAP_RULE) from None
         return self

@@ -3258,8 +3258,9 @@ class _ChunkingFields(BaseModel):
         # Fields are already checked, so only the overlap rule can fail here.
         # A plain ValueError keeps the nested model's input out of the error.
         try:
+            # The scan (#1114) isn't a chunking field; IngestConfig's default serves.
             IngestConfig(**{name: getattr(self, name) for name in IngestConfig.model_fields
-                            if getattr(self, name) is not None})
+                            if name != "scan" and getattr(self, name) is not None})
         except ValidationError:
             raise ValueError(OVERLAP_RULE) from None
         return self
@@ -4699,8 +4700,17 @@ def resolve(collection: str) -> tuple[dict, bool]:
 
 
 def scan_settings(collection: str) -> ScanSettings:
-    """The collection's ingest scan settings (#1114). Never raises."""
-    return ScanSettings(**resolve(collection)[0]["scan"])
+    """The collection's ingest scan settings (#1114). Never raises, and never
+    creates the settings folder: a collection with no saved file, or one that
+    can't be read, has the defaults (every opt-in step off), as resolve gives."""
+    folder = _DIR if _DIR is not None else Path(settings.upload_dir) / _FOLDER
+    try:
+        if not (folder / f"{_safe_name(collection)}.json").is_file():
+            return ScanSettings()
+        return ScanSettings(**resolve(collection)[0]["scan"])
+    except (OSError, ValueError):
+        log.warning("Ingest scan settings for %r can't be read; the opt-in scan is off", collection)
+        return ScanSettings()
 
 
 def validate(config: dict, collection: str) -> dict:
@@ -58399,6 +58409,11 @@ check "files over the per-file limits are stored as parts in the real Weaviate, 
 # links, the response shape, re-chunk, package format, upgrading a collection.
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_citation_metadata.py)
 check "citation dates, positions and links: regressions (#1108)" $?
+# ── the ingest scan (#1114) ─────────────────────────────────────────────────
+# Controlled cases: invisible characters, hidden HTML, PII, exclusions, cuts,
+# transcript flags, the settings and their save, events and the job result.
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_ingest_scan.py)
+check "ingest scan: hidden text, PII, exclusions, cuts and hashes (#1114)" $?
 # In the real Weaviate, on a scratch collection made without the six new
 # properties: the queries before and after the upgrade, the upgrade changing no
 # record, an insert with the properties, and a reindex.
@@ -73140,8 +73155,10 @@ class IngestImportTests(unittest.TestCase):
                     importer._jobs['test'] = {'status': 'queued'}
                     importer._run('test', 'fixture.tar.gz', 'abort')
                 self.assertEqual(importer._jobs['test']['status'], 'completed', importer._jobs['test'])
+                # A package from before #1114 imports with the scan's defaults.
                 self.assertEqual(self.served('Corpus'),
-                                 {'collection': 'Corpus', **expected, 'is_default': False})
+                                 {'collection': 'Corpus', 'scan': ingest_config.DEFAULTS['scan'], **expected,
+                                  'is_default': False})
                 ingest_config.delete('Corpus')
 
     def test_restore_uses_preflight_snapshot_and_rebinds_renamed_collection(self):
@@ -73261,7 +73278,9 @@ class IngestImportTests(unittest.TestCase):
                 result, _, _ = self.export()
                 pkg = self.packaged(result['filename'])
                 packaged = json.loads((pkg / 'ingest_config.json').read_text())
-                self.assertEqual(packaged, {'collection': 'Corpus', **expected})
+                # Packaged with the ingest scan's settings, the defaults here (#1114).
+                self.assertEqual(packaged, {'collection': 'Corpus', 'scan': ingest_config.DEFAULTS['scan'],
+                                            **expected})
                 self.assertEqual(importer._read_ingest_config(pkg, 'Corpus'), packaged)
                 manifest = json.loads((pkg / 'manifest.json').read_text())
                 self.assertEqual(manifest['chunking'], {

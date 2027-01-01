@@ -116,6 +116,7 @@
         "scripts/tests/test_embed_batching.py",
         "scripts/tests/test_ingest_errors.py",
         "scripts/tests/test_ingest_estimate.py",
+        "scripts/tests/test_ingest_scan.py",
         "scripts/tests/test_insert_chunks.py",
         "scripts/tests/test_installed_authlib.py",
         "scripts/tests/test_job_lists.py",

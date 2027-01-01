@@ -932,8 +932,10 @@ class IngestImportTests(unittest.TestCase):
                     importer._jobs['test'] = {'status': 'queued'}
                     importer._run('test', 'fixture.tar.gz', 'abort')
                 self.assertEqual(importer._jobs['test']['status'], 'completed', importer._jobs['test'])
+                # A package from before #1114 imports with the scan's defaults.
                 self.assertEqual(self.served('Corpus'),
-                                 {'collection': 'Corpus', **expected, 'is_default': False})
+                                 {'collection': 'Corpus', 'scan': ingest_config.DEFAULTS['scan'], **expected,
+                                  'is_default': False})
                 ingest_config.delete('Corpus')
 
     def test_restore_uses_preflight_snapshot_and_rebinds_renamed_collection(self):
@@ -1053,7 +1055,9 @@ class IngestImportTests(unittest.TestCase):
                 result, _, _ = self.export()
                 pkg = self.packaged(result['filename'])
                 packaged = json.loads((pkg / 'ingest_config.json').read_text())
-                self.assertEqual(packaged, {'collection': 'Corpus', **expected})
+                # Packaged with the ingest scan's settings, the defaults here (#1114).
+                self.assertEqual(packaged, {'collection': 'Corpus', 'scan': ingest_config.DEFAULTS['scan'],
+                                            **expected})
                 self.assertEqual(importer._read_ingest_config(pkg, 'Corpus'), packaged)
                 manifest = json.loads((pkg / 'manifest.json').read_text())
                 self.assertEqual(manifest['chunking'], {

@@ -103,8 +103,17 @@ def resolve(collection: str) -> tuple[dict, bool]:
 
 
 def scan_settings(collection: str) -> ScanSettings:
-    """The collection's ingest scan settings (#1114). Never raises."""
-    return ScanSettings(**resolve(collection)[0]["scan"])
+    """The collection's ingest scan settings (#1114). Never raises, and never
+    creates the settings folder: a collection with no saved file, or one that
+    can't be read, has the defaults (every opt-in step off), as resolve gives."""
+    folder = _DIR if _DIR is not None else Path(settings.upload_dir) / _FOLDER
+    try:
+        if not (folder / f"{_safe_name(collection)}.json").is_file():
+            return ScanSettings()
+        return ScanSettings(**resolve(collection)[0]["scan"])
+    except (OSError, ValueError):
+        log.warning("Ingest scan settings for %r can't be read; the opt-in scan is off", collection)
+        return ScanSettings()
 
 
 def validate(config: dict, collection: str) -> dict:
