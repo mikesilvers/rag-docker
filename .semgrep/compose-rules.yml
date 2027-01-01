@@ -1,0 +1,83 @@
+# rag-docker's own Semgrep rules for the docker-compose*.yml files (#1230).
+# Trivy has no Compose checks, and the registry's p/docker-compose rules match
+# only files with a top-level `version:` key, which ours don't have. The
+# security-scan workflow's semgrep job passes this file as one more --config.
+#
+# Every rule is MEDIUM on purpose: findings are reported in code scanning and
+# the run's artifact, and never fail the job (scripts/security_gate.py gates
+# on ERROR, HIGH and CRITICAL only). See "Security scans" in README.md.
+rules:
+  - id: rag-compose-privileged-service
+    languages: [yaml]
+    severity: MEDIUM
+    message: >-
+      This service runs privileged, which gives it every capability and the
+      host's devices. Drop `privileged: true` and add only the capabilities it needs.
+    paths:
+      include: ["docker-compose*.yml"]
+    patterns:
+      - pattern-inside: |
+          services:
+            ...
+      - pattern: "privileged: true"
+  - id: rag-compose-docker-socket-mount
+    languages: [yaml]
+    severity: MEDIUM
+    message: >-
+      This service mounts the Docker socket, which gives it control of the
+      host's Docker daemon. Remove the mount.
+    paths:
+      include: ["docker-compose*.yml"]
+    patterns:
+      - pattern-inside: |
+          services:
+            ...
+      - pattern-regex: (/var/run/docker\.sock(?=:)|source:\s*["']?/var/run/docker\.sock)
+  - id: rag-compose-no-new-privileges-missing
+    languages: [yaml]
+    severity: MEDIUM
+    message: >-
+      This service has no `security_opt` entry `no-new-privileges:true`, so its
+      processes can gain privileges through setuid binaries. Add it.
+    paths:
+      include: ["docker-compose*.yml"]
+    patterns:
+      - pattern-inside: |
+          services:
+            ...
+      - pattern-either:
+          - pattern: |
+              $SERVICE:
+                ...
+                image: $IMAGE
+                ...
+          - pattern: |
+              $SERVICE:
+                ...
+                build: $BUILD
+                ...
+      - pattern-not: |
+          $SERVICE:
+            ...
+            security_opt:
+              - ...
+              - "no-new-privileges:true"
+              - ...
+            ...
+      - focus-metavariable: $SERVICE
+  - id: rag-compose-seccomp-or-selinux-disabled
+    languages: [yaml]
+    severity: MEDIUM
+    message: >-
+      This service turns off seccomp or SELinux labelling, which removes a
+      kernel-level guard. Remove the `security_opt` entry.
+    paths:
+      include: ["docker-compose*.yml"]
+    patterns:
+      - pattern-inside: |
+          services:
+            ...
+      - pattern-inside: |
+          security_opt:
+            ...
+      - pattern-regex: (seccomp|label)[:=](unconfined|disable)

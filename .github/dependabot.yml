@@ -39,3 +39,12 @@ updates:
       # by hand to the plain X.Y.Z tag and run the full verify suite
       # (bash scripts/verify/stack.sh run). See #530.
       - dependency-name: "semitechnologies/weaviate"
+
+  # Moves the commit-SHA pins of the actions in every workflow, with their
+  # version comments. The scan tools in security-scan.yml (the Semgrep image
+  # digest and the OSV-Scanner, gitleaks and Trivy versions and sha256 sums)
+  # are not actions and are updated by hand (#1230).
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
