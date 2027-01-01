@@ -71,6 +71,9 @@ python3 "$REPO_ROOT/scripts/tests/test_version_agreement.py"
 check "the first-party version strings name the same release (#605)" $?
 python3 "$REPO_ROOT/scripts/tests/test_ci_workflow.py"
 check "the CI workflow runs the verify suite on every pull request (#24)" $?
+# The security-scan workflow, its Compose rules and its High/Critical gate (#1230).
+python3 "$REPO_ROOT/scripts/tests/test_security_scan_workflow.py"
+check "the security scans run pinned tools on every pull request and gate on High and Critical findings (#1230)" $?
 python3 "$REPO_ROOT/scripts/tests/test_prepush.py"
 check "the stack-free pre-push gate rejects stale images, skipped checks and empty discovery (#506, #538)" $?
 python3 "$REPO_ROOT/scripts/tests/test_prepush_implementation.py"

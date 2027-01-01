@@ -1,0 +1,316 @@
+# Free security scans on every pull request to develop and every push to
+# develop (#1230): Semgrep CE (code, with our own Compose rules in
+# .semgrep/compose-rules.yml), OSV-Scanner (the lock files), gitleaks (the
+# whole git history) and Trivy (the checkout, and the api and ui images built
+# here). See "Security scans" in README.md.
+#
+# Each job writes every finding, at every severity, as SARIF, uploads it to
+# code scanning (Security > Code scanning) and keeps it as a run artifact, and
+# only then runs scripts/security_gate.py, which fails the job only on High or
+# Critical findings that aren't in .github/security-baseline.json (the first
+# scan's findings, triaged in their own issues). These checks are not
+# required yet.
+#
+# The actions below are pinned to commit SHAs, which Dependabot moves. The
+# scan tools are pinned by hand: Semgrep by image digest, the others by
+# release version and the sha256 the release publishes, checked before use.
+name: Security scan
+on:
+  pull_request:
+    branches: [develop]
+  push:
+    branches: [develop]
+
+# Superseded runs waste minutes; use the PR number for pull requests and the branch ref for develop pushes.
+concurrency:
+  group: security-scan-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  semgrep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      # semgrep/semgrep 1.190.0 (multi-arch index digest).
+      SEMGREP_IMAGE: semgrep/semgrep@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Registry rules for the languages here (p/default carries the shell
+      # rules; there is no p/bash) and our own Compose rules, which are
+      # MEDIUM and never gate. Findings never fail this step; the gate does.
+      - name: Scan with Semgrep
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$GITHUB_WORKSPACE:/src" -w /src "$SEMGREP_IMAGE" \
+            semgrep scan --metrics=off \
+              --config p/default --config p/python --config p/javascript \
+              --config p/typescript --config p/dockerfile \
+              --config .semgrep/compose-rules.yml \
+              --sarif-output=semgrep.sarif --json-output=semgrep.json
+
+      - name: Upload SARIF to code scanning
+        if: ${{ !cancelled() && hashFiles('semgrep.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+      - name: Keep the findings as an artifact
+        if: ${{ !cancelled() && hashFiles('semgrep.sarif') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-scan-semgrep
+          path: |
+            semgrep.sarif
+            semgrep.json
+          retention-days: 14
+
+      - name: Fail on new High or Critical findings
+        run: python3 scripts/security_gate.py semgrep semgrep.json --baseline .github/security-baseline.json
+
+  osv-scanner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      OSV_VERSION: 2.8.1
+      # The published sha256 of osv-scanner_linux_amd64 in the v2.8.1 release.
+      OSV_SHA256: 57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install OSV-Scanner
+        run: |
+          bin="$RUNNER_TEMP/osv-scanner"
+          curl -fsSL -o "$bin" \
+            "https://github.com/google/osv-scanner/releases/download/v$OSV_VERSION/osv-scanner_linux_amd64"
+          echo "$OSV_SHA256  $bin" | sha256sum -c -
+          chmod +x "$bin"
+
+      # Exit 1 means vulnerabilities were found, which the gate judges; any
+      # other non-zero exit is a scan error and fails the step.
+      - name: Scan the lock files
+        run: |
+          scan() {
+            set +e
+            "$RUNNER_TEMP/osv-scanner" scan source \
+              -L api/requirements.txt -L mcp/requirements.txt -L ui/package-lock.json \
+              "$@"
+            status=$?
+            set -e
+            if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then
+              echo "osv-scanner failed with exit code $status" >&2
+              exit "$status"
+            fi
+          }
+          scan --format json --output-file osv.json
+          scan --format sarif --output-file osv.sarif
+
+      - name: Upload SARIF to code scanning
+        if: ${{ !cancelled() && hashFiles('osv.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: osv.sarif
+          category: osv-scanner
+
+      - name: Keep the findings as an artifact
+        if: ${{ !cancelled() && hashFiles('osv.sarif') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-scan-osv-scanner
+          path: |
+            osv.sarif
+            osv.json
+          retention-days: 14
+
+      - name: Fail on new High or Critical findings
+        run: python3 scripts/security_gate.py osv osv.json --baseline .github/security-baseline.json
+
+  gitleaks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      # The published sha256 of gitleaks_8.30.1_linux_x64.tar.gz in the v8.30.1 release.
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The whole history, not only the PR's commits.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install gitleaks
+        run: |
+          tarball="$RUNNER_TEMP/gitleaks.tar.gz"
+          curl -fsSL -o "$tarball" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "$GITLEAKS_SHA256  $tarball" | sha256sum -c -
+          tar -xzf "$tarball" -C "$RUNNER_TEMP" gitleaks
+          rm -f "$tarball"
+
+      # --redact keeps secret values out of the log and the report;
+      # .gitleaksignore is read when it exists.
+      - name: Scan the git history
+        run: |
+          "$RUNNER_TEMP/gitleaks" git --redact --no-banner --exit-code 0 \
+            --report-format sarif --report-path gitleaks.sarif .
+
+      - name: Upload SARIF to code scanning
+        if: ${{ !cancelled() && hashFiles('gitleaks.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: gitleaks.sarif
+          category: gitleaks
+
+      - name: Keep the findings as an artifact
+        if: ${{ !cancelled() && hashFiles('gitleaks.sarif') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-scan-gitleaks
+          path: gitleaks.sarif
+          retention-days: 14
+
+      - name: Fail on any new leaked secret
+        run: python3 scripts/security_gate.py gitleaks gitleaks.sarif --baseline .github/security-baseline.json
+
+  trivy-fs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      TRIVY_VERSION: 0.77.0
+      # The published sha256 of trivy_0.77.0_Linux-64bit.tar.gz in the v0.77.0 release.
+      TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Trivy
+        run: |
+          tarball="$RUNNER_TEMP/trivy.tar.gz"
+          curl -fsSL -o "$tarball" \
+            "https://github.com/aquasecurity/trivy/releases/download/v$TRIVY_VERSION/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "$TRIVY_SHA256  $tarball" | sha256sum -c -
+          tar -xzf "$tarball" -C "$RUNNER_TEMP" trivy
+          rm -f "$tarball"
+
+      # Known CVEs in the lock files and Dockerfile misconfiguration.
+      - name: Scan the checkout
+        run: |
+          "$RUNNER_TEMP/trivy" fs --scanners vuln,misconfig \
+            --format json --output trivy-fs.json .
+          "$RUNNER_TEMP/trivy" convert --format sarif --output trivy-fs.sarif trivy-fs.json
+
+      - name: Upload SARIF to code scanning
+        if: ${{ !cancelled() && hashFiles('trivy-fs.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+
+      - name: Keep the findings as an artifact
+        if: ${{ !cancelled() && hashFiles('trivy-fs.sarif') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-scan-trivy-fs
+          path: |
+            trivy-fs.sarif
+            trivy-fs.json
+          retention-days: 14
+
+      - name: Fail on new High or Critical findings
+        run: python3 scripts/security_gate.py trivy trivy-fs.json --baseline .github/security-baseline.json
+
+  trivy-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [api, ui]
+    defaults:
+      run:
+        shell: bash
+    env:
+      IMAGE: ${{ matrix.image }}
+      TRIVY_VERSION: 0.77.0
+      # The published sha256 of trivy_0.77.0_Linux-64bit.tar.gz in the v0.77.0 release.
+      TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Trivy
+        run: |
+          tarball="$RUNNER_TEMP/trivy.tar.gz"
+          curl -fsSL -o "$tarball" \
+            "https://github.com/aquasecurity/trivy/releases/download/v$TRIVY_VERSION/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "$TRIVY_SHA256  $tarball" | sha256sum -c -
+          tar -xzf "$tarball" -C "$RUNNER_TEMP" trivy
+          rm -f "$tarball"
+
+      - name: Build the image
+        run: docker build -t "rag-docker-$IMAGE:scan" "./$IMAGE"
+
+      - name: Scan the image
+        run: |
+          "$RUNNER_TEMP/trivy" image --scanners vuln \
+            --format json --output "trivy-image-$IMAGE.json" "rag-docker-$IMAGE:scan"
+          "$RUNNER_TEMP/trivy" convert --format sarif \
+            --output "trivy-image-$IMAGE.sarif" "trivy-image-$IMAGE.json"
+
+      - name: Upload SARIF to code scanning
+        if: ${{ !cancelled() && hashFiles(format('trivy-image-{0}.sarif', matrix.image)) != '' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: trivy-image-${{ matrix.image }}.sarif
+          category: trivy-image-${{ matrix.image }}
+
+      - name: Keep the findings as an artifact
+        if: ${{ !cancelled() && hashFiles(format('trivy-image-{0}.sarif', matrix.image)) != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-scan-trivy-image-${{ matrix.image }}
+          path: |
+            trivy-image-${{ matrix.image }}.sarif
+            trivy-image-${{ matrix.image }}.json
+          retention-days: 14
+
+      - name: Fail on new High or Critical findings
+        run: python3 scripts/security_gate.py trivy "trivy-image-$IMAGE.json" --baseline .github/security-baseline.json
