@@ -39,7 +39,7 @@ from models.schemas import SaveAnswerConfigBody
 from routers import collections as collections_router
 from services import answer_config, audit, batch_write, collection_recovery, collection_writes
 from services import exporter, importer, metrics, ollama_client, packager, rag_pipeline, reference_source
-from services import anonymous_qa, input_filter, settings_store, tuning
+from services import anonymous_qa, input_filter, retrieval_gate, settings_store, tuning
 from services import weaviate_client as wc
 
 ORIGIN = "http://testserver"
@@ -53,9 +53,13 @@ FULL = {
     "handoff_reply": "Please write to the office.",
     "temperature": 0.1,
     "reference_source": "notes",
+    "min_retrieval_score": 0.5,  # below the test passages' 0.9: the answer call still runs (#1111)
 }
 EMPTY = {"rules": None, "scope": None, "out_of_scope_reply": None, "no_answer_reply": None,
-         "handoff_topics": [], "handoff_reply": None, "temperature": None, "reference_source": None}
+         "handoff_topics": [], "handoff_reply": None, "temperature": None, "reference_source": None,
+         "min_retrieval_score": None}
+# The passage tag of every question in these tests (#1111): run_query draws a new one each time.
+TAG = "0123456789abcdef"
 QUESTION = "When are you open?"
 BASES = {"end_user": rag_pipeline.SYNTHESIS_END_USER_SYSTEM,
          "engineer": rag_pipeline.SYNTHESIS_ENGINEER_SYSTEM}
@@ -124,6 +128,7 @@ class AnswerCase(unittest.TestCase):
         self.mock(wc, "hybrid_query", hybrid)
         Ollama.bodies = []
         self.mock(ollama_client.httpx, "AsyncClient", Ollama)
+        self.mock(retrieval_gate, "new_tag", lambda: TAG)
 
     def mock(self, target, name, *value):
         return self.stack.enter_context(patch.object(target, name, *value))
@@ -166,9 +171,15 @@ class AnswerCase(unittest.TestCase):
                 "stream": False, "options": {"num_ctx": settings.ollama_num_ctx},
                 "keep_alive": ollama_client.keep_alive()}
 
+    @staticmethod
+    def system(base):
+        """The answer call's system prompt with no answer settings: the built-in prompt and the passage notice (#1111)."""
+        return f"{base}\n\n{retrieval_gate.notice(TAG)}"
+
     def context(self, collection, response_format):
         where = "(source: doc.txt, chunk 0) " if response_format == "engineer" else ""
-        return f"Context:\n[1] {where}a passage of {collection}\n\nQuestion: {QUESTION}"
+        return (f'Context:\n<passage-{TAG} id="1">\n{where}a passage of {collection}\n</passage-{TAG}>'
+                f"\n\nQuestion: {QUESTION}")
 
 
 class StorageTests(AnswerCase):
@@ -290,7 +301,7 @@ class PromptTests(AnswerCase):
                     reformulate, answer = self.ask(response_format=response_format)
                     self.assertEqual(reformulate, self.today(rag_pipeline.REFORMULATE_SYSTEM,
                                                              f"Original question: {QUESTION}"))
-                    self.assertEqual(answer, self.today(base, self.context("Corpus", response_format)))
+                    self.assertEqual(answer, self.today(self.system(base), self.context("Corpus", response_format)))
 
     def test_a_temperature_alone_changes_only_the_answer_calls_options(self):
         for temperature in (0, 0.2):
@@ -299,7 +310,7 @@ class PromptTests(AnswerCase):
                 with self.subTest(temperature=temperature, response_format=response_format):
                     reformulate, answer = self.ask(response_format=response_format)
                     self.assertNotIn("temperature", reformulate["options"])
-                    expected = self.today(base, self.context("Corpus", response_format))
+                    expected = self.today(self.system(base), self.context("Corpus", response_format))
                     expected["options"]["temperature"] = temperature
                     self.assertEqual(answer, expected)
 
@@ -309,7 +320,7 @@ class PromptTests(AnswerCase):
             reformulate, answer = self.ask(response_format=response_format)
             self.assertEqual(reformulate["messages"][0]["content"], rag_pipeline.REFORMULATE_SYSTEM)
             system, user = (m["content"] for m in answer["messages"])
-            self.assertTrue(system.startswith(base + "\n\n"))
+            self.assertTrue(system.startswith(self.system(base) + "\n\n"))
             self.assertTrue(system.endswith("\n\n" + rag_pipeline.ANSWER_SETTINGS_END))
             places = [system.index(text) for text in (
                 "- billing\n- complaints", FULL["handoff_reply"], FULL["scope"], FULL["out_of_scope_reply"],
@@ -365,7 +376,7 @@ class IsolationTests(AnswerCase):
             self.assertEqual(text in system, text == rule, system)
         self.assertEqual(body["options"].get("temperature"), temperature)
         if rule is None:
-            self.assertEqual(system, BASES["end_user"])
+            self.assertEqual(system, self.system(BASES["end_user"]))
 
     def test_one_after_the_other(self):
         for name in ("Corpus", "Other", "Plain", "Other", "Corpus", "Plain"):

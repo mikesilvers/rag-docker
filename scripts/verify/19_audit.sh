@@ -22,6 +22,8 @@ check "test_audit.py registered regression checks" $?
 check "test_pii_patterns.py: the guardrail log's PII scrubber (#1115)" $?
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_input_filter.py)
 check "test_input_filter.py: the input filter, question limits, spending cap and alerts (#1110)" $?
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_retrieval_gate.py)
+check "test_retrieval_gate.py: the retrieval gate, minimum score and tagged passages (#1111)" $?
 
 section "Who may read it"
 stack access

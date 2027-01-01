@@ -578,7 +578,7 @@ class QueryTests(ApiCase):
                 self.assertEqual((body["answer"], body["reference_text"]), ("an answer", None))
                 self.assertEqual(answers.Ollama.bodies, [
                     self.today(rag_pipeline.REFORMULATE_SYSTEM, f"Original question: {question}"),
-                    self.today(answers.BASES["end_user"],
+                    self.today(self.system(answers.BASES["end_user"]),
                                self.context(collection, "end_user").replace(answers.QUESTION, question))])
 
     def test_the_other_settings_still_apply(self):
