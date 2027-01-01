@@ -9,6 +9,7 @@ never logged or put in an error. RD-363 raises alerts for block spikes.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import time
 from datetime import datetime, timezone
@@ -21,6 +22,19 @@ _log = logging.getLogger(__name__)
 WEBHOOK_SECONDS = 5.0
 # Webhook tasks in flight, kept referenced until they end.
 _tasks: set = set()
+# True inside a webhook POST: httpx logs each request's URL at INFO, and
+# httpcore its host at DEBUG, so their lines from the POST are dropped.
+_sending = contextvars.ContextVar("alert_webhook_sending", default=False)
+
+
+class _HideWebhook(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not _sending.get()
+
+
+for _name in ("httpx", "httpcore.connection", "httpcore.http11", "httpcore.http2", "httpcore.proxy",
+              "httpcore.socks"):
+    logging.getLogger(_name).addFilter(_HideWebhook())
 
 
 def _body(kind: str, details: dict) -> dict:
@@ -31,6 +45,7 @@ def _body(kind: str, details: dict) -> dict:
 
 async def _post(body: dict) -> None:
     import httpx
+    _sending.set(True)                                # this task's context only
     try:
         async with httpx.AsyncClient(timeout=WEBHOOK_SECONDS, follow_redirects=False) as client:
             response = await client.post(settings.alert_webhook_url.get_secret_value(), json=body)

@@ -968,9 +968,11 @@ without the overlay below, nothing changes and nothing is sent.
 > above an answer ("Rivers 4:8"), never their text. Anthropic bills your account
 > for each question. Any signed-in user, an End User included, can ask
 > questions, and each question that reaches Claude makes two billed calls (its
-> rewrite and its answer). This platform limits neither their length nor their
-> number, so use a separate API key, in a workspace of its own with a spend
-> limit set in the Anthropic Console. With [anonymous
+> rewrite and its answer). Signed-in questions are limited in length and
+> number, and you can set a daily spending cap (see [Question limits and
+> spending cap](#question-limits-and-spending-cap)), but still use a separate
+> API key, in a workspace of its own with a spend limit set in the Anthropic
+> Console. With [anonymous
 > questions](#anonymous-questions-one-collection) turned on
 > (`docker-compose.anonymous-qa.yml`), visitors with no account can also ask the
 > one opened collection: their questions reach Claude and are billed to you too,
@@ -1160,6 +1162,90 @@ Good to know:
   LAN mode included, nginx doesn't see clients' own addresses (see [Things to
   know](#things-to-know)), so expect them to share one address, and the
   per-address limit to be one limit they share.
+
+## Question limits and spending cap
+
+Each question is checked before any model sees it (#1110). These checks run on
+`POST /query` (the Query page and the API) and on [anonymous
+questions](#anonymous-questions-one-collection); tuning, the gold standard and
+document preparation are unchanged.
+
+**Characters.** The question is normalized (Unicode NFC), and characters no
+question needs are dealt with:
+
+- Invisible ones are removed: zero-width spaces and joiners, direction
+  overrides, soft hyphens, tag characters, a byte-order mark, and control
+  characters other than tab and newline. Line and paragraph separators become
+  newlines. An emoji joined with a zero-width joiner is split into its emoji.
+- Private-use, unassigned and unpaired surrogate code points are refused:
+  `422 QUESTION_CHARACTERS_REFUSED`, with the reason in its detail.
+- A word that mixes Latin letters with Cyrillic or Greek ones, as look-alike
+  text does ("pаypal" with a Cyrillic "а"), is refused: `422
+  QUESTION_MIXED_SCRIPT`. Words in one alphabet each pass, in any language. A
+  unit written with the Greek mu (`μg`) is such a word: write it with the micro
+  sign (`µg`) or as `ug`.
+- A long run of base64, hex, percent-encoding or `\u` escapes is let through,
+  and written as a guardrail event.
+
+**Limits on signed-in questions** (`POST /query`):
+
+| Variable | Default | Allowed | What it limits |
+|---|---|---|---|
+| `QUERY_MAX_QUESTION_CHARS` | 4000 | 0-100000 | characters in a question, counted as sent; over it `422 QUESTION_TOO_LONG` |
+| `QUERY_PER_USER_PER_MINUTE` | 30 | 0-100000 | questions from one account (all its sessions, or all a service principal's keys) in any 60 seconds; over it `429 USER_RATE_LIMITED` |
+| `QUERY_PER_ADDRESS_PER_MINUTE` | 60 | 0-100000 | questions from one client address in any 60 seconds; over it `429 ADDRESS_RATE_LIMITED` |
+
+`0` turns a limit off. A `429` has a `Retry-After` header, and a refused
+question isn't counted. The counts are kept in the API's memory, so a restart
+clears them. Client addresses come from the proxy (`X-Real-IP`), so the notes
+on shared addresses under [anonymous
+questions](#anonymous-questions-one-collection) apply here too.
+
+**Daily spending cap (hosted Claude only).** With the [hosted Claude
+model](#hosted-claude-anthropic-api) you can stop answering once a day's calls
+have cost a set amount:
+
+| Variable | Default | Allowed | What it does |
+|---|---|---|---|
+| `DAILY_SPEND_CAP_USD` | 0 (off) | 0-1000000 | the most the answer model's calls may cost per UTC day, in US dollars |
+| `ANTHROPIC_INPUT_USD_PER_MTOK` | 0 | 0-10000 | your price per million input tokens (cache writes and reads count at this price too) |
+| `ANTHROPIC_OUTPUT_USD_PER_MTOK` | 0 | 0-10000 | your price per million output tokens |
+
+Set them in your shell or `.env`; `docker-compose.anthropic.yml` passes them
+on. With a cap above 0 both prices must be above 0, or the API doesn't start.
+Take them from Anthropic's pricing page for your model: the cost is worked out
+here from each call's token counts, so it is an estimate, and Anthropic's bill
+is what counts. Once today's total reaches the cap, questions answer `503
+SPEND_CAP_REACHED` with a `Retry-After` of the seconds to midnight UTC
+(anonymous questions get their usual busy reply), and no call is sent. Calls
+already under way when the cap is reached still finish and count, so the total
+can pass the cap a little. The total is in `./uploads/spend/spend.json`; if it
+is damaged, no hosted call is sent and the API logs the file's path: remove
+the file to start today's count again. The cap covers every call to the
+answer model, tuning and the gold standard included.
+
+**Alerts.** When the cap is reached, the API logs one `ERROR` line starting
+`Alert spend_cap:` and writes a guardrail event. Set `ALERT_WEBHOOK_URL` to an
+`http://` or `https://` URL, in your shell or `.env`, and each alert is also
+POSTed there as JSON: `{"kind": "spend_cap", "day": "YYYY-MM-DD", "details":
+{"spent_usd": ..., "cap_usd": ...}, "at": "<UTC time>"}`. An alert never holds a
+question, a passage or an answer. The POST is tried once, with a 5-second
+timeout, and redirects aren't followed; a failure is one `WARNING` line. The
+URL is treated as a secret: it is never logged or shown. It is off by default.
+
+**Answer length.** `ANSWER_MAX_TOKENS` (0 to 16000, default 0: no limit) caps
+the tokens the answer model may write in each call. With Ollama, an answer
+that reaches it is returned cut short. With hosted Claude it replaces the
+16000-token default, and an answer that reaches it fails as incomplete
+(`502`); Claude's thinking counts towards it, so don't set it low there.
+
+**Guardrail events.** Each refusal, and each question that had characters
+removed or held an encoded run, writes a guardrail event of the `input_filter`
+gate (see [Audit log](#audit-log)). Its reason is one of `too_long`,
+`surrogate`, `private_use`, `unassigned`, `mixed_script`, `user_rate_limited`,
+`address_rate_limited` and `spend_cap` (refused), `invisible_removed` and
+`encoded_run` (let through), or `alert.spend_cap` for the alert. An anonymous
+question's event keeps only its gate, decision, reason and collection.
 
 ## Workflow
 
@@ -2066,6 +2152,14 @@ The API's settings are environment variables. Most are set in the api service's 
 | `AUDIT_LOG_MAX_BYTES` | `10485760` (10 MiB) | The size at which `audit.jsonl` is rotated; at least 4096 |
 | `AUDIT_LOG_KEEP` | `10` | How many rotated audit files are kept (1-1000); the oldest beyond them is deleted |
 | `GUARDRAIL_LOG_RETENTION_DAYS` | `30` | How many UTC days of guardrail event files are kept, today included (1-3650); older ones are deleted (#1115) |
+| `QUERY_MAX_QUESTION_CHARS` | `4000` | Characters in a signed-in question, 0 to 100000; `0` is no limit. See [Question limits and spending cap](#question-limits-and-spending-cap) (#1110) |
+| `QUERY_PER_USER_PER_MINUTE` | `30` | Signed-in questions from one account in any 60 seconds, 0 to 100000; `0` is no limit |
+| `QUERY_PER_ADDRESS_PER_MINUTE` | `60` | Signed-in questions from one client address in any 60 seconds, 0 to 100000; `0` is no limit |
+| `ANSWER_MAX_TOKENS` | `0` | The most tokens the answer model may write per call, 0 to 16000; `0` is no limit (hosted Claude: its default 16000) |
+| `DAILY_SPEND_CAP_USD` | `0` | The hosted answer model's daily spending cap in US dollars, 0 to 1000000; `0` is off. With `ANSWER_LLM_PROVIDER=anthropic` it needs the two prices below above 0. Set by `docker-compose.anthropic.yml` from your shell or `.env` |
+| `ANTHROPIC_INPUT_USD_PER_MTOK` | `0` | Your price per million input tokens, 0 to 10000, for the spending cap. Set by `docker-compose.anthropic.yml` |
+| `ANTHROPIC_OUTPUT_USD_PER_MTOK` | `0` | Your price per million output tokens, 0 to 10000, for the spending cap. Set by `docker-compose.anthropic.yml` |
+| `ALERT_WEBHOOK_URL` | empty | An `http://` or `https://` URL that operator alerts are POSTed to as JSON; empty is off. A secret: never logged. Anything else stops the API |
 | `PREPARATION_DIR` | `/app/preparation` | Container path of the preparation area, the `rag_preparation` volume |
 | `MAX_PREPARATION_BYTES` | `21474836480` (20 GiB) | The most the preparation area may hold, raw and prepared documents together; at least 1048576. Checked before each upload and each prepared part is written; uploads and preparation running at the same time may pass it briefly. Over it, `PREPARATION_STORAGE_FULL` |
 | `HF_HUB_OFFLINE` | `1` | Keeps the image's pre-cached sentence-transformers model from contacting huggingface.co; set to `0` only if you change the model and want it downloaded at runtime |

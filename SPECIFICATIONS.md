@@ -620,7 +620,8 @@ and recovery never copy the folder.
 open or the setting unusable, 404 `NOT_FOUND`; a browser request from another site (an `Origin` not this host, or
 `Sec-Fetch-Site` other than `same-origin` or `none`), 403 `CROSS_ORIGIN_REFUSED`; the collection or the copy it was made
 from restricted, or the access store unreadable, the same 404; the trimmed question empty or too long, 422
-`QUESTION_EMPTY` or `QUESTION_TOO_LONG` (`detail.max_chars`); a limit, 429 (below); the usage file unusable, 503
+`QUESTION_EMPTY` or `QUESTION_TOO_LONG` (`detail.max_chars`); the characters and look-alike words (§2.10), 422
+`QUESTION_CHARACTERS_REFUSED` or `QUESTION_MIXED_SCRIPT`, or `QUESTION_EMPTY` if nothing is left; a limit, 429 (below); the usage file unusable, 503
 `SERVICE_UNAVAILABLE`; the collection missing or Weaviate unreadable, the same 404; then §3.1.4's query with the
 collection's saved retrieval settings, the `end_user` format and citations only with `show_sources`. A pipeline failure
 is that 503; no refusal names the collection or the cause. Success: `{"answer", "reference_text", "citations"}`
@@ -639,6 +640,80 @@ its minute is over.
 question, an answer or an address. The proxy's location (§2.2) has `access_log off` and a 64k body limit.
 
 **Verify.** `scripts/tests/test_anonymous_qa.py`, in suite 17 (§10).
+
+---
+
+### 2.10 Input Filter and Limits (#1110)
+
+Each question on `POST /query` (§3.1.4) and `POST /anonymous-qa/query` (§2.9) is checked before any model sees it, by
+`api/services/input_filter.py`. Tuning, the gold standard, preparation and the reference lookup are unchanged. README
+"Question limits and spending cap" is the guide.
+
+**Order on `POST /query`**, before anything else the handler does: the length, on the question as sent; the audit
+note, as before; the characters and look-alike words, whose cleaned text replaces the question from here on; the rate
+limits; then the access and collection checks and the pipeline, as before. A call without a request (in-process)
+skips the rate limits.
+
+**Length.** `QUERY_MAX_QUESTION_CHARS` 4000 (0-100000, 0 = off). Over it, 422 `QUESTION_TOO_LONG`, `The question is
+longer than <limit> characters.`, `detail.max_chars`, as on the anonymous route.
+
+**Characters.** The question is normalized to NFC, then each code point by its Unicode category: `Cs` (a lone
+surrogate) refused as `surrogate`, `Co` as `private_use`, `Cn` (unassigned in the API's Python, Unicode 14.0 in the
+image) as `unassigned`; `Cc` other than tab and newline, and `Cf` (zero-width characters, joiners, bidi controls, the
+soft hyphen, tag characters, the BOM), removed; `Zl` and `Zp` replaced by a newline; variation selectors (U+FE00 to
+U+FE0F, U+E0100 to U+E01EF) removed, except U+FE0E and U+FE0F right after a kept symbol (`So`), a digit, `#` or `*`;
+everything else, letters and marks of every script, kept. The first refused code point refuses the question: 422
+`QUESTION_CHARACTERS_REFUSED`, `detail.reason`. A question with anything removed is flagged `invisible_removed`.
+
+**Look-alike words.** A word (a maximal run of letters and marks) holding a Latin letter and a Cyrillic or Greek one,
+by the first word of each letter's Unicode name, is refused: 422 `QUESTION_MIXED_SCRIPT`, no detail, never the word.
+A word of Cyrillic and Greek alone passes. The Greek mu (U+03BC) in `μg` is such a word; the micro sign (U+00B5) isn't
+a Greek letter by name and passes.
+
+**Encoded runs** pass, flagged `encoded_run`: 40 or more base64 characters (`A-Z a-z 0-9 + /` or `- _`, then up to two
+`=`) with a digit, a lower-case and an upper-case letter; 32 or more hex digits, optionally after `0x`; 8 or more
+`%XX`; 4 or more `\uXXXX` or `\xXX` in a row.
+
+**Rate limits** (`POST /query` only). `QUERY_PER_USER_PER_MINUTE` 30 and `QUERY_PER_ADDRESS_PER_MINUTE` 60 (0-100000,
+0 = off), in a sliding 60 s window in memory shared with §2.9's limiter (`api/services/rate_window.py`). Under one
+lock, the principal's count (its `user_id`: a person's sessions and a service principal's keys share it) and then
+the address's (`X-Real-IP`, else the connection's address): 429 `USER_RATE_LIMITED` or `ADDRESS_RATE_LIMITED`, with
+`Retry-After` until the oldest counted question leaves the window. A refused question counts toward nothing.
+
+**On the anonymous route** the characters and look-alike words are checked after its own empty and length checks; the
+cleaned text is trimmed again, and 422 `QUESTION_EMPTY` if nothing is left; then its limiter, unchanged. The rate
+limits above don't apply there.
+
+**Daily spending cap** (`api/services/spend.py`). `DAILY_SPEND_CAP_USD` 0 (0-1000000, 0 = off),
+`ANTHROPIC_INPUT_USD_PER_MTOK` and `ANTHROPIC_OUTPUT_USD_PER_MTOK` 0 (0-10000): with `ANSWER_LLM_PROVIDER=anthropic`
+and a cap above 0, both prices must be above 0 or the API doesn't start. With the cap on, every hosted answer-model
+call (whatever started it) first checks today's (UTC) total in `<upload_dir>/spend/spend.json` (`{"day", "usd",
+"alerted"}`, written atomically; a file from an earlier day counts as 0): at or over the cap the call isn't sent and
+fails with reason `spend_cap`. After each call the API answered, its cost is added: (input + cache-write + cache-read
+tokens) × the input price + output tokens × the output price, over one million. A file that can't be read, or doesn't
+hold exactly those keys and types, refuses every hosted call with an ERROR line naming it (remove it to start today's
+count again). Calls already sent when the cap is reached finish and are added. `POST /query` answers the cap 503
+`SPEND_CAP_REACHED`, `Retry-After` to the next UTC midnight; the anonymous route its 503 `SERVICE_UNAVAILABLE`. The
+first addition of a day that reaches the cap raises the `spend_cap` alert, once a day.
+
+**Alerts** (`api/services/alerts.py`). An alert is one ERROR line `Alert <kind>: <key=value ...>` and a guardrail
+block event `alert.<kind>`; with `ALERT_WEBHOOK_URL` set (an `http://` or `https://` URL with a host, at most 2000
+characters, no spaces or control characters, else the API doesn't start, with a message that doesn't show it), also a
+background POST of `{"kind", "day", "details", "at"}`: 5 s, no redirects followed, no retry, a failure one WARNING
+with its type or status. The URL is a secret: never logged (httpx's own lines for the POST are dropped), in an
+error or in the audit log. `details` carry numbers and short codes, never a question, a passage or an answer.
+
+**Answer tokens.** `ANSWER_MAX_TOKENS` 0 (0-16000, 0 = no cut). Above 0, the answer model's Ollama calls send
+`options.num_predict` and the Anthropic calls send it as `max_tokens` instead of 16000 (an answer cut by it is
+`incomplete`, 502). The build model's calls are unchanged.
+
+**Guardrail events** (§3.1.9), gate `input_filter`, written with `request=` on `/query` (the question as sent, scrubbed,
+except for `too_long`) and `anonymous=True` on the anonymous route: block `too_long`, `surrogate`, `private_use`,
+`unassigned`, `mixed_script`, `user_rate_limited`, `address_rate_limited`, `spend_cap`, `alert.spend_cap`; pass
+`invisible_removed`, `encoded_run` (one event each). Nothing is written for an unchanged, unflagged question, or for
+the anonymous route's own refusals.
+
+**Verify.** `scripts/tests/test_input_filter.py`, in suite 19 (§10).
 
 ---
 
@@ -1597,6 +1672,12 @@ written. `401` and `403` are never used: they mean the caller's own login.
 | any other status | **502** `ANSWER_MODEL_ERROR` | `request_refused` |
 | the model declined | **502** `ANSWER_MODEL_ERROR` | `declined` |
 | the answer is cut off or has no text | **502** `ANSWER_MODEL_ERROR` | `incomplete` |
+
+**The input filter and limits (§2.10, #1110)** answer, before any retrieval: **422** `QUESTION_TOO_LONG` (over
+`QUERY_MAX_QUESTION_CHARS`, `detail.max_chars`), **422** `QUESTION_CHARACTERS_REFUSED` (`detail.reason`: `surrogate`,
+`private_use` or `unassigned`), **422** `QUESTION_MIXED_SCRIPT`, **429** `USER_RATE_LIMITED` or `ADDRESS_RATE_LIMITED`
+(`Retry-After`). With the hosted model's daily spending cap reached, **503** `SPEND_CAP_REACHED`, `detail`
+`{"collection"}`, `Retry-After` to the next UTC midnight, and no call is sent.
 
 **RAG pipeline (internal steps):**
 1. Reformat user question for retrieval using the answer LLM (`ANSWER_LLM_MODEL`, else `LLM_MODEL`; `llama3.1:8b` by default) (Section 6.1 prompt).
@@ -2840,8 +2921,12 @@ Standard error codes:
 | `COLLECTION_NOT_OPENABLE` | 409 | `PUT /anonymous-qa/settings`: the collection is a staging or recovery copy (§2.9, #1109) |
 | `COLLECTION_RESTRICTED` | 409 | `PUT /anonymous-qa/settings`: only some accounts may use the collection (#606); open its access first (§2.9, #1109) |
 | `QUESTION_EMPTY` | 422 | `POST /anonymous-qa/query`: the trimmed question is empty (§2.9, #1109) |
-| `QUESTION_TOO_LONG` | 422 | `POST /anonymous-qa/query`: the trimmed question is longer than `ANONYMOUS_QA_MAX_QUESTION_CHARS` (`detail.max_chars`) (§2.9, #1109) |
-| `ADDRESS_RATE_LIMITED` | 429 | `POST /anonymous-qa/query`: `ANONYMOUS_QA_PER_ADDRESS_PER_MINUTE` questions from this client address in the last 60 s; `Retry-After` (§2.9, #1109) |
+| `QUESTION_TOO_LONG` | 422 | `POST /anonymous-qa/query`: the trimmed question is longer than `ANONYMOUS_QA_MAX_QUESTION_CHARS` (`detail.max_chars`) (§2.9, #1109); `POST /query`: the question as sent is longer than `QUERY_MAX_QUESTION_CHARS` (§2.10, #1110) |
+| `QUESTION_CHARACTERS_REFUSED` | 422 | `POST /query` or `POST /anonymous-qa/query`: a surrogate, private-use or unassigned code point (`detail.reason`) (§2.10, #1110) |
+| `QUESTION_MIXED_SCRIPT` | 422 | `POST /query` or `POST /anonymous-qa/query`: a word mixes Latin letters with Cyrillic or Greek ones (§2.10, #1110) |
+| `USER_RATE_LIMITED` | 429 | `POST /query`: `QUERY_PER_USER_PER_MINUTE` questions from this principal in the last 60 s; `Retry-After` (§2.10, #1110) |
+| `SPEND_CAP_REACHED` | 503 | `POST /query`: the hosted answer model's `DAILY_SPEND_CAP_USD` is reached for today (UTC); `Retry-After` to the next midnight (§2.10, #1110) |
+| `ADDRESS_RATE_LIMITED` | 429 | `POST /anonymous-qa/query`: `ANONYMOUS_QA_PER_ADDRESS_PER_MINUTE` questions from this client address in the last 60 s; `Retry-After` (§2.9, #1109); `POST /query`: `QUERY_PER_ADDRESS_PER_MINUTE` (§2.10, #1110) |
 | `RATE_LIMITED` | 429 | `POST /anonymous-qa/query`: `ANONYMOUS_QA_PER_MINUTE` questions from all addresses in the last 60 s; `Retry-After` (§2.9, #1109) |
 | `DAILY_LIMIT_REACHED` | 429 | `POST /anonymous-qa/query`: `ANONYMOUS_QA_PER_DAY` questions today (UTC); `Retry-After` to the next midnight (§2.9, #1109) |
 | `TOO_MANY_RUNNING` | 429 | `POST /anonymous-qa/query`: `ANONYMOUS_QA_MAX_RUNNING` anonymous questions are being answered; `Retry-After: 5` (§2.9, #1109) |
@@ -4601,6 +4686,21 @@ The hosted answer model (#1105, §2.8) adds four API container settings:
 
 With `ollama` the last three are neither read nor checked.
 
+The input filter and limits (#1110, §2.10) add eight API container settings:
+
+| Setting | Default | Accepted values |
+|---|---|---|
+| `QUERY_MAX_QUESTION_CHARS` | `4000` | 0 to 100000; 0 turns the `POST /query` length check off |
+| `QUERY_PER_USER_PER_MINUTE` | `30` | 0 to 100000; 0 turns the per-principal limit off |
+| `QUERY_PER_ADDRESS_PER_MINUTE` | `60` | 0 to 100000; 0 turns the per-address limit off |
+| `ANSWER_MAX_TOKENS` | `0` | 0 to 16000; 0 is no cut (the Anthropic calls send 16000) |
+| `DAILY_SPEND_CAP_USD` | `0` | 0 to 1000000, finite; 0 is off. With `anthropic` and a cap above 0, both prices below must be above 0 |
+| `ANTHROPIC_INPUT_USD_PER_MTOK` | `0` | 0 to 10000, finite |
+| `ANTHROPIC_OUTPUT_USD_PER_MTOK` | `0` | 0 to 10000, finite |
+| `ALERT_WEBHOOK_URL` | empty | Empty, or an `http://` or `https://` URL with a host, at most 2000 characters, no spaces or control characters; a secret |
+
+A value outside its range fails API startup with `Settings refused: <NAME> must be <low> to <high>`.
+
 An invalid API container setting (any setting of `api/config.py`, such as `AUTH_COOKIE_SECURE`, `RAG_LAN_MODE`,
 `AUDIT_LOG_QUESTIONS` or `MAX_ZIP_MEMBERS`) stops API startup: the API writes one line per invalid setting to standard
 error, `Settings refused: <reason>`, without the value given and with no traceback, and exits 1 (#555). The `.env`
@@ -4756,6 +4856,10 @@ rag-docker/
 │   │   ├── job_lists.py         # The running and recent jobs a caller may list (#617)
 │   │   ├── audit.py             # The audit log: records, rotation, reading, the request middleware (#29); guardrail events (#1115)
 │   │   ├── pii_patterns.py      # Pattern PII scrubber for guardrail questions (#1115)
+│   │   ├── input_filter.py      # Question characters, look-alike words and /query limits (#1110)
+│   │   ├── rate_window.py       # The one-minute window the question limits share (#1110)
+│   │   ├── spend.py             # The hosted answer model's daily spending cap (#1110)
+│   │   ├── alerts.py            # Operator alerts: log line, guardrail event, optional webhook (#1110)
 │   │   ├── importer.py          # Import job: validation order, conflicts, atomicity
 │   │   ├── model_bundle.py      # Ollama manifest + blob copy, both directions
 │   │   ├── tuning.py            # Re-chunk / re-embed / re-index, staged rebuilds
@@ -5868,6 +5972,13 @@ Two-step verification (#607). These are ticked once the tests reviewer's full `s
   *Evidence: `test_pii_patterns.py`; `test_audit.py` `GuardrailEventTests`, `GuardrailRetentionTests`,
   `GuardrailCountTests`, `MiddlewareTests.test_query_question_is_pii_scrubbed` (suite 19); `audit_stack.py access`
   (suite 19).*
+- [ ] The input filter and limits (#1110, §2.10): questions cleaned to NFC with invisible characters removed, refused
+  code points and look-alike words answered 422 on both question routes, encoded runs let through and flagged;
+  `/query`'s length and per-principal and per-address limits with `Retry-After`; the hosted model's daily spending cap
+  answered 503 with no call sent and its alert raised once a day; the webhook secret never logged; `ANSWER_MAX_TOKENS`
+  on both model clients; each decision a guardrail event of `input_filter`. Ticked once the tests reviewer's full run
+  passes.
+  *Evidence: `test_input_filter.py` (suite 19).*
 - [x] Records survive an API restart, which writes a new `system.start` (with `RAG_ALLOW_RESTART=1`).
   *Evidence: `audit_stack.py restart-prepare` and `restart-verify` (suite 19).*
 - [x] The Audit page: an engineer-only entry in the nav's Admin menu (after Service keys) and route; the records and paging; filters applied and

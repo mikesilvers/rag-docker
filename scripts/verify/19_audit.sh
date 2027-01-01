@@ -20,6 +20,8 @@ section "Audit units: records, rotation, writers, settings, jobs, middleware, AP
 check "test_audit.py registered regression checks" $?
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_pii_patterns.py)
 check "test_pii_patterns.py: the guardrail log's PII scrubber (#1115)" $?
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_input_filter.py)
+check "test_input_filter.py: the input filter, question limits, spending cap and alerts (#1110)" $?
 
 section "Who may read it"
 stack access
