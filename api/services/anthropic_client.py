@@ -17,7 +17,7 @@ import logging
 import re
 
 from config import settings
-from services import telemetry
+from services import spend, telemetry
 
 _log = logging.getLogger(__name__)
 
@@ -49,7 +49,8 @@ _STOPS = {"end_turn", "max_tokens", "stop_sequence", "tool_use", "pause_turn",
 class AnswerModelError(Exception):
     """The hosted model gave no usable answer. `reason` is one of `unavailable`,
     `rate_limited`, `key_refused`, `billing`, `model_not_found`,
-    `request_refused`, `declined` and `incomplete`."""
+    `request_refused`, `declined`, `incomplete` and `spend_cap` (today's
+    DAILY_SPEND_CAP_USD is reached, or its file can't be used: services/spend.py)."""
 
     def __init__(self, reason: str):
         super().__init__(reason)
@@ -89,7 +90,8 @@ async def _send(sdk, system: str, user: str):
         client._custom_headers = {}
         return await client.messages.create(
             model=settings.anthropic_model,
-            max_tokens=MAX_TOKENS,
+            # ANSWER_MAX_TOKENS above 0 caps the answer (#1110); a cut one is `incomplete`.
+            max_tokens=settings.answer_max_tokens or MAX_TOKENS,
             system=system,
             messages=[{"role": "user", "content": user}],
         )
@@ -124,6 +126,7 @@ def _failed_call(sdk, exc: Exception) -> AnswerModelError:
 @telemetry.traced("anthropic.chat")
 async def chat(system: str, user: str) -> str:
     """The hosted model's reply to one system and one user text, or AnswerModelError."""
+    await spend.check()         # raises AnswerModelError("spend_cap"), already logged (#1110)
     sdk = await asyncio.to_thread(_sdk)
     failure = None
     try:
@@ -137,6 +140,8 @@ async def chat(system: str, user: str) -> str:
         failure = _failed_call(sdk, exc)
     if failure is not None:
         raise failure           # outside the handler, so it doesn't carry the SDK's exception
+    # Every answered call is counted, whatever its stop reason (#1110).
+    await spend.add(getattr(message, "usage", None))
     if stop == "refusal":
         raise _failure("declined", "refusal", 200, request_id)
     if stop != "end_turn" or not text.strip():

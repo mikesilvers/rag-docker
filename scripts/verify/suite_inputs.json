@@ -258,7 +258,12 @@
       "files": [
         "IMPLEMENTATION.md",
         "exports/.gitkeep",
+        "scripts/tests/test_anonymous_qa.py",
+        "scripts/tests/test_answer_config.py",
+        "scripts/tests/test_anthropic_answer.py",
         "scripts/tests/test_audit.py",
+        "scripts/tests/test_batch_recovery.py",
+        "scripts/tests/test_input_filter.py",
         "scripts/tests/test_pii_patterns.py",
         "ui/src/pages/AuditPage.tsx"
       ]

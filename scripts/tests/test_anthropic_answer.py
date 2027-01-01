@@ -682,6 +682,9 @@ class OverlayTests(unittest.TestCase):
             "      ANSWER_LLM_PROVIDER: anthropic",
             '      ANTHROPIC_MODEL: "${ANTHROPIC_MODEL:-}"',
             "      ANTHROPIC_API_KEY_FILE: /run/secrets/anthropic_api_key",
+            '      DAILY_SPEND_CAP_USD: "${DAILY_SPEND_CAP_USD:-0}"',              # #1110
+            '      ANTHROPIC_INPUT_USD_PER_MTOK: "${ANTHROPIC_INPUT_USD_PER_MTOK:-0}"',
+            '      ANTHROPIC_OUTPUT_USD_PER_MTOK: "${ANTHROPIC_OUTPUT_USD_PER_MTOK:-0}"',
             "    secrets:", "      - anthropic_api_key",
             "secrets:", "  anthropic_api_key:",
             '    file: "${ANTHROPIC_API_KEY_FILE:?set it to the path of the file that holds your Anthropic API key}"'])

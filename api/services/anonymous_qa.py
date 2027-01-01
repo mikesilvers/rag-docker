@@ -23,23 +23,20 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
 import os
 import time
 from collections import deque
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from config import settings
-from services import settings_store
+from services import rate_window, settings_store
 from services.collection_writes import canonical
 from services.folder_sync import sync_folder as _sync_folder  # shared helper (#488)
 
 log = logging.getLogger(__name__)
 
 _FOLDER = "anonymous_qa"
-WINDOW = 60.0                      # seconds, for the per-address and per-minute limits
+WINDOW = rate_window.WINDOW        # seconds, for the per-address and per-minute limits
 RUNNING_RETRY = 5                  # Retry-After when too many are being answered
 
 # The (modification time, size) of the last unusable settings file logged, so
@@ -68,14 +65,8 @@ def _now() -> float:
     return time.time()
 
 
-def _today(now: float) -> str:
-    return datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d")
-
-
-def _seconds_to_midnight(now: float) -> int:
-    moment = datetime.fromtimestamp(now, timezone.utc)
-    midnight = (moment + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    return max(1, math.ceil((midnight - moment).total_seconds()))
+_today = rate_window.utc_day
+_seconds_to_midnight = rate_window.seconds_to_midnight
 
 
 # ── The setting ──────────────────────────────────────────────────────────────
@@ -189,15 +180,9 @@ def _write_usage(today: str, questions: int) -> None:
 
 # ── The limits ───────────────────────────────────────────────────────────────
 
-@dataclass(frozen=True)
-class Refusal:
-    code: str
-    message: str
-    retry_after: int
-
-
-def _retry(oldest: float, now: float) -> int:
-    return max(1, math.ceil(oldest + WINDOW - now))
+# The shared window (services/rate_window.py, #1110), under the names used here.
+Refusal = rate_window.Refusal
+_retry = rate_window.retry_after
 
 
 class Limiter:
@@ -206,7 +191,7 @@ class Limiter:
 
     def __init__(self):
         self._lock = asyncio.Lock()
-        self.per_address: dict[str, deque] = {}
+        self.per_address = rate_window.Windows()
         self.window: deque = deque()
         self.running = 0
 
@@ -214,12 +199,7 @@ class Limiter:
         since = now - WINDOW
         while self.window and self.window[0] <= since:
             self.window.popleft()
-        for address in list(self.per_address):
-            times = self.per_address[address]
-            while times and times[0] <= since:
-                times.popleft()
-            if not times:
-                del self.per_address[address]
+        self.per_address.prune(now)
 
     async def admit(self, address: str) -> Refusal | None:
         """None when the question is admitted: it is counted, today's count is
@@ -230,10 +210,9 @@ class Limiter:
             now = _now()
             today = _today(now)
             self._prune(now)
-            mine = self.per_address.get(address, ())
-            if len(mine) >= settings.anonymous_qa_per_address_per_minute:
+            if self.per_address.count(address) >= settings.anonymous_qa_per_address_per_minute:
                 return Refusal("ADDRESS_RATE_LIMITED", "Too many questions from your address. "
-                               "Wait a minute and try again.", _retry(mine[0], now))
+                               "Wait a minute and try again.", _retry(self.per_address.oldest(address), now))
             if len(self.window) >= settings.anonymous_qa_per_minute:
                 return Refusal("RATE_LIMITED", "Too many questions are being asked right now. "
                                "Wait a minute and try again.", _retry(self.window[0], now))
@@ -245,7 +224,7 @@ class Limiter:
                 return Refusal("TOO_MANY_RUNNING", "Too many questions are being answered right now. "
                                "Try again in a few seconds.", RUNNING_RETRY)
             await asyncio.to_thread(_write_usage, today, count + 1)
-            self.per_address.setdefault(address, deque()).append(now)
+            self.per_address.add(address, now)
             self.window.append(now)
             self.running += 1
             return None

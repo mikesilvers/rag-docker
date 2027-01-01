@@ -182,6 +182,45 @@ def check_query(operator_ok):
         request("POST", "/auth/logout", token=admin)
 
 
+def check_input_filter(operator_ok):
+    """The testing reviewer's addition (#1110): on the running stack, POST
+    /query refuses a question over QUERY_MAX_QUESTION_CHARS (4000, as
+    docker-compose.yml sets it), one with a private-use character and one with
+    a word mixing Latin and Cyrillic, each before any model call, and each
+    refusal is counted as an input_filter guardrail block."""
+    def blocks(admin):
+        status, raw, _ = code("GET", "/audit/guardrail-blocks?days=2", token=admin)
+        expect(status == 200, "/audit/guardrail-blocks answered {}".format(status))
+        return sum(day["by_gate"].get("input_filter", 0) for day in json.loads(raw)["counts"])
+
+    admin = role_token("engineer")
+    try:
+        before = blocks(admin)
+        token = role_token("end_user")
+        missing = "VfyAuditNoSuch" + secrets.token_hex(3)
+        wrong = []
+        for question, status_code, error, detail in (
+                ("x" * 4001, 422, "QUESTION_TOO_LONG", {"max_chars": 4000}),
+                ("What is \ue000 here?", 422, "QUESTION_CHARACTERS_REFUSED", {"reason": "private_use"}),
+                ("Log in to p\u0430ypal", 422, "QUESTION_MIXED_SCRIPT", None)):
+            status, raw, _ = code("POST", "/query", {"question": question, "collection": missing}, token=token)
+            body = json.loads(raw) if raw else {}
+            got = body.get("error", {}) if isinstance(body, dict) else {}
+            if (status, got.get("code"), got.get("detail")) != (status_code, error, detail):
+                wrong.append("{} -> {} {} {}".format(error, status, got.get("code"), got.get("detail")))
+        # A question the filter passes goes on to the collection check.
+        status, raw, _ = code("POST", "/query", {"question": "x" * 4000, "collection": missing}, token=token)
+        if status != 404:
+            wrong.append("a 4000-character question -> {} {}".format(status, error_code(raw)))
+        request("POST", "/auth/logout", token=token)
+        after = blocks(admin)
+        if after - before != 3:
+            wrong.append("input_filter blocks went from {} to {}, not up by 3".format(before, after))
+        expect(not wrong, "; ".join(wrong))
+    finally:
+        request("POST", "/auth/logout", token=admin)
+
+
 def check_jobs(operator_ok):
     """A collection created, ingested into, exported (encrypted) and deleted."""
     expect(operator_ok, "creates a collection, so it runs only on the verify project")

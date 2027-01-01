@@ -39,7 +39,7 @@ from models.schemas import SaveAnswerConfigBody
 from routers import collections as collections_router
 from services import answer_config, audit, batch_write, collection_recovery, collection_writes
 from services import exporter, importer, metrics, ollama_client, packager, rag_pipeline, reference_source
-from services import anonymous_qa, settings_store, tuning
+from services import anonymous_qa, input_filter, settings_store, tuning
 from services import weaviate_client as wc
 
 ORIGIN = "http://testserver"
@@ -397,6 +397,8 @@ class RouteCase(AnswerCase):
             store.create_user(username, role, passwords.generate_password(), bootstrap=not store.is_set_up(),
                               must_change_password=False)
         self.mock(metrics, "record", AsyncMock())
+        # A fresh /query limiter (#1110): a module's questions would pass 30 a minute.
+        self.mock(input_filter, "limiter", input_filter.QueryLimiter())
         self.client = TestClient(app, raise_server_exceptions=False)
         self.addCleanup(self.client.close)
 

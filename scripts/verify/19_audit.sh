@@ -20,6 +20,8 @@ section "Audit units: records, rotation, writers, settings, jobs, middleware, AP
 check "test_audit.py registered regression checks" $?
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_pii_patterns.py)
 check "test_pii_patterns.py: the guardrail log's PII scrubber (#1115)" $?
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_input_filter.py)
+check "test_input_filter.py: the input filter, question limits, spending cap and alerts (#1110)" $?
 
 section "Who may read it"
 stack access
@@ -32,6 +34,8 @@ stack sessions
 check "a login, a failed login (anonymous, the typed username) and a logout, each with actor, role and address" $?
 stack query
 check "a query is recorded with its parameters and without its question text" $?
+stack input-filter
+check "POST /query refuses an overlong question, a private-use character and a mixed-script word, each counted as an input_filter block (#1110)" $?
 stack jobs
 check "collection create and delete; an ingest and an encrypted export, each accepted and ended with the same job id" $?
 stack refused
