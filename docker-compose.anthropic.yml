@@ -24,6 +24,12 @@
 # - ANTHROPIC_MODEL: a Claude model ID. Default: claude-opus-5-5.
 # The key is read when the API starts: after changing it, add --force-recreate api.
 #
+# A daily spending cap (#1110), off by default: DAILY_SPEND_CAP_USD (0-1000000)
+# in USD per UTC day, counted from your prices per million tokens,
+# ANTHROPIC_INPUT_USD_PER_MTOK and ANTHROPIC_OUTPUT_USD_PER_MTOK (0-10000, both
+# needed with a cap). At the cap no question is sent to Anthropic until
+# midnight UTC.
+#
 # See README "Hosted Claude (Anthropic API)".
 services:
   api:
@@ -31,6 +37,9 @@ services:
       ANSWER_LLM_PROVIDER: anthropic
       ANTHROPIC_MODEL: "${ANTHROPIC_MODEL:-}"
       ANTHROPIC_API_KEY_FILE: /run/secrets/anthropic_api_key
+      DAILY_SPEND_CAP_USD: "${DAILY_SPEND_CAP_USD:-0}"
+      ANTHROPIC_INPUT_USD_PER_MTOK: "${ANTHROPIC_INPUT_USD_PER_MTOK:-0}"
+      ANTHROPIC_OUTPUT_USD_PER_MTOK: "${ANTHROPIC_OUTPUT_USD_PER_MTOK:-0}"
     secrets:
       - anthropic_api_key
 secrets:

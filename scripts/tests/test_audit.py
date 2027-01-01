@@ -1522,6 +1522,68 @@ class GuardrailCountTests(AuditTestCase):
         self.assertNotIn("question_gate", self.get("/audit").text)
 
 
+class GuardrailBoundTests(AuditTestCase):
+    """A day file grows to at most GUARDRAIL_LOG_MAX_BYTES_PER_DAY (#1110 review):
+    past it, events are counted in memory, not written, with one WARNING a day."""
+
+    def setUp(self):
+        super().setUp()
+        for target in (patch.object(audit, "_dropped", {}), patch.object(audit, "_dropped_warned", set()),
+                       patch.object(settings, "guardrail_log_max_bytes_per_day", 65536)):
+            target.start()
+            self.addCleanup(target.stop)
+
+    def fill(self, day, size):
+        self.audit_dir.mkdir(mode=0o700, exist_ok=True)
+        (self.audit_dir / f"guardrail-{day}.jsonl").write_bytes(b"{}\n" * (size // 3))
+
+    def test_past_the_bound_events_are_counted_not_written(self):
+        today = audit._utc_today().isoformat()
+        self.fill(today, 65536 - 10)
+        path = self.audit_dir / f"guardrail-{today}.jsonl"
+        before = path.stat().st_size
+        failed = audit._failed
+        with self.assertLogs(audit._log.name, "WARNING") as logs:
+            self.assertFalse(audit.guardrail("input_filter", "block", "x"))
+            self.assertFalse(audit.guardrail("input_filter", "block", "x", anonymous=True))
+            self.assertFalse(audit.guardrail("question_gate", "pass", "x"))
+        self.assertEqual(path.stat().st_size, before)
+        self.assertEqual(audit._failed, failed)
+        self.assertEqual(len(logs.output), 1)                      # one WARNING a day
+        self.assertIn("GUARDRAIL_LOG_MAX_BYTES_PER_DAY", logs.output[0])
+        self.assertIn(path.name, logs.output[0])
+        (counts,) = audit.guardrail_block_counts(1)
+        self.assertEqual((counts["blocks"], counts["by_gate"]["input_filter"]), (2, 2))
+        self.assertEqual(counts["by_gate"]["question_gate"], 0)    # a pass isn't a block
+
+    def test_under_the_bound_events_are_written(self):
+        self.assertTrue(audit.guardrail("input_filter", "block", "x"))
+        (path,) = self.audit_dir.glob("guardrail-*.jsonl")
+        self.assertLessEqual(path.stat().st_size, 65536)
+        self.assertEqual(audit._dropped, {})
+
+    def test_the_sweep_drops_old_counts(self):
+        audit._dropped.update({("2026-11-30", "input_filter", "block"): 4,
+                               ("2026-12-31", "input_filter", "block"): 2})
+        audit._dropped_warned.update({"2026-11-30", "2026-12-31"})
+        with patch.object(settings, "guardrail_log_retention_days", 30):
+            audit.sweep_guardrail_files(today=date(2026, 12, 31))
+        self.assertEqual(audit._dropped, {("2026-12-31", "input_filter", "block"): 2})
+        self.assertEqual(audit._dropped_warned, {"2026-12-31"})
+
+    def test_setting_range(self):
+        self.assertEqual(config.Settings().guardrail_log_max_bytes_per_day, 52428800)
+        for value in (65535, 10737418241, 0):
+            with self.subTest(value=value), self.assertRaises(ValidationError) as caught:
+                config.Settings(guardrail_log_max_bytes_per_day=value)
+            self.assertIn("GUARDRAIL_LOG_MAX_BYTES_PER_DAY must be 65536 to 10737418240", str(caught.exception))
+        for value in (65536, 10737418240):
+            self.assertEqual(config.Settings(guardrail_log_max_bytes_per_day=value).guardrail_log_max_bytes_per_day,
+                             value)
+        root = Path(API_DIR).parent
+        self.assertIn('GUARDRAIL_LOG_MAX_BYTES_PER_DAY: "52428800"', (root / "docker-compose.yml").read_text())
+
+
 class VocabularyTests(unittest.TestCase):
     def test_every_audited_route_is_in_the_telemetry_route_vocabulary(self):
         # #577 item 2: a missing route is labelled "unmatched" in spans and metrics.

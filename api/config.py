@@ -1,5 +1,6 @@
 import re
 import sys
+from urllib.parse import urlsplit
 
 from pydantic import SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource
@@ -16,6 +17,29 @@ _ANONYMOUS_LIMITS = {
     "anonymous_qa_max_running": (1, 32),
     "anonymous_qa_max_question_chars": (1, 4000),
 }
+# The input filter's and the answer's limits and the spending cap (#1110); 0 turns each off.
+_INPUT_LIMITS = {
+    "query_max_question_chars": (0, 100000),
+    "query_per_user_per_minute": (0, 100000),
+    "query_per_address_per_minute": (0, 100000),
+    "answer_max_tokens": (0, 16000),
+    "daily_spend_cap_usd": (0, 1000000),
+    "anthropic_input_usd_per_mtok": (0, 10000),
+    "anthropic_output_usd_per_mtok": (0, 10000),
+}
+
+
+def _webhook_url(url: str) -> bool:
+    """http:// or https:// with a host, at most 2000 characters, no spaces or
+    control characters."""
+    if len(url) > 2000 or any(ord(c) <= 0x20 or ord(c) == 0x7f for c in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and bool(host)
 
 
 class _WithoutComposeKeys(PydanticBaseSettingsSource):
@@ -160,6 +184,26 @@ class Settings(BaseSettings):
     # Guardrail events (#1115) are kept in day files (guardrail-YYYY-MM-DD.jsonl,
     # beside audit.jsonl) for this many UTC days, today included, then deleted.
     guardrail_log_retention_days: int = 30
+    # A day file grows to at most this many bytes (#1110): past it, that day's
+    # events are counted in memory, not written.
+    guardrail_log_max_bytes_per_day: int = 50 * 1024 * 1024
+    # The input filter (#1110), on POST /query: the characters in a question,
+    # and questions admitted per signed-in user and per client address in any
+    # 60 seconds (in memory). 0 turns each off.
+    query_max_question_chars: int = 4000
+    query_per_user_per_minute: int = 30
+    query_per_address_per_minute: int = 60
+    # The most tokens an answer may have (#1110): Ollama's num_predict for the
+    # answer model, the Anthropic API's max_tokens. 0: the model's own limit.
+    answer_max_tokens: int = 0
+    # The hosted model's daily spending cap in USD, per UTC day (#1110,
+    # services/spend.py), from the operator's prices per million tokens. 0: off.
+    daily_spend_cap_usd: float = 0.0
+    anthropic_input_usd_per_mtok: float = 0.0
+    anthropic_output_usd_per_mtok: float = 0.0
+    # Where operator alerts are POSTed as JSON (#1110, services/alerts.py).
+    # Empty: no webhook. A secret: a URL can hold a token.
+    alert_webhook_url: SecretStr = SecretStr("")
     # The preparation area (#638): raw documents uploaded for preparation and
     # their prepared parts, in the rag_preparation volume, until deleted.
     preparation_dir: str = "/app/preparation"
@@ -252,6 +296,14 @@ class Settings(BaseSettings):
             raise ValueError("GUARDRAIL_LOG_RETENTION_DAYS must be 1 to 3650")
         return value
 
+    @field_validator("guardrail_log_max_bytes_per_day")
+    @classmethod
+    def _guardrail_day_bytes(cls, value):
+        # Room for the longest event (a 2,000-character question), up to 10 GiB.
+        if not 65536 <= value <= 10 * 1024 ** 3:
+            raise ValueError("GUARDRAIL_LOG_MAX_BYTES_PER_DAY must be 65536 to 10737418240")
+        return value
+
     @field_validator("anonymous_qa_per_address_per_minute", "anonymous_qa_per_minute", "anonymous_qa_per_day",
                      "anonymous_qa_max_running", "anonymous_qa_max_question_chars")
     @classmethod
@@ -259,6 +311,24 @@ class Settings(BaseSettings):
         low, high = _ANONYMOUS_LIMITS[info.field_name]
         if not low <= value <= high:
             raise ValueError(f"{info.field_name.upper()} must be {low} to {high}")
+        return value
+
+    @field_validator(*_INPUT_LIMITS)
+    @classmethod
+    def _input_limits(cls, value, info):
+        # Also refuses nan and inf, which a float field accepts.
+        low, high = _INPUT_LIMITS[info.field_name]
+        if not low <= value <= high:
+            raise ValueError(f"{info.field_name.upper()} must be {low} to {high}")
+        return value
+
+    @field_validator("alert_webhook_url")
+    @classmethod
+    def _webhook(cls, value):
+        # The message never holds the URL, which can hold a token (#1110).
+        url = value.get_secret_value()
+        if url and not _webhook_url(url):
+            raise ValueError("ALERT_WEBHOOK_URL must be an http:// or https:// URL")
         return value
 
     @field_validator("answer_llm_provider", mode="before")
@@ -305,6 +375,15 @@ class Settings(BaseSettings):
         if self.rag_anonymous_qa and self.hosted_answers and self.anonymous_qa_per_day == 0:
             raise ValueError("RAG_ANONYMOUS_QA=true with ANSWER_LLM_PROVIDER=anthropic needs "
                              "ANONYMOUS_QA_PER_DAY above 0, a daily cap on paid questions")
+        return self
+
+    @model_validator(mode="after")
+    def _spend_prices(self):
+        # A cap is counted from the operator's prices (#1110).
+        if (self.hosted_answers and self.daily_spend_cap_usd > 0
+                and not (self.anthropic_input_usd_per_mtok > 0 and self.anthropic_output_usd_per_mtok > 0)):
+            raise ValueError("DAILY_SPEND_CAP_USD needs ANTHROPIC_INPUT_USD_PER_MTOK and "
+                             "ANTHROPIC_OUTPUT_USD_PER_MTOK above 0")
         return self
 
     @property
