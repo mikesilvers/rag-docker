@@ -182,6 +182,18 @@ services:
       # Guardrail decisions (#1115) go to day files beside audit.jsonl, each kept
       # GUARDRAIL_LOG_RETENTION_DAYS UTC days (1-3650), then deleted.
       GUARDRAIL_LOG_RETENTION_DAYS: "30"
+      # The input filter (#1110) on POST /query: QUERY_MAX_QUESTION_CHARS (0-100000)
+      # characters in a question, and questions per signed-in user and per client
+      # address in any 60 seconds (0-100000, in memory); 0 turns each off.
+      QUERY_MAX_QUESTION_CHARS: "4000"
+      QUERY_PER_USER_PER_MINUTE: "30"
+      QUERY_PER_ADDRESS_PER_MINUTE: "60"
+      # The most tokens an answer may have (0-16000); 0: the model's own limit.
+      ANSWER_MAX_TOKENS: "0"
+      # Operator alerts (#1110), such as the hosted model's spending cap, are
+      # also POSTed as JSON to this URL when it is set (off by default; no
+      # question or answer is sent). See README "Question limits and spending cap".
+      ALERT_WEBHOOK_URL: "${ALERT_WEBHOOK_URL:-}"
       # The preparation area (#638): raw documents and their prepared parts, in
       # the rag_preparation volume until deleted. MAX_PREPARATION_BYTES (20 GiB)
       # is the most they may hold together, checked before each upload and each

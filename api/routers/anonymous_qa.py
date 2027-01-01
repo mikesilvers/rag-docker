@@ -21,7 +21,7 @@ from auth.middleware import same_origin
 from config import settings
 from models.schemas import (AnonymousAnswer, AnonymousQaSettingsRequest, AnonymousQaSettingsResponse,
                             AnonymousQuestion)
-from services import anonymous_qa, audit, metrics, rag_pipeline, retrieval_config
+from services import anonymous_qa, audit, input_filter, metrics, rag_pipeline, retrieval_config
 from services import weaviate_client as wc
 from services.answer_config import InvalidAnswerSettings
 from services.anthropic_client import AnswerModelError
@@ -178,6 +178,15 @@ async def ask(body: AnonymousQuestion, request: Request):
     if len(question) > limit:
         return api_error(422, "QUESTION_TOO_LONG", f"The question is longer than {limit} characters.",
                          detail={"max_chars": limit})
+    # The input filter (#1110); its events keep only the gate, decision, reason and collection.
+    cleaned = input_filter.clean(question)
+    if cleaned.refused:
+        input_filter.block(cleaned.refused, anonymous=True, collection=name)
+        return input_filter.refusal_response(cleaned.refused)
+    input_filter.events(cleaned, anonymous=True, collection=name)
+    question = cleaned.text.strip()
+    if not question:
+        return api_error(422, "QUESTION_EMPTY", "The question is empty.")
 
     # The proxy sets X-Real-IP to the client's address; X-Forwarded-For is never read.
     address = request.headers.get("x-real-ip") or (request.client.host if request.client else None) or "unknown"
@@ -215,8 +224,10 @@ async def ask(body: AnonymousQuestion, request: Request):
         except rag_pipeline.ServiceUnavailable as exc:
             _unavailable(name, exc)
             return _busy()
-        except (AnswerModelError, InvalidAnswerSettings, InvalidReferenceSource):
+        except (AnswerModelError, InvalidAnswerSettings, InvalidReferenceSource) as exc:
             # Each is logged where it happened, without the question.
+            if isinstance(exc, AnswerModelError) and exc.reason == "spend_cap":
+                input_filter.block("spend_cap", anonymous=True, collection=name)
             return _busy()
         # A reply without a model call has no latency to count (#1107).
         if result["answer"] != result.get("reference_text"):

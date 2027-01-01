@@ -9,7 +9,7 @@ from auth import access
 
 from models.schemas import QueryRequest, QueryResponse
 from config import settings
-from services import audit, metrics, pii_patterns
+from services import audit, input_filter, metrics, pii_patterns, spend
 from services.answer_config import InvalidAnswerSettings
 from services.reference_source import InvalidReferenceSource
 from services import rag_pipeline
@@ -60,6 +60,15 @@ _HOSTED_FAILURES = {
 }
 
 
+def _spend_cap(collection: str) -> JSONResponse:
+    """Today's hosted spending cap is reached (#1110); services/spend.py logged a damaged file."""
+    response = api_error(503, "SPEND_CAP_REACHED", "The question was not answered: today's spending limit "
+                         "for the hosted answer model is reached. Try again after midnight UTC.",
+                         detail={"collection": collection})
+    response.headers["Retry-After"] = str(spend.seconds_to_midnight())
+    return response
+
+
 def _hosted_failure(collection: str, exc: AnswerModelError) -> JSONResponse:
     """The error for a failed hosted call; services/anthropic_client.py logged its cause."""
     status, code, message = _HOSTED_FAILURES[exc.reason]
@@ -72,11 +81,33 @@ def _hosted_failure(collection: str, exc: AnswerModelError) -> JSONResponse:
 # Unset, not null: a citation leaves out what isn't known of its origin (#1108).
 @router.post("", response_model=QueryResponse, response_model_exclude_unset=True)
 async def run_query(body: QueryRequest, request: Request = None):
+    # The input filter (#1110): the length first, on the question as sent.
+    limit = settings.query_max_question_chars
+    if limit and len(body.question) > limit:
+        input_filter.block("too_long", request=request, collection=body.collection)
+        return input_filter.too_long_response(limit)
     # The audit record's parameters (#29); the question only when the operator
     # turned AUDIT_LOG_QUESTIONS on, PII-scrubbed (#1115), and never the answer.
     audit.note(collection=body.collection, retrieval_mode=body.retrieval_mode, top_k=body.top_k,
                alpha=body.alpha, response_format=body.response_format, include_citations=body.include_citations,
                **({"question": pii_patterns.scrub(body.question)} if settings.audit_log_questions else {}))
+    # Its characters and words; the cleaned text is what is answered. The
+    # events hold the question as sent, scrubbed by audit.
+    sent = body.question
+    where = {"request": request, "question": sent, "collection": body.collection}
+    cleaned = input_filter.clean(sent)
+    if cleaned.refused:
+        input_filter.block(cleaned.refused, **where)
+        return input_filter.refusal_response(cleaned.refused)
+    input_filter.events(cleaned, **where)
+    body = body.model_copy(update={"question": cleaned.text})
+    # How often the caller asks (a call without a request, from code, isn't limited).
+    if request is not None:
+        refusal = await input_filter.limiter.admit(input_filter.principal_key(request),
+                                                   input_filter.address_of(request))
+        if refusal is not None:
+            input_filter.block(refusal.code.lower(), **where)
+            return input_filter.limited_response(refusal)
     # A collection the caller may not use answers as one that doesn't exist (#606).
     if not await access.check(request, body.collection):
         return api_error(404, "COLLECTION_NOT_FOUND", f"Collection '{body.collection}' not found.")
@@ -103,6 +134,9 @@ async def run_query(body: QueryRequest, request: Request = None):
         # The cause is logged, not sent (#373).
         return _unavailable(body.collection, exc)
     except AnswerModelError as exc:
+        if exc.reason == "spend_cap":
+            input_filter.block("spend_cap", **where)
+            return _spend_cap(body.collection)
         return _hosted_failure(body.collection, exc)
     except InvalidAnswerSettings:
         # Logged where it was read; an answer without the rules would be wrong (#1106).

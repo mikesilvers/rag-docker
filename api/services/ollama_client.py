@@ -40,10 +40,13 @@ async def embed(text: str) -> list[float]:
         return embeddings[0] if embeddings else []
 
 
-async def _chat(model: str, system: str, user: str, temperature: float | None = None) -> str:
+async def _chat(model: str, system: str, user: str, temperature: float | None = None,
+                num_predict: int | None = None) -> str:
     options = {"num_ctx": settings.ollama_num_ctx}
     if temperature is not None:          # 0 is a setting too
         options["temperature"] = temperature
+    if num_predict:                      # ANSWER_MAX_TOKENS (#1110); 0 sends none
+        options["num_predict"] = num_predict
     body = {
         "model": model,
         "messages": [
@@ -66,8 +69,9 @@ async def _chat(model: str, system: str, user: str, temperature: float | None = 
 @telemetry.traced("ollama.chat")
 async def chat(system: str, user: str, temperature: float | None = None) -> str:
     """A call to the answer model: query's reformulation and answer (#671). With
-    no temperature the model's own default applies, and none is sent (#1106)."""
-    return await _chat(settings.answer_model, system, user, temperature)
+    no temperature the model's own default applies, and none is sent (#1106).
+    ANSWER_MAX_TOKENS above 0 caps the tokens it writes (#1110)."""
+    return await _chat(settings.answer_model, system, user, temperature, settings.answer_max_tokens or None)
 
 
 @telemetry.traced("ollama.chat")
