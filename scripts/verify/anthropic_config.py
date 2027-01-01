@@ -22,11 +22,14 @@ OVERLAY = "docker-compose.anthropic.yml"
 MODES = (None, "docker-compose.lan.yml", "docker-compose.query-only.yml", "docker-compose.external-ollama.yml",
          "docker-compose.references.yml", "docker-compose.anonymous-qa.yml", "docker-compose.telemetry.yml")
 SETTINGS = {"ANSWER_LLM_PROVIDER": "anthropic", "ANTHROPIC_MODEL": "",
-            "ANTHROPIC_API_KEY_FILE": "/run/secrets/anthropic_api_key"}
+            "ANTHROPIC_API_KEY_FILE": "/run/secrets/anthropic_api_key",
+            # The daily spending cap and its prices (#1110), off by default.
+            "DAILY_SPEND_CAP_USD": "0", "ANTHROPIC_INPUT_USD_PER_MTOK": "0",
+            "ANTHROPIC_OUTPUT_USD_PER_MTOK": "0"}
 
 
 def compose(checkout, files, **extra):
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "RAG_", "ANTHROPIC_"))}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "RAG_", "ANTHROPIC_", "DAILY_SPEND_CAP_USD"))}
     args = [arg for name in files if name for arg in ("-f", os.path.join(checkout, name))]
     return subprocess.run(
         ["docker", "compose", "--env-file", os.devnull, "-p", PROJECT, *args, "config", "--format", "json"],

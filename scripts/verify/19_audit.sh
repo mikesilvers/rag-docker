@@ -34,6 +34,8 @@ stack sessions
 check "a login, a failed login (anonymous, the typed username) and a logout, each with actor, role and address" $?
 stack query
 check "a query is recorded with its parameters and without its question text" $?
+stack input-filter
+check "POST /query refuses an overlong question, a private-use character and a mixed-script word, each counted as an input_filter block (#1110)" $?
 stack jobs
 check "collection create and delete; an ingest and an encrypted export, each accepted and ended with the same job id" $?
 stack refused

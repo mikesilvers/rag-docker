@@ -42177,6 +42177,8 @@ stack sessions
 check "a login, a failed login (anonymous, the typed username) and a logout, each with actor, role and address" $?
 stack query
 check "a query is recorded with its parameters and without its question text" $?
+stack input-filter
+check "POST /query refuses an overlong question, a private-use character and a mixed-script word, each counted as an input_filter block (#1110)" $?
 stack jobs
 check "collection create and delete; an ingest and an encrypted export, each accepted and ended with the same job id" $?
 stack refused
@@ -42401,6 +42403,45 @@ def check_query(operator_ok):
                "the query's details are {}".format(item["details"]))
         expect(question not in audit_files(), "the question text is in the audit files")
         expect(records(admin, limit=1)["question_text_logged"] is False, "question text is said to be logged")
+    finally:
+        request("POST", "/auth/logout", token=admin)
+
+
+def check_input_filter(operator_ok):
+    """The testing reviewer's addition (#1110): on the running stack, POST
+    /query refuses a question over QUERY_MAX_QUESTION_CHARS (4000, as
+    docker-compose.yml sets it), one with a private-use character and one with
+    a word mixing Latin and Cyrillic, each before any model call, and each
+    refusal is counted as an input_filter guardrail block."""
+    def blocks(admin):
+        status, raw, _ = code("GET", "/audit/guardrail-blocks?days=2", token=admin)
+        expect(status == 200, "/audit/guardrail-blocks answered {}".format(status))
+        return sum(day["by_gate"].get("input_filter", 0) for day in json.loads(raw)["counts"])
+
+    admin = role_token("engineer")
+    try:
+        before = blocks(admin)
+        token = role_token("end_user")
+        missing = "VfyAuditNoSuch" + secrets.token_hex(3)
+        wrong = []
+        for question, status_code, error, detail in (
+                ("x" * 4001, 422, "QUESTION_TOO_LONG", {"max_chars": 4000}),
+                ("What is \ue000 here?", 422, "QUESTION_CHARACTERS_REFUSED", {"reason": "private_use"}),
+                ("Log in to p\u0430ypal", 422, "QUESTION_MIXED_SCRIPT", None)):
+            status, raw, _ = code("POST", "/query", {"question": question, "collection": missing}, token=token)
+            body = json.loads(raw) if raw else {}
+            got = body.get("error", {}) if isinstance(body, dict) else {}
+            if (status, got.get("code"), got.get("detail")) != (status_code, error, detail):
+                wrong.append("{} -> {} {} {}".format(error, status, got.get("code"), got.get("detail")))
+        # A question the filter passes goes on to the collection check.
+        status, raw, _ = code("POST", "/query", {"question": "x" * 4000, "collection": missing}, token=token)
+        if status != 404:
+            wrong.append("a 4000-character question -> {} {}".format(status, error_code(raw)))
+        request("POST", "/auth/logout", token=token)
+        after = blocks(admin)
+        if after - before != 3:
+            wrong.append("input_filter blocks went from {} to {}, not up by 3".format(before, after))
+        expect(not wrong, "; ".join(wrong))
     finally:
         request("POST", "/auth/logout", token=admin)
 
@@ -45282,11 +45323,14 @@ OVERLAY = "docker-compose.anthropic.yml"
 MODES = (None, "docker-compose.lan.yml", "docker-compose.query-only.yml", "docker-compose.external-ollama.yml",
          "docker-compose.references.yml", "docker-compose.anonymous-qa.yml", "docker-compose.telemetry.yml")
 SETTINGS = {"ANSWER_LLM_PROVIDER": "anthropic", "ANTHROPIC_MODEL": "",
-            "ANTHROPIC_API_KEY_FILE": "/run/secrets/anthropic_api_key"}
+            "ANTHROPIC_API_KEY_FILE": "/run/secrets/anthropic_api_key",
+            # The daily spending cap and its prices (#1110), off by default.
+            "DAILY_SPEND_CAP_USD": "0", "ANTHROPIC_INPUT_USD_PER_MTOK": "0",
+            "ANTHROPIC_OUTPUT_USD_PER_MTOK": "0"}
 
 
 def compose(checkout, files, **extra):
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "RAG_", "ANTHROPIC_"))}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "RAG_", "ANTHROPIC_", "DAILY_SPEND_CAP_USD"))}
     args = [arg for name in files if name for arg in ("-f", os.path.join(checkout, name))]
     return subprocess.run(
         ["docker", "compose", "--env-file", os.devnull, "-p", PROJECT, *args, "config", "--format", "json"],
