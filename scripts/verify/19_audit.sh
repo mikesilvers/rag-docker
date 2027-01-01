@@ -15,13 +15,15 @@ operator=""
 [ -n "$(volume_removal_refusal_reason)" ] || operator=--operator
 stack() { _rag_require_lock_owner; python3 ./audit_stack.py "$@" $operator; }
 
-section "Audit units: records, rotation, writers, settings, jobs, middleware, API, CSV, operator command"
+section "Audit units: records, rotation, writers, settings, jobs, middleware, API, CSV, operator command, guardrail events"
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_audit.py)
 check "test_audit.py registered regression checks" $?
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_pii_patterns.py)
+check "test_pii_patterns.py: the guardrail log's PII scrubber (#1115)" $?
 
 section "Who may read it"
 stack access
-check "End User and Developer get 403 on /audit and /audit.csv; an engineer-role key gets KEY_NOT_ALLOWED (and is recorded)" $?
+check "End User and Developer get 403 on /audit, /audit.csv and /audit/guardrail-blocks; an engineer-role key gets KEY_NOT_ALLOWED (and is recorded)" $?
 
 section "What is recorded"
 stack start-record

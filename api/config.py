@@ -157,6 +157,9 @@ class Settings(BaseSettings):
     # are kept (audit.jsonl.1 newest), the oldest beyond them deleted.
     audit_log_max_bytes: int = 10 * 1024 * 1024
     audit_log_keep: int = 10
+    # Guardrail events (#1115) are kept in day files (guardrail-YYYY-MM-DD.jsonl,
+    # beside audit.jsonl) for this many UTC days, today included, then deleted.
+    guardrail_log_retention_days: int = 30
     # The preparation area (#638): raw documents uploaded for preparation and
     # their prepared parts, in the rag_preparation volume, until deleted.
     preparation_dir: str = "/app/preparation"
@@ -240,6 +243,13 @@ class Settings(BaseSettings):
     def _rotation_keep(cls, value):
         if not 1 <= value <= 1000:
             raise ValueError("AUDIT_LOG_KEEP must be 1 to 1000")
+        return value
+
+    @field_validator("guardrail_log_retention_days")
+    @classmethod
+    def _guardrail_retention(cls, value):
+        if not 1 <= value <= 3650:
+            raise ValueError("GUARDRAIL_LOG_RETENTION_DAYS must be 1 to 3650")
         return value
 
     @field_validator("anonymous_qa_per_address_per_minute", "anonymous_qa_per_minute", "anonymous_qa_per_day",

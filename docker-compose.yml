@@ -179,6 +179,9 @@ services:
       AUDIT_LOG_QUESTIONS: "false"
       AUDIT_LOG_MAX_BYTES: "10485760"
       AUDIT_LOG_KEEP: "10"
+      # Guardrail decisions (#1115) go to day files beside audit.jsonl, each kept
+      # GUARDRAIL_LOG_RETENTION_DAYS UTC days (1-3650), then deleted.
+      GUARDRAIL_LOG_RETENTION_DAYS: "30"
       # The preparation area (#638): raw documents and their prepared parts, in
       # the rag_preparation volume until deleted. MAX_PREPARATION_BYTES (20 GiB)
       # is the most they may hold together, checked before each upload and each

@@ -120,7 +120,11 @@ anonymous questions to one collection (#1109).
   password, session cookie, API key, passphrase, export key, answer or
   document text, and
   records a query's question text only when the operator sets
-  `AUDIT_LOG_QUESTIONS=true`. Only AI Engineers' browser sessions can read it;
+  `AUDIT_LOG_QUESTIONS=true`, with email addresses, phone numbers, street
+  addresses and ID numbers replaced by a pattern scrubber. Guardrail events
+  (#1115) go to day files kept `GUARDRAIL_LOG_RETENTION_DAYS` (30), with the
+  question scrubbed the same way; an anonymous question's event names no
+  person, address or question. Only AI Engineers' browser sessions can read it;
   API keys can't. A record that can't be written doesn't stop the action; it
   is logged and counted. The proxy limits logins to 10 a minute per client
   address (a burst of 5), and repeated failed logins for one username from

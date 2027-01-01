@@ -3,7 +3,8 @@
 Append-only JSON Lines in `settings.audit_dir` (`/app/uploads/audit/` on the
 ingest_uploads volume): `audit.jsonl`, rotated by size to `audit.jsonl.1`
 (newest) ... `audit.jsonl.<keep>` (oldest), the oldest beyond that deleted.
-Nothing edits or deletes a record otherwise. SPECIFICATIONS.md §3.1.9.
+Nothing edits or deletes a record otherwise (guardrail
+day files, below, expire by age). SPECIFICATIONS.md §3.1.9.
 
 **What writes a record.** `AuditMiddleware` records each request to a route in
 ACTIONS once its answer has been sent: the actor from the server-side
@@ -47,6 +48,18 @@ user, so each attempt, accepted or failed, is its own record with that user as
 the actor and `details.method` (`totp` or `recovery`). A request with no live
 challenge names nobody and writes nothing. The login throttle and nginx's
 per-address limit bound how many can be written.
+
+**Guardrail events (#1115).** Each pass or block decision of an answer
+guardrail gate (`GATES`) is one line written by `guardrail()` to its own day
+file, `guardrail-YYYY-MM-DD.jsonl` (the UTC date of its time) in the same
+folder, under the same locks and with ids from the same sequence as
+`audit.jsonl`. The question it carries is PII-scrubbed (`pii_patterns.scrub`)
+and cut to GUARDRAIL_QUESTION_MAX; an event of the anonymous Q&A route keeps
+only its gate, decision, reason and collection (#1109). Day files are deleted
+once older than GUARDRAIL_LOG_RETENTION_DAYS (`sweep_guardrail_files`, every
+hour), which writes one `guardrail.expire` record; `audit.jsonl` keeps no time
+limit. `GET /audit` never lists them; `guardrail_block_counts` counts blocks
+per day and gate for `GET /audit/guardrail-blocks`.
 """
 from __future__ import annotations
 
@@ -62,10 +75,11 @@ import re
 import secrets
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from config import settings
+from services import pii_patterns
 
 _log = logging.getLogger("audit")
 
@@ -123,18 +137,21 @@ ACTIONS: dict[tuple[str, str], str] = {
     ("POST", "/auth/groups/{name}/delete"): "admin.group.delete",
     ("GET", "/audit"): "audit.view",
     ("GET", "/audit.csv"): "audit.download",
+    ("GET", "/audit/guardrail-blocks"): "audit.blocks",                    # #1115
 }
 # A refused use of a restricted collection on a route that has no action of its
 # own (#606); on an audited route the refusal is that route's record.
 ACCESS_REFUSED = "collection.access.refused"
 # An export package deleted after its download or when it expired (#677).
 PACKAGE_DELETE = "package.delete"
+# Guardrail day files deleted after GUARDRAIL_LOG_RETENTION_DAYS (#1115).
+GUARDRAIL_EXPIRE = "guardrail.expire"
 # The operator commands: python -m auth's (#25), and python -m loader's load (#670).
 OPERATOR_ACTIONS = ("bootstrap", "create-user", "reset-password", "set-role", "disable", "enable", "reset-mfa",
                     "load")
 # Every action name, for the API's filter and the UI's list.
 ALL_ACTIONS = tuple(sorted(set(ACTIONS.values()) | {"operator." + a for a in OPERATOR_ACTIONS}
-                          | {"system.start", ACCESS_REFUSED, PACKAGE_DELETE}))
+                          | {"system.start", ACCESS_REFUSED, PACKAGE_DELETE, GUARDRAIL_EXPIRE}))
 RESULTS = ("success", "refused", "error", "accepted", "succeeded", "failed", "interrupted")
 # A job's final status and the result its end record carries.
 JOB_RESULT = {"completed": "succeeded", "failed": "failed", "partial": "failed", "cancelled": "failed"}
@@ -142,6 +159,21 @@ KEYS = ("id", "time", "actor", "actor_kind", "role", "key_id", "client_ip", "act
         "result", "status_code", "job_id", "details")
 CSV_COLUMNS = KEYS[1:]
 ID = re.compile(r"\d{19}-[0-9a-f]{6}")
+# Guardrail events (#1115): the gates that decide pass or block, the record's
+# keys in order, and the day files' names.
+GATES = ("ingest_scan", "input_filter", "question_gate", "retrieval_gate", "output_filter", "grounding_check")
+DECISIONS = ("pass", "block")
+GUARDRAIL_KEYS = ("id", "time", "gate", "decision", "reason", "collection", "target", "actor", "actor_kind", "role",
+                  "key_id", "client_ip", "anonymous", "question", "question_truncated")
+GUARDRAIL_QUESTION_MAX = 2000
+GUARDRAIL_TARGET_MAX = 256
+GUARDRAIL_FILE = re.compile(r"guardrail-(\d{4}-\d{2}-\d{2})\.jsonl")
+GUARDRAIL_SWEEP_INTERVAL_S = 3600
+# A reason is a short code, never free text (so it can't carry a question).
+_REASON = re.compile(r"[a-z0-9][a-z0-9_.:-]{0,63}")
+# The anonymous Q&A route (#1109): not audited, so its gates' events are
+# recognised by the request's own method and path.
+ANONYMOUS_ROUTE = ("POST", "/anonymous-qa/query")
 # Enough of an error answer to read its envelope's code.
 _BODY_LIMIT = 64 * 1024
 
@@ -300,7 +332,10 @@ def _rotate(folder: Path) -> None:
     os.replace(folder / FILE, folder / f"{FILE}.1")
 
 
-def _append(fields: dict) -> None:
+def _write_line(keys: tuple, fields: dict, file_name, rotate: bool) -> None:
+    """Append one record of `keys` (in that order) under the locks, its id and
+    time assigned there. `file_name(time)` names the file; `rotate` applies
+    audit.jsonl's size rotation to it."""
     folder = Path(settings.audit_dir)
     with _lock:
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -308,10 +343,10 @@ def _append(fields: dict) -> None:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
             record_id, stamp = _next_id(folder)
-            record = {key: None for key in KEYS}
+            record = {key: None for key in keys}
             record.update(fields, id=record_id, time=stamp)
             line = (json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode()
-            fd = os.open(folder / FILE, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+            fd = os.open(folder / file_name(stamp), os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
             try:
                 end = os.fstat(fd).st_size
                 if end and os.pread(fd, 1, end - 1) != b"\n":
@@ -320,10 +355,14 @@ def _append(fields: dict) -> None:
                 size = os.fstat(fd).st_size
             finally:
                 os.close(fd)
-            if size >= settings.audit_log_max_bytes:
+            if rotate and size >= settings.audit_log_max_bytes:
                 _rotate(folder)
         finally:
             os.close(lock_fd)                        # releases the flock too
+
+
+def _append(fields: dict) -> None:
+    _write_line(KEYS, fields, lambda _stamp: FILE, rotate=True)
 
 
 def record(action: str, *, result: str, actor: str | None = None, actor_kind: str = "anonymous",
@@ -416,6 +455,152 @@ async def login_flusher() -> None:
         await asyncio.sleep(1)
         if _logins:
             await asyncio.to_thread(flush_logins, True)
+
+
+# ── guardrail events (#1115) ─────────────────────────────────────────────────
+
+def _guardrail_file(stamp: str) -> str:
+    return f"guardrail-{stamp[:10]}.jsonl"
+
+
+def _cut(text: str, limit: int) -> tuple[str, bool]:
+    return (text[:limit], True) if len(text) > limit else (text, False)
+
+
+def guardrail(gate: str, decision: str, reason: str, *, question: str | None = None,
+              collection: str | None = None, target: str | None = None, request=None,
+              anonymous: bool = False) -> bool:
+    """Write one guardrail decision to today's day file. A gate or decision not
+    in GATES or DECISIONS raises ValueError; nothing else does: a failure is
+    logged and counted and returns False, and the gate's decision stands.
+
+    `reason` is a short code (stored as `unrecognized` if it isn't one);
+    `question` is stored PII-scrubbed and cut; `target` is a name (a file or
+    source name), never content, scrubbed too. The actor comes from `request`
+    when given, else from the audited request in progress. An anonymous event
+    (`anonymous`, or a request to the anonymous Q&A route) keeps only the gate,
+    decision, reason and collection."""
+    global _failed
+    if gate not in GATES:
+        raise ValueError(f"unknown guardrail gate {gate!r}")
+    if decision not in DECISIONS:
+        raise ValueError(f"unknown guardrail decision {decision!r}")
+    try:
+        code = (reason or "").strip().lower() if isinstance(reason, str) else ""
+        fields = {"gate": gate, "decision": decision,
+                  "reason": code if _REASON.fullmatch(code) else "unrecognized",
+                  "collection": collection, "anonymous": False}
+        scope = getattr(request, "scope", None)
+        if scope is None:
+            ctx = _current.get()
+            scope = ctx["scope"] if ctx is not None else None
+        if anonymous or (scope is not None and (scope.get("method"), scope.get("path")) == ANONYMOUS_ROUTE):
+            fields["anonymous"] = True
+        else:
+            if scope is not None:
+                fields.update(_scope_actor(scope))
+            if question is not None:
+                text, cut = _cut(pii_patterns.scrub(str(question)), GUARDRAIL_QUESTION_MAX)
+                fields.update(question=text, question_truncated=cut)
+            if target is not None:
+                fields["target"] = _cut(pii_patterns.scrub(str(target)), GUARDRAIL_TARGET_MAX)[0]
+        _write_line(GUARDRAIL_KEYS, fields, _guardrail_file, rotate=False)
+        return True
+    except Exception as exc:                          # noqa: BLE001 - logged and counted, never raised
+        with _lock:
+            _failed += 1
+        _log.error("Could not write the guardrail event of %s: %s", gate, type(exc).__name__)
+        return False
+
+
+def _guardrail_files(folder: Path) -> dict[date, Path]:
+    """The day files in `folder` by date: only exact guardrail-YYYY-MM-DD.jsonl
+    names that are real dates."""
+    found = {}
+    try:
+        entries = list(folder.iterdir())
+    except FileNotFoundError:
+        return found
+    for path in entries:
+        name = GUARDRAIL_FILE.fullmatch(path.name)
+        if name is None:
+            continue
+        try:
+            found[date.fromisoformat(name.group(1))] = path
+        except ValueError:
+            continue
+    return found
+
+
+def _utc_today() -> date:
+    return datetime.now(timezone.utc).date()
+
+
+def sweep_guardrail_files(today: date | None = None) -> list[str]:
+    """Delete the day files older than the last GUARDRAIL_LOG_RETENTION_DAYS UTC
+    days (today included) and return their names, oldest first. Anything else in
+    the folder, and a file named for a later date, is never touched. When any
+    were deleted, one guardrail.expire record says which."""
+    today = today or _utc_today()
+    keep = settings.guardrail_log_retention_days
+    oldest_kept = today - timedelta(days=keep - 1)
+    folder = Path(settings.audit_dir)
+    if not folder.is_dir():
+        return []
+    deleted = []
+    with _lock:
+        lock_fd = os.open(folder / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            for day, path in sorted(_guardrail_files(folder).items()):
+                if day < oldest_kept and path.is_file():
+                    path.unlink(missing_ok=True)
+                    deleted.append(path.name)
+        finally:
+            os.close(lock_fd)                        # releases the flock too
+    if deleted:                                      # after the locks: record() takes _lock
+        record(GUARDRAIL_EXPIRE, result="success", actor="system", actor_kind="system",
+               details={"files": deleted, "retention_days": keep})
+    return deleted
+
+
+async def guardrail_sweeper() -> None:
+    """The API's background task: a sweep at once, then every hour."""
+    while True:
+        try:
+            deleted = await asyncio.to_thread(sweep_guardrail_files)
+            if deleted:
+                _log.warning("Deleted %d guardrail log file(s) older than %d days", len(deleted),
+                             settings.guardrail_log_retention_days)
+        except Exception:                             # noqa: BLE001 - the next run tries again
+            _log.exception("The guardrail log retention sweep failed")
+        await asyncio.sleep(GUARDRAIL_SWEEP_INTERVAL_S)
+
+
+def guardrail_block_counts(days: int, today: date | None = None) -> list[dict]:
+    """Blocks per UTC day and gate for the `days` days ending today, oldest
+    first; a day with no file counts 0. Anonymous events count; passes don't.
+    Read without the writers' lock: each append is one whole line, and a line
+    that isn't a JSON object (a partial last one) is skipped."""
+    today = today or _utc_today()
+    folder = Path(settings.audit_dir)
+    counts = []
+    for back in range(days - 1, -1, -1):
+        day = today - timedelta(days=back)
+        by_gate = dict.fromkeys(GATES, 0)
+        try:
+            with open(folder / f"guardrail-{day.isoformat()}.jsonl", "rb") as handle:
+                for raw in handle:
+                    try:
+                        item = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if isinstance(item, dict) and item.get("decision") == "block" and item.get("gate") in by_gate:
+                        by_gate[item["gate"]] += 1
+        except FileNotFoundError:
+            pass
+        counts.append({"date": day.isoformat(), "blocks": sum(by_gate.values()), "by_gate": by_gate})
+    return counts
 
 
 # ── jobs ─────────────────────────────────────────────────────────────────────
