@@ -389,6 +389,15 @@ def digests_for_filename(collection: str, filename: str) -> list[str]:
     return [d for d, e in index["documents"].items() if filename in e.get("filenames", [])]
 
 
+def digest_of(collection: str, filename: str) -> str | None:
+    """The digest that holds this filename now, or None. Of several (an index from
+    before names were replaced on re-ingest), the one seen last (#1114)."""
+    documents = load_index(collection)["documents"]
+    held = [(e.get("last_seen") or "", d) for d, e in documents.items()
+            if filename in e.get("filenames", [])]
+    return max(held)[1] if held else None
+
+
 def has_sources(collection: str) -> bool:
     """True when the collection has retained originals (export fidelity)."""
     return bool(load_index(collection)["documents"])

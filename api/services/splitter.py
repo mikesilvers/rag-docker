@@ -339,7 +339,7 @@ class _Source:
     and `chunk` are the caller's _parse_file and chunk."""
 
     def __init__(self, path: Path, ftype: str, settings: Settings, limit: int,
-                 parse: Callable, chunk: Callable) -> None:
+                 parse: Callable, chunk: Callable, scan: Any = None) -> None:
         from services import ingest_pipeline as ip
         self.path, self.ftype, self.settings, self.limit = path, ftype, settings, limit
         self.parse, self.chunk = parse, chunk
@@ -365,6 +365,9 @@ class _Source:
                 self.header, self.units = _csv_units(self._stream, self.dialect)
             else:
                 self.units = _text_units(self._stream, ftype == "md", limit)
+        if scan is not None and ftype in ("jsonl", "json", "elements"):
+            # The ingest scan (#1114) cleans each unit before it is sized or chunked.
+            self.units = scan.units(self.units, ftype, path)
         # What a part's units may hold: a CSV's header is repeated at the start
         # of every part, so it takes its share of each (#621, PR #630 review).
         self.room = limit - len(self.header)
@@ -506,7 +509,7 @@ def _whole(path: Path, settings: Settings, parse: Callable, chunk: Callable) -> 
 
 
 def split_file(path: Path, settings: Settings, parse: Callable | None = None,
-               chunk: Callable | None = None) -> Iterator[tuple[str, list[str]]]:
+               chunk: Callable | None = None, scan: Any = None) -> Iterator[tuple[str, list[str]]]:
     """Yields ("whole", chunks) once for a file stored whole, else ("part",
     chunks) for each of its two or more parts, in order.
 
@@ -520,6 +523,10 @@ def split_file(path: Path, settings: Settings, parse: Callable | None = None,
 
     An exception raised while producing part N, once the file is known to be
     split, is raised as PartError(N, exc).
+
+    `scan` (services/ingest_scan.Scanner) cleans a JSON, JSON Lines or elements
+    file's units as they are read; the ingest scan gives .txt, .md and .csv
+    files a cleaned copy instead, so `scan` is unused for them.
     """
     if parse is None:
         from services import ingest_pipeline as ip
@@ -564,7 +571,7 @@ def split_file(path: Path, settings: Settings, parse: Callable | None = None,
 
     # JSON, JSON Lines, PDF and DOCX: the units are the file's own text, so up to
     # the text limit of them is read, then the file is chunked whole.
-    source = _Source(path, ftype, settings, limit, parse, chunk)
+    source = _Source(path, ftype, settings, limit, parse, chunk, scan)
     # Measured as the chunker measures it: under context_aware it is given the
     # elements and counts their text alone; otherwise it counts the joined text,
     # the separators between units included (PR #630).

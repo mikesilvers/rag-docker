@@ -605,6 +605,20 @@ def _label(name: str, numbers: list[str]) -> str:
     return f"{name} {numbers[0]}" if len(numbers) == 1 else f"{name} {numbers[0]} to {numbers[-1]}"
 
 
+def unmatched(text: str, source: Source) -> bool:
+    """Whether `text` holds a reference to a name the source has, with a number
+    (or range) it lacks: the ingest scan's transcript check (#1114). References to
+    names the source doesn't have don't count, and a text with more than
+    MAX_REFERENCES references isn't checked."""
+    try:
+        references = _references(text, source)
+    except _TooMany:
+        return False
+    return any(reference.names and all(_numbers(source, name, reference.entry) is None
+                                       for name in reference.names)
+               for reference in references)
+
+
 def look_up(question: str, source: Source) -> Lookup | None:
     """The text of every reference in `question`, or what stands in the way of it.
     None when the question has no reference."""

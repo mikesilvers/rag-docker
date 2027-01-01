@@ -146,5 +146,8 @@ async def save_ingest_config(body: SaveIngestConfigBody, request: Request = None
     if refusal is not None:
         return refusal
     cfg = body.model_dump()
+    if "scan" not in body.model_fields_set:
+        # A client that sends only the chunking fields never turns a scan off (#1114).
+        cfg["scan"] = (await asyncio.to_thread(ingest_config.resolve, body.collection))[0]["scan"]
     await asyncio.to_thread(ingest_config.save, cfg)
     return IngestConfigResponse(is_default=False, **cfg)
