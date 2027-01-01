@@ -1240,13 +1240,15 @@ class GuardrailEventTests(AuditTestCase):
 
     def test_day_file_is_the_utc_date_of_the_time(self):
         ns = int(datetime(2026, 12, 31, 23, 59, 59, 999000, tzinfo=timezone.utc).timestamp() * 1e9)
-        with patch.object(audit.time, "time_ns", return_value=ns):
-            audit.guardrail("input_filter", "pass", "ok")
-        self.assertEqual([p.name for p in self.audit_dir.glob("guardrail-*")], ["guardrail-2026-12-31.jsonl"])
-        with patch.object(audit.time, "time_ns", return_value=ns + 2_000_000):
-            audit.guardrail("input_filter", "pass", "ok")
-        self.assertEqual(sorted(p.name for p in self.audit_dir.glob("guardrail-*")),
-                         ["guardrail-2026-12-31.jsonl", "guardrail-2027-01-01.jsonl"])
+        # _last_ns is process-wide and earlier tests leave it at the real time (#1267).
+        with patch.object(audit, "_last_ns", 0):
+            with patch.object(audit.time, "time_ns", return_value=ns):
+                audit.guardrail("input_filter", "pass", "ok")
+            self.assertEqual([p.name for p in self.audit_dir.glob("guardrail-*")], ["guardrail-2026-12-31.jsonl"])
+            with patch.object(audit.time, "time_ns", return_value=ns + 2_000_000):
+                audit.guardrail("input_filter", "pass", "ok")
+            self.assertEqual(sorted(p.name for p in self.audit_dir.glob("guardrail-*")),
+                             ["guardrail-2026-12-31.jsonl", "guardrail-2027-01-01.jsonl"])
 
     def test_question_at_the_limit_is_not_cut(self):
         # Reviewer (#1115): the boundary of GUARDRAIL_QUESTION_MAX, and the
