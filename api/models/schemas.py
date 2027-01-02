@@ -226,11 +226,13 @@ ScanPhrases = Annotated[list[ScanPhrase], Field(max_length=SCAN_LIST_MAX)]
 
 class ScanSettings(BaseModel):
     """The opt-in parts of the ingest scan (#1114; services/ingest_scan). The
-    invisible-character and hidden-HTML strips and the source hash are always on."""
+    invisible-character and hidden-HTML strips and the source hash are always on.
+    `pii_names` is the Presidio person-name scan (#1117); it shares `pii_allow`."""
     model_config = ConfigDict(extra="forbid")
 
     pii: StrictBool = False
     pii_allow: ScanPhrases = []
+    pii_names: StrictBool = False
     exclude_topics: ScanPhrases = []
     audio_cuts: StrictBool = False
     transcript_checks: StrictBool = False

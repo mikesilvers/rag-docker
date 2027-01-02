@@ -1489,7 +1489,7 @@ Returns the saved default chunking configuration for a collection. If no configu
   "chunk_overlap": 200,
   "similarity_threshold": null,
   "min_chunk_size": 100,
-  "scan": {"pii": false, "pii_allow": [], "exclude_topics": [],
+  "scan": {"pii": false, "pii_allow": [], "pii_names": false, "exclude_topics": [],
            "audio_cuts": false, "transcript_checks": false, "transcript_phrases": []},
   "is_default": false
 }
@@ -1507,7 +1507,7 @@ POST /ingest/config
 
 Saves (upserts) a default chunking configuration for a collection. Creates the config entry on first call; overwrites on subsequent calls. Used by the Chunking Config page. Does not re-process existing documents. A collection that doesn't exist, or one the caller may not use, is `404 COLLECTION_NOT_FOUND` and nothing is saved (#606; before it, settings were saved for any name).
 
-**Request body:** same schema as the GET response above, including `collection` (which selects the target) but excluding `is_default` (server-computed). `scan` holds the ingest scan's settings (§5.1.4, #1114): a body without it keeps the collection's stored `scan` (the defaults when none is stored), so a client that only sends the chunking fields never turns a scan off, and a body with it replaces it whole. `pii`, `audio_cuts` and `transcript_checks` are booleans; `pii_allow`, `exclude_topics` and `transcript_phrases` are lists of at most 100 strings, each trimmed, 1 to 200 characters and with no control character; another key inside `scan` is refused. A value that breaks these rules is `422 INVALID_PARAMETER` and nothing is saved.
+**Request body:** same schema as the GET response above, including `collection` (which selects the target) but excluding `is_default` (server-computed). `scan` holds the ingest scan's settings (§5.1.4, #1114): a body without it keeps the collection's stored `scan` (the defaults when none is stored), so a client that only sends the chunking fields never turns a scan off, and a body with it replaces it whole. `pii`, `pii_names`, `audio_cuts` and `transcript_checks` are booleans; `pii_allow`, `exclude_topics` and `transcript_phrases` are lists of at most 100 strings, each trimmed, 1 to 200 characters and with no control character; another key inside `scan` is refused. A value that breaks these rules is `422 INVALID_PARAMETER` and nothing is saved.
 
 **Response 201:** the saved configuration, in the same shape as the GET response, with `is_default: false`.
 ```json
@@ -1518,7 +1518,7 @@ Saves (upserts) a default chunking configuration for a collection. Creates the c
   "chunk_overlap": 200,
   "similarity_threshold": null,
   "min_chunk_size": 100,
-  "scan": {"pii": false, "pii_allow": [], "exclude_topics": [],
+  "scan": {"pii": false, "pii_allow": [], "pii_names": false, "exclude_topics": [],
            "audio_cuts": false, "transcript_checks": false, "transcript_phrases": []},
   "is_default": false
 }
@@ -3023,6 +3023,7 @@ python-multipart>=0.0.9
 aiofiles>=23.0
 opentelemetry-sdk==1.45.2
 opentelemetry-exporter-otlp-proto-http==1.45.2
+presidio-analyzer==2.2.366
 ```
 
 **Dependency pinning (normative).** The list above is *intent*, held in
@@ -3866,6 +3867,17 @@ Opt-in, per collection:
   replaced by its placeholder (`[EMAIL]`, `[PHONE]`, `[ADDRESS]`, `[ID]`), except a match equal to a
   `pii_allow` entry (trimmed, case-folded). CSV is scanned cell by cell; text a line at a time, a
   line over 1 MiB in pieces. Passages are redacted, never held.
+- **`pii_names`** (#1117). Person names become `[NAME]`, with the same `pii_allow` exceptions, in
+  every text `pii` scans, whether or not `pii` is on. They are found by Presidio's analyzer
+  (`presidio-analyzer`, always in the api image) with only its spaCy recognizer for `PERSON`, on
+  the image's `en_core_web_sm` model: no other Presidio recognizer runs, nothing is downloaded and
+  no text leaves the host. Text is analysed in windows of at most 10,000 characters, cut at a line
+  break or whitespace. With `pii` on too, a name inside a redacted pattern match keeps the
+  pattern's placeholder. Each name counts in `pii_redacted`. The model loads the first time a
+  file needs it, once per API process; if it can't load or run, that file fails (an ingest job
+  lists it in `errors` and stores none of its chunks; a re-chunk fails whole), and it is never
+  stored with its names. The small model misses many names written in lower case or without
+  punctuation, as in raw transcripts.
 - **`exclude_topics`.** After chunking, a chunk that contains an entry as whole words
   (case-insensitive, a space matching any whitespace) isn't stored; the file's other chunks keep
   their order and are renumbered from 0. A file with every chunk excluded completes with none.
@@ -5038,7 +5050,7 @@ rag-docker/
 │   │   ├── job_lists.py         # The running and recent jobs a caller may list (#617)
 │   │   ├── audit.py             # The audit log: records, rotation, reading, the request middleware (#29); guardrail events (#1115)
 │   │   ├── pii_patterns.py      # Pattern PII scrubber for guardrail questions (#1115) and the ingest scan (#1114)
-│   │   ├── ingest_scan.py       # Ingest scan: invisible characters, hidden HTML, PII, exclusions, cuts, flags (#1114)
+│   │   ├── ingest_scan.py       # Ingest scan: invisible characters, hidden HTML, PII and names, exclusions, cuts, flags (#1114, #1117)
 │   │   ├── input_filter.py      # Question characters, look-alike words and /query limits (#1110)
 │   │   ├── rate_window.py       # The one-minute window the question limits share (#1110)
 │   │   ├── spend.py             # The hosted answer model's daily spending cap (#1110)
@@ -5511,11 +5523,12 @@ now lives once, in `api/services/ingest_config.py`.
       byte, re-chunks it and replaces it.*
 - [ ] Ingest and re-chunk scan each file (#1114, §5.1.4): invisible characters and hidden HTML are removed in every
       collection, and each completed file's upload SHA-256 is in the job's `source_hashes`; PII redaction (with an
-      allowlist), topic exclusions, subtitle cuts from `rag-metadata.json` and transcript flags apply only when the
+      allowlist), person-name redaction (`pii_names`, #1117), topic exclusions, subtitle cuts from `rag-metadata.json` and transcript flags apply only when the
       collection's saved `scan` turns them on; a save without `scan` keeps it; each completed file writes one
       `ingest_scan` guardrail event per reason, with no text; the job's `scan` counts and flags cover completed files.
       *Evidence: `scripts/tests/test_ingest_scan.py` (each step, the settings and their save, metadata cuts, the
-      events, the job result through `_process_job_sync`, and a re-chunk that applies stored cuts).*
+      events, the job result through `_process_job_sync`, and a re-chunk that applies stored cuts; names found
+      and redacted with the real Presidio, the allowlist, windows, and a file that fails when it can't load).*
 
 ### 10.2 Query
 

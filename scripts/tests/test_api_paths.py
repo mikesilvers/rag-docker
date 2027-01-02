@@ -352,7 +352,7 @@ class RetrievalConfigFileTests(ApiTestCase):
 
 INGEST_DEFAULTS = {"collection": "Coll", "chunking_strategy": "overlap", "chunk_size": 1000,
                    "chunk_overlap": 200, "similarity_threshold": None, "min_chunk_size": 100,
-                   "scan": {"pii": False, "pii_allow": [], "exclude_topics": [], "audio_cuts": False,
+                   "scan": {"pii": False, "pii_allow": [], "pii_names": False, "exclude_topics": [], "audio_cuts": False,
                             "transcript_checks": False, "transcript_phrases": []}}
 
 
