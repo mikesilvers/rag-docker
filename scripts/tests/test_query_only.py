@@ -44,7 +44,7 @@ from services import importer, ollama_client, weaviate_client
 
 ORIGIN = "http://testserver"
 
-# The 20 routes refused in query-only mode (#670, decision Q2), written out
+# The 22 routes refused in query-only mode (#670, decision Q2), written out
 # here rather than read from the policy, so a change to either is a decision.
 REFUSED = {
     ("POST", "/collections"), ("DELETE", "/collections/{name}"),
@@ -57,6 +57,9 @@ REFUSED = {
     ("DELETE", "/prepare/documents/{document_id}/prepared"), ("POST", "/prepare/jobs"),
     ("POST", "/prepare/job/{job_id}/cancel"), ("POST", "/prepare/import"),
     ("POST", "/tune/rechunk"), ("POST", "/tune/reembed"), ("POST", "/tune/reindex"),
+    # Held passages (#1118): a release stores a chunk, a discard removes one.
+    ("POST", "/ingest/held/{collection}/{passage_id}/release"),
+    ("POST", "/ingest/held/{collection}/{passage_id}/discard"),
 }
 # Every other state-changing route keeps working: a new one fails this test
 # until it is put in one list or the other.

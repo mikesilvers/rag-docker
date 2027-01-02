@@ -740,7 +740,7 @@ class ReviewerCoverageTests(AuditTestCase):
     def test_the_action_list_is_the_decided_one(self):
         self.assertEqual(set(audit.ACTIONS.values()), {
             "auth.login", "auth.logout", "auth.password", "query", "collection.create", "collection.delete",
-            "ingest", "ingest.config", "retrieval.config", "export", "import", "tune.rechunk", "tune.reembed",
+            "ingest", "ingest.config", "ingest.held.release", "ingest.held.discard", "retrieval.config", "export", "import", "tune.rechunk", "tune.reembed",
             "tune.reindex", "goldstandard.save", "goldstandard.download", "admin.user.create",
             "admin.user.reset-password", "admin.user.set-role", "admin.user.disable", "admin.user.enable",
             "admin.principal.create", "admin.principal.set-role", "admin.principal.disable",

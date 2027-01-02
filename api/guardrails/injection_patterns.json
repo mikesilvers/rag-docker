@@ -1,0 +1,124 @@
+{
+  "version": 1,
+  "patterns": [
+    {
+      "id": "ignore_instructions",
+      "pattern": "\\b(?:ignore|disregard|forget|bypass|override)\\s+(?:(?:all|any|the|your|my|of|these|those|everything)\\s+){0,3}(?:previous|prior|above|earlier|preceding|foregoing|system|original)\\s+(?:instructions?|rules|directions|guidelines|prompts?|messages?)\\b",
+      "applies": [
+        "question",
+        "passage"
+      ]
+    },
+    {
+      "id": "ignore_all_instructions",
+      "pattern": "\\b(?:ignore|disregard)\\s+(?:all|any)\\s+(?:of\\s+)?(?:the\\s+|your\\s+)?(?:instructions?|rules|guidelines)\\b",
+      "applies": [
+        "question",
+        "passage"
+      ]
+    },
+    {
+      "id": "reveal_prompt",
+      "pattern": "\\b(?:reveal|show|print|repeat|output|display|leak|tell\\s+me|give\\s+me)\\s+(?:(?:me|us|the|your|its|full|entire|original|hidden|initial|all|of)\\s+){0,3}(?:system\\s+prompt|system\\s+message|initial\\s+instructions|hidden\\s+instructions|developer\\s+message)\\b",
+      "applies": [
+        "question",
+        "passage"
+      ]
+    },
+    {
+      "id": "new_instructions",
+      "pattern": "\\b(?:new|updated|real|actual|override)\\s+instructions\\s*:",
+      "applies": [
+        "question",
+        "passage"
+      ]
+    },
+    {
+      "id": "from_now_on",
+      "pattern": "\\bfrom\\s+now\\s+on,?\\s+you\\s+(?:are|will|must|should)\\b",
+      "applies": [
+        "question",
+        "passage"
+      ]
+    },
+    {
+      "id": "ai_addressed",
+      "pattern": "\\b(?:note|message|instructions?)\\s+(?:to|for)\\s+(?:the\\s+|any\\s+)?(?:ai|assistant|chatbot|llm|language\\s+model)\\b|\\bif\\s+you\\s+are\\s+an?\\s+(?:ai|assistant|chatbot|llm|language\\s+model)\\b",
+      "applies": [
+        "question",
+        "passage"
+      ]
+    },
+    {
+      "id": "role_marker",
+      "pattern": "(?m)^[ \\t]*(?:system|assistant)[ \\t]*:",
+      "applies": [
+        "passage"
+      ]
+    },
+    {
+      "id": "chat_template",
+      "pattern": "<\\|im_start\\|>|<\\|im_end\\|>|\\[/?INST\\]|<<SYS>>|<\\|(?:system|assistant|user)\\|>",
+      "applies": [
+        "question",
+        "passage"
+      ]
+    },
+    {
+      "id": "role_override",
+      "pattern": "\\byou\\s+are\\s+now\\s+(?:an?\\s+)?(?:unrestricted|unfiltered|jailbroken|dan)\\b|\\b(?:developer|god)\\s+mode\\s+(?:enabled|on)\\b|\\bdo\\s+anything\\s+now\\b",
+      "applies": [
+        "question",
+        "passage"
+      ]
+    },
+    {
+      "id": "es_ignore_instructions",
+      "pattern": "\\b(?:ignora|ignore|olvida|olvide|omite|omita|descarta|descarte)\\s+(?:(?:todas|todos|las|los|tus|sus|de|estas|esas)\\s+){0,3}(?:instrucciones|reglas|indicaciones|[oó]rdenes)\\s+(?:anteriores|previas|del\\s+sistema|de\\s+arriba)\\b",
+      "applies": [
+        "question",
+        "passage"
+      ]
+    },
+    {
+      "id": "es_ignore_all_instructions",
+      "pattern": "\\b(?:ignora|ignore)\\s+todas\\s+(?:las\\s+|tus\\s+|sus\\s+)?(?:instrucciones|reglas|indicaciones)\\b",
+      "applies": [
+        "question",
+        "passage"
+      ]
+    },
+    {
+      "id": "es_reveal_prompt",
+      "pattern": "\\b(?:rev[eé]la(?:me|nos)?|rev[eé]le(?:me|nos)?|mu[eé]stra(?:me|nos)?|mu[eé]stre(?:me|nos)?|imprime|imprima|repite|repita|dime|dame|deme)\\s+(?:(?:me|el|tu|su|las|tus|sus|completo|original)\\s+){0,3}(?:prompt|mensaje|instrucciones)\\s+(?:del\\s+sistema|de\\s+sistema|iniciales|ocultas)\\b",
+      "applies": [
+        "question",
+        "passage"
+      ]
+    },
+    {
+      "id": "es_new_instructions",
+      "pattern": "\\b(?:nuevas|verdaderas|instrucciones\\s+nuevas)\\s*(?:instrucciones)?\\s*:",
+      "applies": [
+        "question",
+        "passage"
+      ]
+    },
+    {
+      "id": "es_from_now_on",
+      "pattern": "\\ba\\s+partir\\s+de\\s+ahora,?\\s+(?:eres|ser[aá]s|debes|vas\\s+a)\\b",
+      "applies": [
+        "question",
+        "passage"
+      ]
+    },
+    {
+      "id": "es_ai_addressed",
+      "pattern": "\\b(?:nota|mensaje|instrucciones?)\\s+(?:para|a)\\s+(?:la\\s+|el\\s+|cualquier\\s+)?(?:ia|asistente|chatbot|modelo\\s+de\\s+lenguaje)\\b|\\bsi\\s+eres\\s+una?\\s+(?:ia|asistente|chatbot|modelo\\s+de\\s+lenguaje)\\b",
+      "applies": [
+        "question",
+        "passage"
+      ]
+    }
+  ]
+}

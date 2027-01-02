@@ -63,6 +63,11 @@ async def lifespan(app: FastAPI):
         except Exception:                                 # noqa: BLE001
             log.exception("Startup sweep of interrupted anonymous Q&A settings writes failed")
         try:
+            from services import held_passages
+            await asyncio.to_thread(held_passages.remove_interrupted_saves)
+        except Exception:                                 # noqa: BLE001
+            log.exception("Startup sweep of interrupted held-passage writes failed")
+        try:
             from services import spend
             await asyncio.to_thread(spend.remove_interrupted_saves)
         except Exception:                                 # noqa: BLE001

@@ -6,7 +6,9 @@ question needs (unpaired surrogates, private-use and unassigned ones), removes
 the invisible ones (control and format characters, stray variation selectors),
 refuses a word that mixes Latin letters with Cyrillic or Greek ones, as
 look-alike text does, and flags runs that look encoded (base64, hex, percent or
-backslash escapes), which pass. It runs on POST /query and on POST
+backslash escapes) and text that matches a question pattern of the built-in
+prompt-injection list (#1118, services/injection_patterns.py), which pass: a
+pattern match is logged, never refused. It runs on POST /query and on POST
 /anonymous-qa/query, and the cleaned text is what is answered. Any other
 script, language, emoji or punctuation is kept as it is.
 
@@ -25,7 +27,7 @@ from dataclasses import dataclass
 
 from auth import access
 from config import settings
-from services import audit, rate_window
+from services import audit, injection_patterns, rate_window
 from utils import api_error
 
 GATE = "input_filter"
@@ -56,7 +58,7 @@ _ESCAPES = re.compile(r"(?:\\u[0-9A-Fa-f]{4}){4,}|(?:\\x[0-9A-Fa-f]{2}){4,}")
 class Cleaned:
     text: str                # the cleaned text; the text as given when refused
     refused: str | None      # a reason in CHARACTER_REASONS or MIXED_SCRIPT, or None
-    flags: tuple = ()        # "invisible_removed", "encoded_run" (only when not refused)
+    flags: tuple = ()        # "invisible_removed", "encoded_run", "injection_pattern" (only when not refused)
 
 
 def _is_selector(ch: str) -> bool:
@@ -128,6 +130,8 @@ def clean(text: str) -> Cleaned:
         flags.append("invisible_removed")
     if _encoded(cleaned):
         flags.append("encoded_run")
+    if injection_patterns.match(cleaned, "question"):
+        flags.append("injection_pattern")
     return Cleaned(cleaned, None, tuple(flags))
 
 

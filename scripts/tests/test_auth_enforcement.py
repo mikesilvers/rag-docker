@@ -38,6 +38,7 @@ PROTECTED = (
     ("GET", f"/answer/config/{X}"), ("POST", "/answer/config"),
     ("POST", "/ingest/upload"), ("GET", "/ingest/job/nope"), ("GET", "/ingest/jobs"), ("GET", f"/ingest/config/{X}"),
     ("POST", "/ingest/config"),
+    ("GET", f"/ingest/held/{X}"), ("POST", f"/ingest/held/{X}/p/release"), ("POST", f"/ingest/held/{X}/p/discard"),
     ("POST", "/goldstandard/generate"), ("GET", "/goldstandard/session/gs_nope"), ("GET", "/goldstandard/sessions"),
     ("PATCH", "/goldstandard/session/gs_nope/pair/p"), ("POST", "/goldstandard/regenerate"),
     ("POST", "/goldstandard/save"), ("GET", "/goldstandard/download/nope.json"),

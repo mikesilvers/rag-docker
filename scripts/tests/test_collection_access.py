@@ -1533,6 +1533,10 @@ class CollectionNameLengthTests(AccessTestCase):
             "POST /collections": ("post", "/collections", {"name": over}),
             "PUT /collections/{name}/access": ("put", f"/collections/{over}/access", {"restricted": False}),
             "GET /ingest/config/{collection}": ("get", f"/ingest/config/{over}", None),
+            # The held passages (#1118).
+            "GET /ingest/held/{collection}": ("get", f"/ingest/held/{over}", None),
+            "POST /ingest/held/{collection}/{passage_id}/release": ("post", f"/ingest/held/{over}/p/release", None),
+            "POST /ingest/held/{collection}/{passage_id}/discard": ("post", f"/ingest/held/{over}/p/discard", None),
             "GET /retrieval/config/{collection}": ("get", f"/retrieval/config/{over}", None),
             "GET /answer/config/{collection}": ("get", f"/answer/config/{over}", None),
             "GET /tune/{collection}": ("get", f"/tune/{over}", None),

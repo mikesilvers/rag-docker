@@ -15,6 +15,7 @@ from config import settings
 from models.schemas import CreateCollectionRequest, StoredCollectionRequest
 from services import answer_config
 from services import anonymous_qa
+from services import held_passages
 from services import ingest_config
 from services import retrieval_config
 from services import sources
@@ -207,6 +208,11 @@ def _delete_collection_sync(name: str) -> int:
         sources.delete(spelling)
         retrieval_config.delete(spelling)
         ingest_config.delete(spelling)
+        # Its passages held for review go too (#1118).
+        try:
+            held_passages.delete(spelling)
+        except OSError:
+            log.exception("Could not remove the held passages of deleted collection %r", spelling)
     # Gold-standard sessions are kept and flagged, never deleted (spec §8 rule 4):
     # they are evaluation work the user may still want, and the pairs stay
     # readable even with the collection gone. Imported here rather than at module
@@ -470,9 +476,10 @@ _QUERY_MAXIMUM_RESULTS = 10_000
 _SOURCE_PROPERTIES = ["source_file", "created_at"]
 
 
-def _exact_source_objects(coll, name: str, accept=None):
+def _exact_source_objects(coll, name: str, accept=None, properties=None):
     """The objects stored under exactly `name`, read with only `source_file` and
-    `created_at` (#622).
+    `created_at` (#622), or with `properties` when given (they must include
+    `source_file`).
 
     `source_file` is word-tokenized, so equal(name) matches every name containing
     all its words: `a/report.pdf`, `Report.PDF` and `report.pdf (part 1)` match
@@ -488,6 +495,7 @@ def _exact_source_objects(coll, name: str, accept=None):
     if accept is None:
         def accept(value):
             return value == name
+    wanted = properties or _SOURCE_PROPERTIES
     words = Filter.by_property("source_file").equal(name)
     total = telemetry.call("weaviate.aggregate", coll.aggregate.over_all,
                            filters=words, total_count=True).total_count or 0
@@ -496,13 +504,13 @@ def _exact_source_objects(coll, name: str, accept=None):
     if total <= _QUERY_MAXIMUM_RESULTS:
         objects = telemetry.call("weaviate.query", coll.query.fetch_objects,
             filters=words, limit=_QUERY_MAXIMUM_RESULTS, include_vector=False,
-            return_properties=_SOURCE_PROPERTIES).objects
+            return_properties=wanted).objects
     else:
         # The client walks 100 objects per request by default; one query already
         # returns QUERY_MAXIMUM_RESULTS of these two-property objects, so each
         # page of the walk takes that many (#628).
         objects = telemetry.iterate(coll.iterator, include_vector=False,
-                                    return_properties=_SOURCE_PROPERTIES,
+                                    return_properties=wanted,
                                     cache_size=_QUERY_MAXIMUM_RESULTS)
     try:
         for obj in objects:
@@ -525,6 +533,29 @@ def _source_has_chunks_sync(collection_name: str, source_file: str, accept=None)
         return next(selected, None) is not None
     finally:
         selected.close()
+
+
+def _max_chunk_index_sync(collection_name: str, source_file: str) -> int | None:
+    """The highest `chunk_index` stored under exactly `source_file`, or None
+    when it has none (#1118, a released passage's number)."""
+    coll = get_client().collections.get(collection_name)
+    highest = None
+    for obj in _exact_source_objects(coll, source_file,
+                                     properties=["source_file", "chunk_index"]):
+        index = (obj.properties or {}).get("chunk_index")
+        if isinstance(index, (int, float)) and (highest is None or index > highest):
+            highest = int(index)
+    return highest
+
+
+@collection_writes.serialized("collection_name")
+def _insert_chunk_sync(collection_name: str, object_uuid: str, properties: dict) -> None:
+    """Store one chunk under a given UUID (#1118, a released passage). Writing
+    the same UUID again replaces the object, so a retry makes no second copy."""
+    coll = get_client().collections.get(collection_name)
+    if any(properties.get(field) is not None for field in CITATION_FIELDS):
+        _add_citation_properties(coll)
+    batch_write.insert(coll, [{"id": object_uuid, "properties": properties}], exact=False)
 
 
 def _family(name: str):
