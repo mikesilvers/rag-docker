@@ -1,6 +1,7 @@
 from __future__ import annotations
 from services import telemetry
 import asyncio
+import logging
 import math
 import time
 from typing import Any
@@ -11,7 +12,8 @@ from config import settings
 from models.schemas import QueryRequest
 from services import answer_config, anthropic_client, reference_lookup, reference_source
 from services import ollama_client as ollama
-from services import origins, retrieval_gate, subtitles
+from services import origins, question_gate, retrieval_gate, subtitles
+from services.anthropic_client import AnswerModelError
 from services import weaviate_client as wc
 
 REFORMULATE_SYSTEM = (
@@ -45,6 +47,12 @@ ANSWER_SETTINGS_END = (
 # (#1111), (decision, reason) pairs. The routes pop it, write each as a
 # `retrieval_gate` guardrail event, and never return it.
 GATE_EVENTS = "_retrieval_gate"
+# The key of run_query's result that holds the question gate's reason for a
+# refusal (#1113). The routes pop it, write it as a `question_gate` guardrail
+# block, and never return it. An answered question's result has none.
+QUESTION_GATE = "_question_gate"
+
+_log = logging.getLogger(__name__)
 
 
 class ServiceUnavailable(Exception):
@@ -76,6 +84,35 @@ async def _answer_llm(system: str, user: str, **options) -> str:
     if settings.hosted_answers:
         return await anthropic_client.chat(system, user)
     return await _from_ollama(ollama.chat(system, user, **options))
+
+
+async def _check_llm(system: str, user: str) -> str | None:
+    """The question gate's check call (#1113): the answer model, local at
+    temperature 0 with JSON asked for, or hosted with CHECK_CALL_SECONDS. A
+    hosted reply that was declined or came back empty is None, a failed check;
+    every other failure is raised as for the answer."""
+    if settings.hosted_answers:
+        try:
+            return await anthropic_client.chat(system, user, seconds=anthropic_client.CHECK_CALL_SECONDS)
+        except AnswerModelError as exc:
+            if exc.reason in ("declined", "incomplete"):
+                return None
+            raise
+    return await _from_ollama(ollama.check_chat(system, user))
+
+
+async def _question_refusal(question: str, answer_settings: dict, collection: str) -> str | None:
+    """The question gate's reason to refuse the question, or None to answer it."""
+    if question_gate.crisis_match(question):
+        return "crisis_pattern"
+    system, user = question_gate.prompt(question, answer_settings)
+    found = question_gate.label(await _check_llm(system, user), question_gate.offered(answer_settings))
+    if found is None:
+        # Never the question or the reply.
+        _log.warning("The question check for %r gave no usable label (prompt version %d)",
+                     collection, question_gate.PROMPT_VERSION)
+        return "check_failed"
+    return None if found == "in_scope" else found
 
 
 async def _from_weaviate(call, embedder: str | None = None):
@@ -171,6 +208,21 @@ async def run_query(
     # The named collection's own answer settings (#1106), read once, before any
     # model or retrieval call: settings that can't be used refuse the question.
     answer_settings = await asyncio.to_thread(answer_config.load, config.collection)
+    # The question gate (#1113): crisis words, then one check call, before any
+    # lookup, rewrite or search. A refusal is a set reply, with nothing retrieved.
+    if (answer_settings or {}).get("question_gate"):
+        reason = await _question_refusal(question, answer_settings, config.collection)
+        if reason is not None:
+            return {
+                "answer": question_gate.reply(reason, answer_settings),
+                "reference_text": None,
+                "citations": [] if include_citations else None,
+                "retrieval_latency_ms": 0,
+                "llm_latency_ms": 0,
+                "chunks_retrieved": 0,
+                GATE_EVENTS: [],
+                QUESTION_GATE: reason,
+            }
     # Text asked for by its reference (#1107) is written here, by code. The models
     # get the names of what is shown, never the text.
     found = None

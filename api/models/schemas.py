@@ -363,6 +363,10 @@ class SaveAnswerConfigBody(BaseModel):
     temperature: Optional[AnswerTemperature] = None
     reference_source: ReferenceSourceName = None
     min_retrieval_score: Optional[MinRetrievalScore] = None
+    # The question gate (#1113): code and one check call before anything else.
+    question_gate: StrictBool = False
+    crisis_reply: AnswerText = None
+    rule_change_reply: AnswerText = None
 
     @model_validator(mode="after")
     def _settings_that_work_together(self):
@@ -373,6 +377,10 @@ class SaveAnswerConfigBody(BaseModel):
             raise ValueError("handoff_topics needs handoff_reply")
         if self.handoff_reply is not None and not self.handoff_topics:
             raise ValueError("handoff_reply needs handoff_topics")
+        if self.crisis_reply is not None and not self.question_gate:
+            raise ValueError("crisis_reply needs question_gate")
+        if self.rule_change_reply is not None and not self.question_gate:
+            raise ValueError("rule_change_reply needs question_gate")
         return self
 
 
