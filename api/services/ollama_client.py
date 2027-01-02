@@ -41,7 +41,7 @@ async def embed(text: str) -> list[float]:
 
 
 async def _chat(model: str, system: str, user: str, temperature: float | None = None,
-                num_predict: int | None = None) -> str:
+                num_predict: int | None = None, fmt: str | None = None) -> str:
     options = {"num_ctx": settings.ollama_num_ctx}
     if temperature is not None:          # 0 is a setting too
         options["temperature"] = temperature
@@ -58,6 +58,8 @@ async def _chat(model: str, system: str, user: str, temperature: float | None = 
         "options": options,
         "keep_alive": keep_alive(),
     }
+    if fmt:                              # only the question check asks for one (#1113)
+        body["format"] = fmt
     if settings.ollama_think:            # empty: no think key, as before (#1214)
         body["think"] = settings.ollama_think == "true"
     async with httpx.AsyncClient(timeout=300.0) as client:
@@ -72,6 +74,13 @@ async def chat(system: str, user: str, temperature: float | None = None) -> str:
     no temperature the model's own default applies, and none is sent (#1106).
     ANSWER_MAX_TOKENS above 0 caps the tokens it writes (#1110)."""
     return await _chat(settings.answer_model, system, user, temperature, settings.answer_max_tokens or None)
+
+
+@telemetry.traced("ollama.chat")
+async def check_chat(system: str, user: str) -> str:
+    """The question gate's check call (#1113): the answer model at temperature 0,
+    asked for JSON. ANSWER_MAX_TOKENS applies as to the answer."""
+    return await _chat(settings.answer_model, system, user, 0, settings.answer_max_tokens or None, fmt="json")
 
 
 @telemetry.traced("ollama.chat")

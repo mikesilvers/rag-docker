@@ -153,11 +153,15 @@ async def run_query(body: QueryRequest, request: Request = None):
             body.collection, f"The reference source of '{body.collection}' can't be used. The question was not "
                              "answered. The API's log says what is wrong with it.")
 
+    # The question gate's refusal (#1113), never part of the response.
+    blocked = result.pop(rag_pipeline.QUESTION_GATE, None)
+    if blocked is not None:
+        audit.guardrail("question_gate", "block", blocked, **where)
     # The retrieval gate's decisions (#1111), never part of the response.
     gate = result.pop(rag_pipeline.GATE_EVENTS, ())
     for decision, reason in gate:
         audit.guardrail("retrieval_gate", decision, reason, **where)
-    refused = any(decision == "block" for decision, _ in gate)
+    refused = blocked is not None or any(decision == "block" for decision, _ in gate)
     # A reply without a model call has no latency to count (#1107), a refusal
     # by the retrieval gate included (#1111).
     if not refused and result["answer"] != result.get("reference_text"):
