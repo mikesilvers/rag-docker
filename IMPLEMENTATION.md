@@ -43296,6 +43296,8 @@ stack query
 check "a query is recorded with its parameters and without its question text" $?
 stack input-filter
 check "POST /query refuses an overlong question, a private-use character and a mixed-script word, each counted as an input_filter block (#1110)" $?
+stack retrieval-gate
+check "a min_retrieval_score refuses a question with no passage: the set reply, no citations, no answer call, a retrieval_gate block each (#1111)" $?
 stack jobs
 check "collection create and delete; an ingest and an encrypted export, each accepted and ended with the same job id" $?
 stack refused
@@ -43560,6 +43562,66 @@ def check_input_filter(operator_ok):
             wrong.append("input_filter blocks went from {} to {}, not up by 3".format(before, after))
         expect(not wrong, "; ".join(wrong))
     finally:
+        request("POST", "/auth/logout", token=admin)
+
+
+def check_retrieval_gate(operator_ok):
+    """The testing reviewer's addition (#1111): on the running stack, a
+    collection's min_retrieval_score saved through POST /answer/config refuses a
+    question whose search finds no passage (an empty collection) with a normal
+    200 answer: the collection's no_answer_reply, or "I don't have that in the
+    sources." without one, no citations and no answer model time. Each refusal
+    is counted as a retrieval_gate guardrail block, with reason no_passages, and
+    the gate's internal key never reaches the response."""
+    expect(operator_ok, "creates a collection, so it runs only on the verify project")
+
+    def blocks(admin):
+        status, raw, _ = code("GET", "/audit/guardrail-blocks?days=2", token=admin)
+        expect(status == 200, "/audit/guardrail-blocks answered {}".format(status))
+        return sum(day["by_gate"].get("retrieval_gate", 0) for day in json.loads(raw)["counts"])
+
+    dev = role_token("developer")
+    admin = role_token("engineer")
+    name = "VfyAuditGate" + secrets.token_hex(4)
+    try:
+        status, raw, _ = code("POST", "/collections", {"name": name}, token=dev)
+        expect(status == 201, "creating {} answered {} {}".format(name, status, error_code(raw)))
+        name = json.loads(raw)["name"]
+        wrong = []
+        before = blocks(admin)
+        for saved, reply in (({"no_answer_reply": "Vfy gate: not in the sources."}, "Vfy gate: not in the sources."),
+                             ({}, "I don't have that in the sources.")):
+            body = {"collection": name, "min_retrieval_score": 0.25, **saved}
+            status, raw, _ = code("POST", "/answer/config", body, token=dev)
+            if status != 201:
+                wrong.append("saving {} answered {} {}".format(body, status, error_code(raw)))
+                continue
+            status, raw, _ = code("GET", "/answer/config/" + name, token=dev)
+            read = json.loads(raw) if status == 200 else {}
+            if read.get("min_retrieval_score") != 0.25:
+                wrong.append("the saved minimum reads back as {} {}".format(status, read.get("min_retrieval_score")))
+            status, raw, _ = code("POST", "/query", {"question": "Who approves overtime?", "collection": name,
+                                                     "include_citations": True}, token=dev)
+            answer = json.loads(raw) if raw else {}
+            got = (status, answer.get("answer"), answer.get("citations"), answer.get("llm_latency_ms"),
+                   answer.get("chunks_retrieved"))
+            if got != (200, reply, [], 0, 0):
+                wrong.append("the refused question answered {}".format(str(got)[:300]))
+            if any(key.startswith("_") for key in answer):
+                wrong.append("the response has an internal key: {}".format(sorted(answer)))
+        after = blocks(admin)
+        if after - before != 2:
+            wrong.append("retrieval_gate blocks went from {} to {}, not up by 2".format(before, after))
+        result = compose("exec", "-T", "api", "sh", "-c", "cat /app/uploads/audit/guardrail-*.jsonl")
+        events = [json.loads(line) for line in result.stdout.splitlines() if line.strip().startswith("{")]
+        mine = [(e["gate"], e["decision"], e["reason"]) for e in events
+                if e.get("gate") == "retrieval_gate" and e.get("collection") == name]
+        if mine != [("retrieval_gate", "block", "no_passages")] * 2:
+            wrong.append("the guardrail events of {} are {}".format(name, mine))
+        expect(not wrong, "; ".join(wrong))
+    finally:
+        code("DELETE", "/collections/{}?confirm=true".format(name), token=admin)
+        request("POST", "/auth/logout", token=dev)
         request("POST", "/auth/logout", token=admin)
 
 

@@ -38,6 +38,8 @@ stack query
 check "a query is recorded with its parameters and without its question text" $?
 stack input-filter
 check "POST /query refuses an overlong question, a private-use character and a mixed-script word, each counted as an input_filter block (#1110)" $?
+stack retrieval-gate
+check "a min_retrieval_score refuses a question with no passage: the set reply, no citations, no answer call, a retrieval_gate block each (#1111)" $?
 stack jobs
 check "collection create and delete; an ingest and an encrypted export, each accepted and ended with the same job id" $?
 stack refused
