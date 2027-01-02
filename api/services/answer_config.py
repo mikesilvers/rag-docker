@@ -40,6 +40,9 @@ DEFAULTS = {
     "temperature": None,
     "reference_source": None,
     "min_retrieval_score": None,
+    "question_gate": False,
+    "crisis_reply": None,
+    "rule_change_reply": None,
 }
 
 _FOLDER = "answer_configs"
