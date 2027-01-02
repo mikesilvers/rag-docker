@@ -191,7 +191,11 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
   temperature for that collection's answers, added to the built-in prompt:
   `GET /api/answer/config/{collection}`, `POST /api/answer/config` (Developer and above; no page in
   the UI). Saved settings that can't be used refuse the question with `409 ANSWER_SETTINGS_INVALID`.
-  Where: `api/routers/answer_config.py`, `api/services/answer_config.py`, `api/services/rag_pipeline.py`.
+  A minimum retrieval score refuses, by code and with no answer call, a question whose best passage
+  scores below it (#1111). Every answer call gets its passages between delimiters tagged for that
+  question, with delimiter-shaped text in a document neutralized.
+  Where: `api/routers/answer_config.py`, `api/services/answer_config.py`, `api/services/rag_pipeline.py`,
+  `api/services/retrieval_gate.py`.
 - **Exact references, opt-in:** a collection can name a reference source, a JSON file in
   `references/`. The text of a reference in a question ("Rivers 4:8", "Example Code § 12-301") is
   then put in front of the answer by code, word for word, with the source's name; an unknown or

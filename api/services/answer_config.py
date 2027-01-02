@@ -1,5 +1,6 @@
 """Per-collection answer settings (#1106): rules, scope, set replies, hand-off
-topics and temperature for the answers of one collection.
+topics, temperature, a reference source (#1107) and a minimum retrieval score
+(#1111) for the answers of one collection.
 
 One file per collection, beside ingest_configs and retrieval_configs. Unlike
 theirs, a saved file that can't be used is never read as "nothing saved": the
@@ -38,6 +39,7 @@ DEFAULTS = {
     "handoff_reply": None,
     "temperature": None,
     "reference_source": None,
+    "min_retrieval_score": None,
 }
 
 _FOLDER = "answer_configs"
