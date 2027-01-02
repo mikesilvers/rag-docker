@@ -41,7 +41,7 @@ from pathlib import Path, PurePosixPath
 from services import answer_config, collection_writes, jobstore
 from config import settings
 from services import goldstandard
-from services import origins, parts, positions, sources, splitter
+from services import ingest_scan, origins, parts, positions, sources, splitter
 from services import weaviate_client as wc
 from services import batch_write, collection_recovery
 from services.chunker import chunk as do_chunk
@@ -525,15 +525,18 @@ class _SourceChunks:
 
                     source_type = source_type_of(staged)
                     stored = entry.get("origins")
-                    origin = origins.properties(origins.clean(
-                        stored.get(filename) if isinstance(stored, dict) else None))
+                    kept = origins.clean(stored.get(filename) if isinstance(stored, dict) else None)
+                    origin = origins.properties(kept)
+                    # Scanned as ingest scans it (#1114), with the collection's
+                    # settings now and the file's stored cuts.
+                    scanner = ingest_scan.make(collection, filename, kept)
                     # Split as ingest splits it (#621): a file over the per-file
                     # limits under the new settings is rebuilt as parts, however
                     # many parts it had before.
                     number = 0
                     try:
-                        for kind, chunks in splitter.split_file(staged, split_settings,
-                                                                _parse_file, do_chunk):
+                        for kind, chunks in ingest_scan.split_file(staged, split_settings,
+                                                                   _parse_file, do_chunk, scanner):
                             number += 1
                             source = filename if kind == "whole" else parts.part_name(filename, number)
                             part = [{
@@ -561,6 +564,7 @@ class _SourceChunks:
                         # The same cap as ingest (PR #630): the re-chunk fails whole,
                         # before the collection is replaced.
                         raise ValueError(f"{filename}: {exc}") from exc
+                    scanner.log_events()
         finally:
             shutil.rmtree(work, ignore_errors=True)
 

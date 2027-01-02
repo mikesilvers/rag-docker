@@ -374,7 +374,8 @@ class JobErrorTests(unittest.TestCase):
         real_parse = ingest_pipeline._parse_file
 
         def parse(path):
-            if path == blank:
+            # By name: the ingest scan (#1114) parses a text file's cleaned copy.
+            if path.name == blank.name:
                 raise RuntimeError()
             return real_parse(path)
 

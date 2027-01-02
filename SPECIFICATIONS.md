@@ -1212,9 +1212,14 @@ files of the upload their public URL and their own date, which citations show (�
 ```
 
 - A name is a logical name (below) relative to the metadata file's own folder, matched exactly,
-  case included. An entry has `url`, `date` or both, and nothing else.
+  case included. An entry has `url`, `date`, `cuts` or more of them, and nothing else.
 - `url` is `http` or `https`, at most 2,048 characters, with no user name or password, space,
   control character or backslash. `date` is a real `YYYY`, `YYYY-MM` or `YYYY-MM-DD`.
+- `cuts` (#1114, only on a name ending `.srt` or `.vtt`, in any case) is a list of 1 to 100
+  `[start, end]` pairs; each time is a number of seconds (0 or more, finite) or a string
+  `[[H]H:]MM:SS[.fff]` with minutes and seconds under 60, and start comes before end. They are
+  kept in seconds with the file's other metadata in the retained source index, never on chunks,
+  and the ingest scan drops the cues they cover when the collection turns `audio_cuts` on (§5.1.4).
 - A file over 5,000,000 bytes, not UTF-8 JSON, with a repeated or unknown key, a bad value or a
   name outside its folder, two files that give one document different values, or an upload
   whose metadata files are over 5,000,000 bytes together, refuse the upload with
@@ -1355,6 +1360,17 @@ entry per such file that completed, in order: `<file>: split into N parts, store
 name. A split file is not a failure: it counts once in `files_completed`. Job records written
 before the field existed read back with `[]`.
 
+`scan` and `source_hashes` report the ingest scan (§5.1.4, #1114), from completed files only (a
+failed file stores nothing, so what its scan found isn't reported). `scan` counts the invisible
+characters and hidden HTML elements removed, the PII matches replaced, the chunks excluded and
+the subtitle cues cut (`invisible_removed`, `hidden_removed`, `pii_redacted`, `chunks_excluded`,
+`cues_cut`), and `flags` lists at most 100 transcript flags in the order found, each
+`{file, start_seconds, end_seconds, reason}`, with `flags_omitted` counting the rest.
+`source_hashes` lists at most 1,000 `{file, sha256}` entries, the SHA-256 of each completed and
+retained file's bytes as uploaded, and `source_hashes_omitted` counts the rest. `file` is as in
+`errors`. Job records written before these fields existed read back with zero counts and empty
+lists.
+
 **Time estimate (#614).** While a job runs, the status says how long the rest will take on
 this machine. `file_progress` has one entry per file the job has started chunking, in order:
 `file` as in `errors`, the chunks made from it so far and the characters of those chunks
@@ -1470,6 +1486,8 @@ Returns the saved default chunking configuration for a collection. If no configu
   "chunk_overlap": 200,
   "similarity_threshold": null,
   "min_chunk_size": 100,
+  "scan": {"pii": false, "pii_allow": [], "exclude_topics": [],
+           "audio_cuts": false, "transcript_checks": false, "transcript_phrases": []},
   "is_default": false
 }
 ```
@@ -1486,7 +1504,7 @@ POST /ingest/config
 
 Saves (upserts) a default chunking configuration for a collection. Creates the config entry on first call; overwrites on subsequent calls. Used by the Chunking Config page. Does not re-process existing documents. A collection that doesn't exist, or one the caller may not use, is `404 COLLECTION_NOT_FOUND` and nothing is saved (#606; before it, settings were saved for any name).
 
-**Request body:** same schema as the GET response above, including `collection` (which selects the target) but excluding `is_default` (server-computed).
+**Request body:** same schema as the GET response above, including `collection` (which selects the target) but excluding `is_default` (server-computed). `scan` holds the ingest scan's settings (§5.1.4, #1114): a body without it keeps the collection's stored `scan` (the defaults when none is stored), so a client that only sends the chunking fields never turns a scan off, and a body with it replaces it whole. `pii`, `audio_cuts` and `transcript_checks` are booleans; `pii_allow`, `exclude_topics` and `transcript_phrases` are lists of at most 100 strings, each trimmed, 1 to 200 characters and with no control character; another key inside `scan` is refused. A value that breaks these rules is `422 INVALID_PARAMETER` and nothing is saved.
 
 **Response 201:** the saved configuration, in the same shape as the GET response, with `is_default: false`.
 ```json
@@ -1497,6 +1515,8 @@ Saves (upserts) a default chunking configuration for a collection. Creates the c
   "chunk_overlap": 200,
   "similarity_threshold": null,
   "min_chunk_size": 100,
+  "scan": {"pii": false, "pii_allow": [], "exclude_topics": [],
+           "audio_cuts": false, "transcript_checks": false, "transcript_phrases": []},
   "is_default": false
 }
 ```
@@ -3771,6 +3791,55 @@ and as `added` under the file's name in the retained source index's `origins`
   upgraded, the index still has the URL and dates of the upload before it, which a re-chunk puts on
   the chunks. Another upload corrects them.
 
+### 5.1.4 Ingest scan (#1114)
+
+Every ingest job and every tune re-chunk scans each file's text before it is chunked, with the
+collection's saved `scan` settings (§3.1.3 `POST /ingest/config`, read once per file when its
+scan starts). Export-package import and the operator loader store a package's chunks as exported
+and aren't scanned, nor are document preparation's previews. The retained original is always the
+raw upload. Implemented in `api/services/ingest_scan.py`.
+
+Always on, in every collection:
+- **Invisible characters.** CRLF and a lone CR become LF; every Unicode format character
+  (category Cf: zero-width characters and joiners, bidi controls, tag characters, the byte-order
+  mark, the soft hyphen) and every control character but tab and LF is removed, and the text is
+  normalised to NFC. Zero-width joiners inside emoji sequences go too.
+- **Hidden HTML,** in `.txt`, `.md`, `.json(.gz)` and `.jsonl(.gz)` text (JSON after its strings
+  are unescaped): an element whose start tag has a `hidden` attribute, `aria-hidden="true"`, a
+  `style` with `display: none`, `visibility: hidden` or `collapse`, a zero `font-size` or
+  `opacity`, a white `color` or a `color` equal to its `background(-color)`, or a `<font>` with a
+  white `color`, is removed from its start tag to the end tag that closes it, nesting counted. A
+  hidden void or self-closing element loses only its tag; one never closed is removed to the end
+  of the file (text) or record (JSON). A `<` that starts no tag within 4,096 characters is text.
+  Everything else is kept exactly, tags in Markdown code blocks included (a known limit). CSV,
+  PDF, DOCX and subtitles get only the invisible-character step.
+- **Source hash.** The SHA-256 of the file's bytes as uploaded, the digest the retained source
+  index keeps, is reported in the job's `source_hashes` (§3.1.3). No chunk property is added.
+
+Opt-in, per collection:
+- **`pii`.** Each match of `api/services/pii_patterns.py` (the guardrail scrubber, §3.1.9) is
+  replaced by its placeholder (`[EMAIL]`, `[PHONE]`, `[ADDRESS]`, `[ID]`), except a match equal to a
+  `pii_allow` entry (trimmed, case-folded). CSV is scanned cell by cell; text a line at a time, a
+  line over 1 MiB in pieces. Passages are redacted, never held.
+- **`exclude_topics`.** After chunking, a chunk that contains an entry as whole words
+  (case-insensitive, a space matching any whitespace) isn't stored; the file's other chunks keep
+  their order and are renumbered from 0. A file with every chunk excluded completes with none.
+- **`audio_cuts`.** A `.srt` or `.vtt` file's cue that overlaps one of its metadata `cuts` (§3.1.3)
+  is dropped before chunking. With it off, the cuts are kept but not applied.
+- **`transcript_checks`** (`.srt` / `.vtt`). Flags, with the text still stored: `repeated_cue`
+  (3 or more equal cues in a row, case and spacing ignored), `phrase` (a cue containing a
+  `transcript_phrases` entry, matched as `exclude_topics`), and `reference_not_found` (a stored
+  chunk naming a reference the collection's `reference_source` has, with a number it lacks; not
+  checked when the source can't be loaded, or for a chunk with more than 20 references).
+
+Each completed file writes one guardrail event (§3.1.9) with gate `ingest_scan` and the file as
+`target` per reason that applied to it: `invisible_characters`, `hidden_html`, `pii_redacted`,
+`audio_cut`, `repeated_cue`, `phrase` and `reference_not_found` with decision `pass`, and
+`exclude_topic` with `block`. Events carry no text or counts. An ingest job also reports the
+counts and flags in its `scan` (§3.1.3); a re-chunk's job result is unchanged. Memory stays
+bounded: text and CSV files are cleaned into a temporary copy written in blocks, JSON and
+elements one unit at a time.
+
 ### 5.2 Chunking Strategy Specifications
 
 #### Fixed Size (`fixed`)
@@ -4867,7 +4936,8 @@ rag-docker/
 │   │   ├── jobstore.py          # Job records that survive an API restart
 │   │   ├── job_lists.py         # The running and recent jobs a caller may list (#617)
 │   │   ├── audit.py             # The audit log: records, rotation, reading, the request middleware (#29); guardrail events (#1115)
-│   │   ├── pii_patterns.py      # Pattern PII scrubber for guardrail questions (#1115)
+│   │   ├── pii_patterns.py      # Pattern PII scrubber for guardrail questions (#1115) and the ingest scan (#1114)
+│   │   ├── ingest_scan.py       # Ingest scan: invisible characters, hidden HTML, PII, exclusions, cuts, flags (#1114)
 │   │   ├── input_filter.py      # Question characters, look-alike words and /query limits (#1110)
 │   │   ├── rate_window.py       # The one-minute window the question limits share (#1110)
 │   │   ├── spend.py             # The hosted answer model's daily spending cap (#1110)
@@ -5338,6 +5408,13 @@ now lives once, in `api/services/ingest_config.py`.
       cap at and one past its edge, the 2 GiB message. In full runs `02_ingest.sh` ingests a
       `.jsonl.gz` of 9,000,005 lines (576 MB decompressed), checks its retained original byte for
       byte, re-chunks it and replaces it.*
+- [ ] Ingest and re-chunk scan each file (#1114, §5.1.4): invisible characters and hidden HTML are removed in every
+      collection, and each completed file's upload SHA-256 is in the job's `source_hashes`; PII redaction (with an
+      allowlist), topic exclusions, subtitle cuts from `rag-metadata.json` and transcript flags apply only when the
+      collection's saved `scan` turns them on; a save without `scan` keeps it; each completed file writes one
+      `ingest_scan` guardrail event per reason, with no text; the job's `scan` counts and flags cover completed files.
+      *Evidence: `scripts/tests/test_ingest_scan.py` (each step, the settings and their save, metadata cuts, the
+      events, the job result through `_process_job_sync`, and a re-chunk that applies stored cuts).*
 
 ### 10.2 Query
 
