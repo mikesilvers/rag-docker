@@ -266,6 +266,7 @@
         "scripts/tests/test_batch_recovery.py",
         "scripts/tests/test_input_filter.py",
         "scripts/tests/test_pii_patterns.py",
+        "scripts/tests/test_question_gate.py",
         "scripts/tests/test_retrieval_gate.py",
         "ui/src/pages/AuditPage.tsx"
       ]

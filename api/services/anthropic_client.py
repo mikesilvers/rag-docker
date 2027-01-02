@@ -1,11 +1,13 @@
 """The optional hosted answer model (#1105): Claude through the Anthropic API.
 
 Used only with ANSWER_LLM_PROVIDER=anthropic, for the two calls of a question
-(its rewrite and its answer). Each question, the passages retrieved for it
-(with their source file names in the engineer format), the collection's
+(its rewrite and its answer), or three with the collection's question gate
+(#1113), whose check call comes first. Each question, the passages retrieved
+for it (with their source file names in the engineer format), the collection's
 answer instructions (#1106) and the names of the references shown (#1107,
-never their text) leave this host; embeddings and every other model call stay
-with Ollama.
+never their text) leave this host, and for the check call the question with
+the collection's scope and handoff topics; embeddings and every other model
+call stay with Ollama.
 
 Nothing here may log, or pass on, the API key, a request's text or Anthropic's
 response body: an exception from the SDK holds the body, so none leaves here.
@@ -32,9 +34,12 @@ MAX_TOKENS = 16000
 ATTEMPT_SECONDS = 120.0
 CONNECT_SECONDS = 5.0
 MAX_RETRIES = 2
-# One call, its retries and waits included: a question makes two, and the proxy
-# gives it 300 s.
+# One call, its retries and waits included: a question makes two, three with
+# the question gate (#1113), and the proxy gives it 300 s.
 CALL_SECONDS = 140.0
+# The question gate's check call (#1113): short, so a gated question's three
+# calls (140 + 140 + 15 s) still fit in the proxy's 300 s.
+CHECK_CALL_SECONDS = 15.0
 
 # AnswerModelError.reason by HTTP status. 408, 409 and 5xx are `unavailable`,
 # and any other status is `request_refused`.
@@ -124,13 +129,14 @@ def _failed_call(sdk, exc: Exception) -> AnswerModelError:
 
 
 @telemetry.traced("anthropic.chat")
-async def chat(system: str, user: str) -> str:
-    """The hosted model's reply to one system and one user text, or AnswerModelError."""
+async def chat(system: str, user: str, seconds: float | None = None) -> str:
+    """The hosted model's reply to one system and one user text, or AnswerModelError.
+    `seconds` limits the whole call, its retries included: CALL_SECONDS when None."""
     await spend.check()         # raises AnswerModelError("spend_cap"), already logged (#1110)
     sdk = await asyncio.to_thread(_sdk)
     failure = None
     try:
-        message = await asyncio.wait_for(_send(sdk, system, user), CALL_SECONDS)
+        message = await asyncio.wait_for(_send(sdk, system, user), CALL_SECONDS if seconds is None else seconds)
         if not isinstance(message, sdk.types.Message) or getattr(message, "type", None) != "message":
             raise TypeError("not a message")
         stop, request_id = message.stop_reason, message._request_id

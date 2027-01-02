@@ -54,10 +54,13 @@ FULL = {
     "temperature": 0.1,
     "reference_source": "notes",
     "min_retrieval_score": 0.5,  # below the test passages' 0.9: the answer call still runs (#1111)
+    "question_gate": False,      # off: test_question_gate.py covers it (#1113)
+    "crisis_reply": None,
+    "rule_change_reply": None,
 }
 EMPTY = {"rules": None, "scope": None, "out_of_scope_reply": None, "no_answer_reply": None,
          "handoff_topics": [], "handoff_reply": None, "temperature": None, "reference_source": None,
-         "min_retrieval_score": None}
+         "min_retrieval_score": None, "question_gate": False, "crisis_reply": None, "rule_change_reply": None}
 # The passage tag of every question in these tests (#1111): run_query draws a new one each time.
 TAG = "0123456789abcdef"
 QUESTION = "When are you open?"

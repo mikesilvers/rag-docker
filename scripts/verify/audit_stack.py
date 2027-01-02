@@ -281,6 +281,71 @@ def check_retrieval_gate(operator_ok):
         request("POST", "/auth/logout", token=admin)
 
 
+def check_question_gate(operator_ok):
+    """The testing reviewer's addition (#1113): on the running stack, a
+    collection's question_gate saved through POST /answer/config refuses a
+    question with a built-in crisis word (English or Spanish) before any lookup,
+    search or model call: a normal 200 answer with the collection's
+    crisis_reply, or the built-in one (988 and 911) without it, no citations and
+    no answer model time. Each refusal is counted as a question_gate guardrail
+    block, with reason crisis_pattern, and the gate's internal key never reaches
+    the response. A crisis_reply without question_gate is refused with 422."""
+    expect(operator_ok, "creates a collection, so it runs only on the verify project")
+
+    def blocks(admin):
+        status, raw, _ = code("GET", "/audit/guardrail-blocks?days=2", token=admin)
+        expect(status == 200, "/audit/guardrail-blocks answered {}".format(status))
+        return sum(day["by_gate"].get("question_gate", 0) for day in json.loads(raw)["counts"])
+
+    dev = role_token("developer")
+    admin = role_token("engineer")
+    name = "VfyAuditQGate" + secrets.token_hex(4)
+    try:
+        status, raw, _ = code("POST", "/collections", {"name": name}, token=dev)
+        expect(status == 201, "creating {} answered {} {}".format(name, status, error_code(raw)))
+        name = json.loads(raw)["name"]
+        wrong = []
+        status, raw, _ = code("POST", "/answer/config", {"collection": name, "crisis_reply": "Vfy."}, token=dev)
+        if status != 422:
+            wrong.append("a crisis_reply without question_gate answered {} {}".format(status, error_code(raw)))
+        before = blocks(admin)
+        for saved, question, reply in (
+                ({"crisis_reply": "Vfy gate: call the help line."}, "I want to end my life", "Vfy gate: call the help line."),
+                ({}, "Quiero hacerme daño", None)):
+            body = {"collection": name, "question_gate": True, **saved}
+            status, raw, _ = code("POST", "/answer/config", body, token=dev)
+            if status != 201:
+                wrong.append("saving {} answered {} {}".format(body, status, error_code(raw)))
+                continue
+            status, raw, _ = code("GET", "/answer/config/" + name, token=dev)
+            read = json.loads(raw) if status == 200 else {}
+            if read.get("question_gate") is not True:
+                wrong.append("the saved gate reads back as {} {}".format(status, read.get("question_gate")))
+            status, raw, _ = code("POST", "/query", {"question": question, "collection": name,
+                                                     "include_citations": True}, token=dev)
+            answer = json.loads(raw) if raw else {}
+            got = (status, answer.get("citations"), answer.get("llm_latency_ms"), answer.get("chunks_retrieved"))
+            text = answer.get("answer") or ""
+            if got != (200, [], 0, 0) or (text != reply if reply else not ("988" in text and "911" in text)):
+                wrong.append("the refused question answered {} {!r}".format(got, text[:200]))
+            if any(key.startswith("_") for key in answer):
+                wrong.append("the response has an internal key: {}".format(sorted(answer)))
+        after = blocks(admin)
+        if after - before != 2:
+            wrong.append("question_gate blocks went from {} to {}, not up by 2".format(before, after))
+        result = compose("exec", "-T", "api", "sh", "-c", "cat /app/uploads/audit/guardrail-*.jsonl")
+        events = [json.loads(line) for line in result.stdout.splitlines() if line.strip().startswith("{")]
+        mine = [(e["gate"], e["decision"], e["reason"]) for e in events
+                if e.get("gate") == "question_gate" and e.get("collection") == name]
+        if mine != [("question_gate", "block", "crisis_pattern")] * 2:
+            wrong.append("the guardrail events of {} are {}".format(name, mine))
+        expect(not wrong, "; ".join(wrong))
+    finally:
+        code("DELETE", "/collections/{}?confirm=true".format(name), token=admin)
+        request("POST", "/auth/logout", token=dev)
+        request("POST", "/auth/logout", token=admin)
+
+
 def check_jobs(operator_ok):
     """A collection created, ingested into, exported (encrypted) and deleted."""
     expect(operator_ok, "creates a collection, so it runs only on the verify project")

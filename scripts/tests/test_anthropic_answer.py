@@ -539,9 +539,11 @@ class CollectionRulesTests(rules.RouteCase):
         for fields in cases:
             if fields is not None:
                 self.put("Corpus", **fields)
-            # Code uses these three; no model gets the source's name (#1107) or the minimum score (#1111).
+            # Code uses these; no model gets the source's name (#1107), the minimum score (#1111)
+            # or the question gate's settings (#1113).
             texts = [text for name, value in (fields or {}).items()
-                     if name not in ("temperature", "reference_source", "min_retrieval_score")
+                     if name not in ("temperature", "reference_source", "min_retrieval_score",
+                                     "question_gate", "crisis_reply", "rule_change_reply")
                      for text in (value if isinstance(value, list) else [value])]
             for response_format, base in rules.BASES.items():
                 with self.subTest(fields=fields, response_format=response_format):

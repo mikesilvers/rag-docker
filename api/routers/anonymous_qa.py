@@ -231,11 +231,15 @@ async def ask(body: AnonymousQuestion, request: Request):
             if isinstance(exc, AnswerModelError) and exc.reason == "spend_cap":
                 input_filter.block("spend_cap", anonymous=True, collection=name)
             return _busy()
+        # The question gate's refusal (#1113), never part of the answer.
+        blocked = result.pop(rag_pipeline.QUESTION_GATE, None)
+        if blocked is not None:
+            audit.guardrail("question_gate", "block", blocked, anonymous=True, collection=name)
         # The retrieval gate's decisions (#1111), never part of the answer.
         gate = result.pop(rag_pipeline.GATE_EVENTS, ())
         for decision, reason in gate:
             audit.guardrail("retrieval_gate", decision, reason, anonymous=True, collection=name)
-        refused = any(decision == "block" for decision, _ in gate)
+        refused = blocked is not None or any(decision == "block" for decision, _ in gate)
         # A reply without a model call has no latency to count (#1107), a
         # refusal by the retrieval gate included (#1111).
         if not refused and result["answer"] != result.get("reference_text"):

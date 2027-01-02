@@ -971,7 +971,9 @@ without the overlay below, nothing changes and nothing is sent.
 > above an answer ("Rivers 4:8"), never their text. Anthropic bills your account
 > for each question. Any signed-in user, an End User included, can ask
 > questions, and each question that reaches Claude makes two billed calls (its
-> rewrite and its answer). Signed-in questions are limited in length and
+> rewrite and its answer), three with a collection's [question
+> gate](#rules-for-a-collections-answers) on, whose check call sends the question
+> with the collection's scope and handoff topics. Signed-in questions are limited in length and
 > number, and you can set a daily spending cap (see [Question limits and
 > spending cap](#question-limits-and-spending-cap)), but still use a separate
 > API key, in a workspace of its own with a spend limit set in the Anthropic
@@ -1140,7 +1142,8 @@ a restart clears them. Today's count is on disk and survives a restart.
 
 Good to know:
 
-- **Cost.** Each question is up to two calls to the answer model. With the
+- **Cost.** Each question is up to two calls to the answer model, three with
+  the collection's [question gate](#rules-for-a-collections-answers) on. With the
   [hosted Claude model](#hosted-claude-anthropic-api) each call is billed to
   your Anthropic account, so the API refuses to start with anonymous questions
   on and `ANONYMOUS_QA_PER_DAY=0`. With the local model the cost is its time,
@@ -1356,14 +1359,18 @@ curl -b ~/.rag-session http://localhost:8080/api/answer/config/Policies
 | `temperature` | how much answers may vary; leave it out for the model's own. Not sent to [hosted Claude](#hosted-claude-anthropic-api), which refuses one | 0 to 0.2 |
 | `reference_source` | the file that exact texts come from; see [Exact references](#exact-references) | a file name without `.json`, 64 characters |
 | `min_retrieval_score` | the lowest score the best passage may have: below it, or with no passage or no score, the question gets `no_answer_reply` (else "I don't have that in the sources.") and no answer model is called. Leave it out for no minimum | a number |
+| `question_gate` | checks each question before it is answered: out of scope, a handoff topic, a crisis, or an attempt to change the rules gets its set reply; see the note below. Off by default | `true` or `false` |
+| `crisis_reply` | the reply to a question about self-harm, suicide or danger (else a built-in one naming 988 and 911). Needs `question_gate` | 500 characters |
+| `rule_change_reply` | the reply to a question that tries to change, remove or reveal the rules (else "I can only answer questions about the sources, and my rules can't be changed."). Needs `question_gate` | 500 characters |
 
 Every setting is optional. A save replaces the whole set, so send all the settings you want to keep; one you leave out is off.
 
-- **The model follows them, not the code** (`reference_source` and `min_retrieval_score` apart, which code does). They are instructions to the answer LLM, which can miss one or word a set reply differently, a small model more often. Ask some test questions after each change, and don't rely on them alone where a wrong answer does harm.
+- **The model follows them, not the code** (`reference_source`, `min_retrieval_score` and the question gate apart, which code does). They are instructions to the answer LLM, which can miss one or word a set reply differently, a small model more often. Ask some test questions after each change, and don't rely on them alone where a wrong answer does harm.
 - **Tune the minimum score per collection.** Scores depend on the retrieval mode and the collection's distance metric (cosine runs from -1 to 1, hybrid scores are Weaviate's fusion score), so one value doesn't fit every collection. Ask questions the documents answer, with citations on, and set the minimum a little below the best scores they show; a refused question shows no citations. Each refusal is a `retrieval_gate` block event in the [guardrail events](#audit-log). An older rag-docker ignores the setting when it imports a package, so its copy answers with no minimum.
+- **The question gate runs first, in code and one check call.** With `question_gate` on, code first looks for crisis words (English and Spanish), which always get `crisis_reply`, with no model call. Otherwise one extra call to the answer model only labels the question, and code picks the reply: `out_of_scope_reply`, `handoff_reply`, `crisis_reply`, `rule_change_reply` or, when the label can't be read, "I can't answer that question right now. Please try again later." A refused question gets no retrieval and no citations, and each refusal is a `question_gate` block event in the [guardrail events](#audit-log). The check can refuse a question it shouldn't, and a question with a crisis word is always refused, so ask some test questions after turning it on. It adds a model call to each question; with hosted Claude that call is billed and counted in the spending cap, and limited to 15 seconds. An older rag-docker ignores the setting when it imports a package, so its copy answers ungated.
 - **No secrets in them.** An answer can repeat any of the text to whoever asks.
 - **Long text takes room from the passages, and can be cut.** The settings, the passages and the question share the local model's context, 2048 tokens by default. If they are longer than that together, the model server cuts the prompt without an error, and the part it cuts can be the rules: the answer then doesn't follow them. With long rules or a high Top K, raise `OLLAMA_NUM_CTX` ([Configuration](#configuration)) and ask some test questions. Checked with Ollama 0.40.18 and `llama3.1:8b`, which dropped the start of the prompt, where the rules are; other versions, the bundled one included, were not. It is the local model's setting: hosted Claude doesn't use it.
-- **Hosted Claude gets them.** With [hosted Claude](#hosted-claude-anthropic-api) turned on, all but the temperature, the `reference_source` and the `min_retrieval_score` are sent to Anthropic with each question the model answers.
+- **Hosted Claude gets them.** With [hosted Claude](#hosted-claude-anthropic-api) turned on, all but the temperature, the `reference_source`, the `min_retrieval_score` and the question gate's settings are sent to Anthropic with each question the model answers. With the question gate on, its check call also sends the question with the `scope` and `handoff_topics`.
 - **The Q&A page loads no image from an answer.** Rules, or a document, can make the model write one, and its address could carry the question to another site. The page shows the image's description instead. The API returns the answer as the model wrote it, so a client of yours that shows Markdown must leave images out itself.
 - **Where they are kept.** In the `ingest_uploads` volume, so a [backup](#backing-up-and-restoring) has them. An export carries them, unencrypted in a package made without encryption; an import, a re-chunk, re-embed or re-index keeps them; deleting the collection deletes them.
 - **Damaged settings stop the answers.** If the saved file can't be used, or the API can't tell whether there is one, questions to that collection get `409 ANSWER_SETTINGS_INVALID` rather than an answer without its rules. Save the settings again. If that fails too, the API's log names the error, such as a permission on the `ingest_uploads` volume.
