@@ -60807,6 +60807,36 @@ ENDPY
 )
 check "each scanned file writes one guardrail event per reason, with no text (#1114)" $?
 drop_collection "$SC"; rm -rf "$SCAN_DIR"
+# On the stack (#1117): the person-name scan in the running API, offline, with
+# the en_core_web_sm model the image holds and an allowlisted name kept.
+NC="${PREFIX}IngestNames"
+NAMES_DIR=$(mktemp -d "${TMPDIR:-/tmp}/vfy-names.XXXXXX")
+printf 'Yesterday John Smith met Mary Johnson in Boston.\n' > "$NAMES_DIR/names.txt"
+drop_collection "$NC"; make_collection "$NC"
+api_post "/ingest/config" "{\"collection\":\"$NC\",\"chunking_strategy\":\"fixed\",\"chunk_size\":1000,\"chunk_overlap\":0,\"min_chunk_size\":0,\"scan\":{\"pii_names\":true,\"pii_allow\":[\"Mary Johnson\"]}}" > /tmp/vfy_names_cfg.json
+python3 -c "
+import json,sys; s=json.load(open('/tmp/vfy_names_cfg.json')).get('scan') or {}
+sys.exit(0 if s.get('pii_names') is True and s.get('pii') is False and s.get('pii_allow')==['Mary Johnson'] else 1)"
+check "POST /ingest/config saves the name scan apart from pii (#1117)" $? "$(head -c 300 /tmp/vfy_names_cfg.json)"
+ingest "$NC" fixed 1000 0 "$NAMES_DIR/names.txt"
+python3 -c "
+import json,sys; d=json.load(open('/tmp/vfy_job.json')); s=d.get('scan') or {}
+sys.exit(0 if (d.get('status'), d.get('files_completed'), d.get('errors'), s.get('pii_redacted')) == ('completed', 1, [], 1) else 1)"
+check "an upload with the name scan on completes and counts one name (#1117)" $? "$(head -c 400 /tmp/vfy_job.json)"
+(cd "$REPO_ROOT" && docker compose exec -T api python - "$NC" <<'ENDPY'
+import sys
+from services import weaviate_client as wc
+try:
+    text = "\n".join(o.properties["content"] for o in wc.get_client().collections.get(sys.argv[1]).iterator())
+finally:
+    wc.close_client()
+if text != "Yesterday [NAME] met Mary Johnson in Boston.":
+    print(repr(text), file=sys.stderr)
+    sys.exit(1)
+ENDPY
+)
+check "the real Weaviate holds [NAME] for a person's name and keeps the allowlisted one (#1117)" $?
+drop_collection "$NC"; rm -rf "$NAMES_DIR"
 # In the real Weaviate, on a scratch collection made without the six new
 # properties: the queries before and after the upgrade, the upgrade changing no
 # record, an insert with the properties, and a reindex.

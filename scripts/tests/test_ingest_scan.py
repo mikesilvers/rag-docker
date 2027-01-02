@@ -286,6 +286,30 @@ class NameTests(ScanCase):
         self.assertNotIn("Smith", str(caught.exception))
         self.assertIn("ValueError", str(caught.exception))
 
+    def test_overlapping_and_empty_spans_are_merged(self):
+        def result(start, end):
+            return Mock(start=start, end=end)
+        engine = Mock()
+        engine.analyze.return_value = [result(10, 20), result(4, 8), result(15, 25), result(30, 30),
+                                       result(6, 9), result(25, 28)]
+        with patch.object(ingest_scan, "_names_engine", engine):
+            # Overlapping spans merge, touching ones stay apart, empty ones are dropped.
+            self.assertEqual(ingest_scan.name_spans("x" * 40), [(4, 9), (10, 25), (25, 28)])
+            scanner = self.scanner(pii_names=True)
+            self.assertEqual(scanner.pii("0123456789abcdefghijklmnopqrstuvwxyz"),
+                             "0123[NAME]9[NAME][NAME]stuvwxyz")
+        self.assertEqual(scanner.counts["pii_redacted"], 3)
+
+    def test_the_engine_loads_lazily(self):
+        """Starting the API loads neither Presidio nor the engine (#1117 Decision)."""
+        import subprocess
+        api = str(Path(ingest_scan.__file__).resolve().parents[1])
+        probe = ("import sys; sys.path.insert(0, sys.argv[1]); import main; from services import ingest_scan; "
+                 "print('presidio_analyzer' in sys.modules, ingest_scan._names_engine is None)")
+        done = subprocess.run([sys.executable, "-c", probe, api], capture_output=True, text=True, timeout=300)
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        self.assertEqual(done.stdout.strip().splitlines()[-1], "False True")
+
     def test_only_the_person_recognizer_is_loaded(self):
         self.fresh_engine()
         ingest_scan.name_spans("Ask John Smith.")
