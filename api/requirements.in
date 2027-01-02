@@ -66,3 +66,10 @@ cryptography==50.0.1
 # with ANSWER_LLM_PROVIDER=anthropic. Pinned, because the lock adds it and two
 # packages of its own: docstring_parser and jiter.
 anthropic==2.22.0
+
+# The ingest scan's person-name recognizer (#1117): always installed, loaded only
+# when a collection turns on pii_names, and run on the en_core_web_sm model above.
+# Pinned, because the lock adds it and three packages of its own: phonenumbers,
+# tldextract and requests-file (the last two only for Presidio's email
+# recognizer, which the scan never loads).
+presidio-analyzer==2.2.366

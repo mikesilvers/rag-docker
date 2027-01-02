@@ -1,5 +1,6 @@
 """The basic ingest scan (issue #1114): invisible characters, hidden HTML, PII
-patterns, excluded topics, audio cuts, transcript checks and source hashes.
+patterns, excluded topics, audio cuts, transcript checks and source hashes; and
+the Presidio person-name scan (issue #1117), with the real analyzer and model.
 
 Runs with the API's dependencies, in the built API image with no network
 (`02_ingest.sh`):
@@ -181,6 +182,140 @@ class PiiTests(ScanCase):
                 text = self.text(self.split(self.scanner(name, pii=True), name, data))
                 self.assertNotIn("bob@example.com", text)
                 self.assertIn("[EMAIL]", text)
+
+
+class NameTests(ScanCase):
+    """pii_names (#1117), with the Presidio and en_core_web_sm the image holds."""
+    SENTENCE = "Yesterday John Smith met Mary Johnson in Boston."
+
+    def fresh_engine(self):
+        """Forget the loaded engine for one test, and put it back after."""
+        patcher = patch.object(ingest_scan, "_names_engine", None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_names_are_redacted(self):
+        scanner = self.scanner(pii_names=True)
+        self.assertEqual(scanner.pii(self.SENTENCE), "Yesterday [NAME] met [NAME] in Boston.")
+        self.assertEqual(scanner.counts["pii_redacted"], 2)
+
+    def test_the_allowlist_keeps_a_name(self):
+        scanner = self.scanner(pii_names=True, pii_allow=[" MARY johnson "])
+        self.assertEqual(scanner.pii(self.SENTENCE), "Yesterday [NAME] met Mary Johnson in Boston.")
+        self.assertEqual(scanner.counts["pii_redacted"], 1)
+
+    def test_off_by_default_and_apart_from_pii(self):
+        for scan in ({}, {"pii": True}):
+            with self.subTest(scan=scan):
+                scanner = self.scanner(**scan)
+                self.assertEqual(scanner.pii(self.SENTENCE), self.SENTENCE)
+                self.assertEqual(scanner.counts["pii_redacted"], 0)
+
+    def test_with_the_patterns(self):
+        scanner = self.scanner(pii=True, pii_names=True)
+        self.assertEqual(scanner.pii("Ask John Smith at john.smith@example.com or (410) 555-1234."),
+                         "Ask [NAME] at [EMAIL] or [PHONE].")
+        self.assertEqual(scanner.counts["pii_redacted"], 3)
+        # A name span inside a redacted match keeps the match's placeholder.
+        scanner = self.scanner(pii=True, pii_names=True)
+        with patch.object(ingest_scan, "name_spans", return_value=[(4, 8)]):
+            self.assertEqual(scanner.pii("Ask mary@example.com now."), "Ask [EMAIL] now.")
+        self.assertEqual(scanner.counts["pii_redacted"], 1)
+
+    def test_text_with_no_letter_is_not_analysed(self):
+        scanner = self.scanner(pii_names=True)
+        with patch.object(ingest_scan, "_names_lock") as lock:
+            self.assertEqual(scanner.pii("12 34, 56!"), "12 34, 56!")
+        lock.__enter__.assert_not_called()
+
+    def test_every_streamed_type_and_units(self):
+        for name, data in (("a.txt", "Write to John Smith\r\nsoon.\n"),
+                           ("a.md", "# Title\n\nWrite to John Smith soon.\n"),
+                           ("a.csv", "name,note\nJohn Smith,Call Mary Johnson today.\n"),
+                           ("a.json", json.dumps([{"note": "Write to John Smith soon."}])),
+                           ("a.jsonl", json.dumps({"note": "Write to John Smith soon."}) + "\n"),
+                           ("a.srt", srt((1, 2, "Write to John Smith soon.")))):
+            with self.subTest(name=name):
+                text = self.text(self.split(self.scanner(name, pii_names=True), name, data))
+                self.assertNotIn("Smith", text)
+                self.assertIn("[NAME]", text)
+
+    def test_long_text_is_analysed_in_windows(self):
+        filler = "The weather was fine that day. " * 700
+        text = "John Smith wrote first.\n" + filler + "\nMary Johnson replied.\n"
+        self.assertGreater(len(text), 2 * ingest_scan._NAME_WINDOW)
+        cuts = ingest_scan._window_cuts(text)
+        self.assertEqual(cuts[-1], len(text))
+        self.assertTrue(all(b - a <= ingest_scan._NAME_WINDOW for a, b in zip([0] + cuts, cuts)))
+        scanner = self.scanner(pii_names=True)
+        out = scanner.pii(text)
+        self.assertTrue(out.startswith("[NAME] wrote first.\n"))
+        self.assertTrue(out.endswith("\n[NAME] replied.\n"))
+        self.assertEqual(scanner.counts["pii_redacted"], 2)
+        # A window with no line feed is cut at its last whitespace, else hard.
+        with patch.object(ingest_scan, "_NAME_WINDOW", 10):
+            self.assertEqual(ingest_scan._window_cuts("aaaa bbbbbbbbbbbbbbb"), [5, 15, 20])
+            self.assertEqual(ingest_scan._window_cuts("ab cd\nef gh ij kl"), [6, 15, 17])
+
+    def test_a_missing_model_fails_without_a_download(self):
+        import spacy.cli
+        import spacy.util
+        self.fresh_engine()
+        with patch.object(spacy.util, "is_package", return_value=False), \
+                patch.object(spacy.cli, "download", side_effect=AssertionError("download attempted")):
+            with self.assertRaisesRegex(ingest_scan.NamesUnavailable, "en_core_web_sm is not installed"):
+                self.scanner(pii_names=True).pii(self.SENTENCE)
+        self.assertIsNone(ingest_scan._names_engine)
+        # Not cached: the next file loads it.
+        self.assertEqual(self.scanner(pii_names=True).pii("Ask John Smith."), "Ask [NAME].")
+        self.assertIsNotNone(ingest_scan._names_engine)
+
+    def test_presidio_that_cant_import_fails(self):
+        self.fresh_engine()
+        with patch.dict(sys.modules, {"presidio_analyzer": None}):
+            with self.assertRaises(ingest_scan.NamesUnavailable) as caught:
+                self.scanner(pii_names=True).pii(self.SENTENCE)
+        self.assertEqual(str(caught.exception), "the name scan (pii_names) can't run: ModuleNotFoundError")
+
+    def test_an_analyzer_error_fails_without_text(self):
+        engine = Mock()
+        engine.analyze.side_effect = ValueError("John Smith")
+        with patch.object(ingest_scan, "_names_engine", engine):
+            with self.assertRaises(ingest_scan.NamesUnavailable) as caught:
+                self.scanner(pii_names=True).pii(self.SENTENCE)
+        self.assertNotIn("Smith", str(caught.exception))
+        self.assertIn("ValueError", str(caught.exception))
+
+    def test_overlapping_and_empty_spans_are_merged(self):
+        def result(start, end):
+            return Mock(start=start, end=end)
+        engine = Mock()
+        engine.analyze.return_value = [result(10, 20), result(4, 8), result(15, 25), result(30, 30),
+                                       result(6, 9), result(25, 28)]
+        with patch.object(ingest_scan, "_names_engine", engine):
+            # Overlapping spans merge, touching ones stay apart, empty ones are dropped.
+            self.assertEqual(ingest_scan.name_spans("x" * 40), [(4, 9), (10, 25), (25, 28)])
+            scanner = self.scanner(pii_names=True)
+            self.assertEqual(scanner.pii("0123456789abcdefghijklmnopqrstuvwxyz"),
+                             "0123[NAME]9[NAME][NAME]stuvwxyz")
+        self.assertEqual(scanner.counts["pii_redacted"], 3)
+
+    def test_the_engine_loads_lazily(self):
+        """Starting the API loads neither Presidio nor the engine (#1117 Decision)."""
+        import subprocess
+        api = str(Path(ingest_scan.__file__).resolve().parents[1])
+        probe = ("import sys; sys.path.insert(0, sys.argv[1]); import main; from services import ingest_scan; "
+                 "print('presidio_analyzer' in sys.modules, ingest_scan._names_engine is None)")
+        done = subprocess.run([sys.executable, "-c", probe, api], capture_output=True, text=True, timeout=300)
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        self.assertEqual(done.stdout.strip().splitlines()[-1], "False True")
+
+    def test_only_the_person_recognizer_is_loaded(self):
+        self.fresh_engine()
+        ingest_scan.name_spans("Ask John Smith.")
+        recognizers = ingest_scan._names_engine.registry.recognizers
+        self.assertEqual([type(r).__name__ for r in recognizers], ["SpacyRecognizer"])
+        self.assertEqual(recognizers[0].supported_entities, ["PERSON"])
 
 
 class AlwaysOnTests(ScanCase):
@@ -416,7 +551,7 @@ class EventTests(ScanCase):
 
 
 class SettingsTests(unittest.TestCase):
-    DEFAULT = {"pii": False, "pii_allow": [], "exclude_topics": [], "audio_cuts": False,
+    DEFAULT = {"pii": False, "pii_allow": [], "pii_names": False, "exclude_topics": [], "audio_cuts": False,
                "transcript_checks": False, "transcript_phrases": []}
 
     def test_defaults_and_trimming(self):
@@ -425,7 +560,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(ScanSettings(pii_allow=["  a b  "]).pii_allow, ["a b"])
 
     def test_refused(self):
-        for value in ({"pii": "yes"}, {"pii": 1}, {"pii_allow": "a"}, {"pii_allow": [" "]},
+        for value in ({"pii": "yes"}, {"pii": 1}, {"pii_names": "yes"}, {"pii_names": 1}, {"pii_allow": "a"}, {"pii_allow": [" "]},
                       {"pii_allow": ["x" * 201]}, {"exclude_topics": ["a\nb"]}, {"exclude_topics": [5]},
                       {"transcript_phrases": ["a"] * 101}, {"unknown": True}):
             with self.subTest(value=value), self.assertRaises(ValidationError):
@@ -606,6 +741,29 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(job["files_failed"], 1)
         self.assertEqual((job["scan"]["pii_redacted"], job["source_hashes"]), (0, []))
         self.guardrail.assert_not_called()
+
+    def test_a_file_fails_when_the_name_scan_cant_load(self):
+        import spacy.util
+        with patch.object(ingest_scan, "_names_engine", None), \
+                patch.object(spacy.util, "is_package", return_value=False), \
+                self.scan(pii_names=True):
+            job, chunks = self.job({"a.txt": "Write to John Smith soon.\n", "b.txt": "12 34\n"},
+                                   _delete_new_family_sync=Mock(return_value=0))
+        self.assertEqual((job["files_failed"], job["files_completed"]), (1, 1))
+        self.assertEqual(len(job["errors"]), 1)
+        self.assertIn("a.txt", job["errors"][0])
+        self.assertIn("the name scan (pii_names) can't run", job["errors"][0])
+        self.assertEqual([c["content"] for c in chunks], ["12 34"])
+
+    def test_a_rechunk_fails_when_the_name_scan_cant_load(self):
+        import spacy.util
+        with self.scan():
+            self.job({"a.txt": "Write to John Smith soon.\n"})
+        documents = sources.load_index("Coll")["documents"]
+        with patch.object(ingest_scan, "_names_engine", None), \
+                patch.object(spacy.util, "is_package", return_value=False), \
+                self.scan(pii_names=True), self.assertRaises(ingest_scan.NamesUnavailable):
+            list(tuning._SourceChunks("Coll", documents, {"a.txt"}, SPLIT))
 
     def test_cuts_are_stored_and_a_rechunk_applies_them(self):
         data = srt((0, 5, "zero"), (5, 10, "five"), (10, 15, "ten"))
