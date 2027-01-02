@@ -43,6 +43,7 @@ from models.schemas import SEARCH_EF_MAX, SEARCH_EF_MIN
 from services import age_stream
 from services import answer_config
 from services import goldstandard
+from services import held_passages
 from services import ingest_config
 from services import model_bundle
 from services import origins
@@ -995,6 +996,8 @@ def _build(target: str, pkg: Path, manifest: dict, progress, instance: str | Non
             answer_config.delete(target)
         else:
             answer_config.save(answers)
+        # An imported collection starts with no held passages (#1118).
+        held_passages.delete(target)
         return _insert_chunks(target, pkg, manifest, progress)
     except (Exception, asyncio.CancelledError) as original:
         # Spec §6.5: a failure part-way leaves no partial collection, and so does

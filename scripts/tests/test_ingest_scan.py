@@ -512,7 +512,7 @@ class EventTests(ScanCase):
             self.assertEqual(call.kwargs, {"collection": "Coll", "target": "a.srt"})
         self.assertEqual({k: v for k, v in job["scan"].items() if k != "flags"}, {
             "invisible_removed": 1, "hidden_removed": 0, "pii_redacted": 2, "chunks_excluded": 1,
-            "cues_cut": 1, "flags_omitted": 0})
+            "cues_cut": 1, "flags_omitted": 0, "chunks_held": 0, "held": [], "held_omitted": 0})
         self.assertEqual(job["scan"]["flags"], [
             {"file": "folder/a.srt", "start_seconds": 1.0, "end_seconds": 2.0, "reason": "phrase"},
             {"file": "folder/a.srt", "start_seconds": 20.0, "end_seconds": 23.0, "reason": "repeated_cue"}])
@@ -552,7 +552,7 @@ class EventTests(ScanCase):
 
 class SettingsTests(unittest.TestCase):
     DEFAULT = {"pii": False, "pii_allow": [], "pii_names": False, "exclude_topics": [], "audio_cuts": False,
-               "transcript_checks": False, "transcript_phrases": []}
+               "transcript_checks": False, "transcript_phrases": [], "injection_check": False}
 
     def test_defaults_and_trimming(self):
         self.assertEqual(ScanSettings().model_dump(), self.DEFAULT)

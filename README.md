@@ -1193,6 +1193,10 @@ question needs are dealt with:
   sign (`µg`) or as `ug`.
 - A long run of base64, hex, percent-encoding or `\u` escapes is let through,
   and written as a guardrail event.
+- A question that matches one of the injection patterns in
+  `api/guardrails/injection_patterns.json` ("ignore all previous instructions",
+  "reveal your system prompt", chat-template markers, and their Spanish forms)
+  is let through too, and written as a guardrail event (#1118).
 
 **Limits on signed-in questions** (`POST /query`):
 
@@ -1250,11 +1254,11 @@ that reaches it is returned cut short. With hosted Claude it replaces the
 (`502`); Claude's thinking counts towards it, so don't set it low there.
 
 **Guardrail events.** Each refusal, and each question that had characters
-removed or held an encoded run, writes a guardrail event of the `input_filter`
+removed, held an encoded run or matched an injection pattern, writes a guardrail event of the `input_filter`
 gate (see [Audit log](#audit-log)). Its reason is one of `too_long`,
 `surrogate`, `private_use`, `unassigned`, `mixed_script`, `user_rate_limited`,
-`address_rate_limited` and `spend_cap` (refused), `invisible_removed` and
-`encoded_run` (let through), or `alert.spend_cap` for the alert. An anonymous
+`address_rate_limited` and `spend_cap` (refused), `invisible_removed`,
+`encoded_run` and `injection_pattern` (let through), or `alert.spend_cap` for the alert. An anonymous
 question's event keeps only its gate, decision, reason and collection.
 
 ## Workflow
@@ -1285,6 +1289,8 @@ Names are relative to the folder the file is in. A citation then shows the date 
 An `.srt` or `.vtt` entry may also hold `"cuts"`, a list of `[start, end]` times (seconds, or `MM:SS` / `HH:MM:SS`), for example `"talks/intro.srt": {"cuts": [["1:10", "2:05"]]}`. The cues they cover are left out when the collection's ingest scan has `audio_cuts` on (below).
 
 **Ingest scan.** Every upload and re-chunk removes invisible characters (zero-width and bidi characters, stray control characters) and, in text, Markdown and JSON files, HTML elements hidden with `hidden`, `aria-hidden="true"`, `display: none`, zero size or opacity, or white text. The job result lists each file's SHA-256 (`source_hashes`) and what the scan removed (`scan`). More is switched on per collection with the `scan` object of `POST /ingest/config`, off by default: `pii` replaces email addresses, phone numbers, street addresses and ID numbers with `[EMAIL]`, `[PHONE]`, `[ADDRESS]` or `[ID]` (`pii_allow` lists values to keep), `pii_names` replaces person names with `[NAME]` (the same `pii_allow` keeps listed names; Presidio finds them locally with the image's small `en_core_web_sm` model, which misses many names written in lower case or without punctuation, and a file fails rather than being stored with its names when the model can't load), `exclude_topics` drops chunks that mention any of its words or phrases, `audio_cuts` applies the metadata `cuts`, and `transcript_checks` flags repeated subtitle lines, `transcript_phrases` and references the collection's reference source lacks. Each finding is also a guardrail event (`gate: ingest_scan`) in the audit folder, with no text. Saving settings without `scan` keeps the one stored, so the Chunking Config page never turns it off. Export-package imports aren't scanned.
+
+**Passage check.** `injection_check` in the same `scan` object (off by default) checks each chunk before it is stored for text that tries to instruct an AI. A chunk that matches a passage pattern in `api/guardrails/injection_patterns.json` is held at once; every other chunk goes to the local answer model (`ANSWER_MODEL` on your Ollama, never a hosted model, so no document text leaves the host) with the prompt in `api/prompts/passage_check.md`, and is held when the model labels it `instructions` or its reply can't be read (`check_failed`). A held chunk isn't stored: the job's `scan` counts it (`chunks_held`) and lists it (`held`: file, id, reason, pattern), and a guardrail event (`injection_pattern`, `instructions` or `check_failed`, block) is written, with no text. When the model can't be reached, the file fails, as a failed store does, and a re-chunk fails whole. The check costs one model call per chunk, so a large upload with it on takes much longer. Held passages are kept for review in `./uploads/held_passages/` (never exported) and handled by a Developer through the API: `GET /ingest/held/{collection}` lists them with their text (`offset`, `limit` up to 500), `POST /ingest/held/{collection}/{id}/release` stores one as the next chunk of its file, and `POST /ingest/held/{collection}/{id}/discard` drops it; both are audited (`ingest.held.release`, `ingest.held.discard`) without the text and refused in query-only mode. Uploading a file again replaces its held passages, a re-chunk checks every chunk again but stores released text without holding it again (an exact match of the chunk's text: a re-chunk that cuts it differently checks the new chunks), and deleting the collection removes them. There's no page for them yet.
 
 You don't have to stay on the page while a job runs. The Import, Gold Standard and Transfer pages each show a **Running and recent jobs** list, read from the server whenever the page opens, so coming back to it (after visiting another page, reloading, in another tab or after logging in again) shows the running job's progress, or its result once it has finished. The newest job opens by itself; click another row to switch. The list holds your own jobs that are running or finished in the last 24 hours (at most 20 finished ones); an AI Engineer sees everyone's, with who started each.
 

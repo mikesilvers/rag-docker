@@ -102,6 +102,8 @@ ACTIONS: dict[tuple[str, str], str] = {
     ("PUT", "/collections/{name}/access"): "collection.access",       # #606
     ("POST", "/ingest/upload"): "ingest",
     ("POST", "/ingest/config"): "ingest.config",
+    ("POST", "/ingest/held/{collection}/{passage_id}/release"): "ingest.held.release",   # #1118
+    ("POST", "/ingest/held/{collection}/{passage_id}/discard"): "ingest.held.discard",
     ("POST", "/retrieval/config"): "retrieval.config",
     ("POST", "/answer/config"): "answer.config",                      # #1106
     ("PUT", "/anonymous-qa/settings"): "anonymous-qa.settings",       # #1109

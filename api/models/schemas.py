@@ -149,9 +149,19 @@ class ScanFlag(BaseModel):
     reason: str
 
 
+class HeldEntry(BaseModel):
+    """A passage the passage check held (#1118): not stored until released
+    (GET /ingest/held/{collection}). `pattern` is the id of the injection
+    pattern it matched, for `injection_pattern`."""
+    file: str
+    id: str
+    reason: str
+    pattern: str | None = None
+
+
 class ScanSummary(BaseModel):
-    """What the ingest scan removed, redacted, excluded and flagged in a job's
-    completed files (#1114). Older records read back as zeros."""
+    """What the ingest scan removed, redacted, excluded, flagged and held in a
+    job's completed files (#1114, #1118). Older records read back as zeros."""
     invisible_removed: int = 0
     hidden_removed: int = 0
     pii_redacted: int = 0
@@ -159,6 +169,9 @@ class ScanSummary(BaseModel):
     cues_cut: int = 0
     flags: list[ScanFlag] = []
     flags_omitted: int = 0
+    chunks_held: int = 0
+    held: list[HeldEntry] = []
+    held_omitted: int = 0
 
 
 class SourceHash(BaseModel):
@@ -237,6 +250,10 @@ class ScanSettings(BaseModel):
     audio_cuts: StrictBool = False
     transcript_checks: StrictBool = False
     transcript_phrases: ScanPhrases = []
+    # The passage check (#1118): each chunk is matched against the injection
+    # patterns and read by the local answer model; a chunk that looks like
+    # instructions to an assistant is held for review, not stored.
+    injection_check: StrictBool = False
 
 
 class IngestConfig(BaseModel):

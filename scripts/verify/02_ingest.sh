@@ -903,6 +903,11 @@ check "citation dates, positions and links: regressions (#1108)" $?
 # transcript flags, the settings and their save, events and the job result.
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_ingest_scan.py)
 check "ingest scan: hidden text, PII, exclusions, cuts and hashes (#1114)" $?
+# ── the passage check (#1118) ───────────────────────────────────────────────
+# Controlled cases: the pattern file, the local model's check, held passages,
+# their store and routes, a re-chunk and a collection delete.
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_injection_check.py)
+check "passage check: patterns, held passages and their routes (#1118)" $?
 # On the stack (#1114): a real upload into a collection whose ingest scan has PII
 # (with an allowlist) and an excluded topic on. What reaches the real Weaviate,
 # the job's scan summary and source hashes, and the guardrail events.

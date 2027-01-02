@@ -41,7 +41,7 @@ from pathlib import Path, PurePosixPath
 from services import answer_config, collection_writes, jobstore
 from config import settings
 from services import goldstandard
-from services import ingest_scan, origins, parts, positions, sources, splitter
+from services import held_passages, ingest_scan, origins, parts, positions, sources, splitter
 from services import weaviate_client as wc
 from services import batch_write, collection_recovery
 from services.chunker import chunk as do_chunk
@@ -474,6 +474,10 @@ class _SourceChunks:
         self.now = datetime.now(timezone.utc).isoformat()
         self._started = None
         self._first = None
+        # The passages the passage check held (#1118) and the files read, for
+        # the held-passage store once the rebuild succeeds.
+        self.held: list[dict] = []
+        self.read_files: set[str] = set()
 
     def start(self) -> None:
         reading = self._read()
@@ -502,6 +506,7 @@ class _SourceChunks:
     def _read(self):
         collection, split_settings = self.collection, self.settings
         produced = 0
+        self.held, self.read_files = [], set()
         work = Path(tempfile.mkdtemp(prefix="rechunk-", dir=settings.upload_dir))
         try:
             slots = 0
@@ -529,7 +534,10 @@ class _SourceChunks:
                     origin = origins.properties(kept)
                     # Scanned as ingest scans it (#1114), with the collection's
                     # settings now and the file's stored cuts.
-                    scanner = ingest_scan.make(collection, filename, kept)
+                    # Text released from review for the file isn't held again (#1118).
+                    scanner = ingest_scan.make(collection, filename, kept,
+                                               held_passages.released(collection, filename))
+                    self.read_files.add(filename)
                     # Split as ingest splits it (#621): a file over the per-file
                     # limits under the new settings is rebuilt as parts, however
                     # many parts it had before.
@@ -539,18 +547,25 @@ class _SourceChunks:
                                                                    _parse_file, do_chunk, scanner):
                             number += 1
                             source = filename if kind == "whole" else parts.part_name(filename, number)
-                            part = [{
-                                "content": str(c),
-                                "source_file": source,
-                                "source_type": source_type,
-                                "chunk_index": i,
-                                "chunk_strategy": split_settings.strategy,
-                                "chunk_size": split_settings.chunk_size,
-                                "chunk_overlap": split_settings.chunk_overlap,
-                                "created_at": self.now,
-                                **origin,
-                                **positions.of(c),
-                            } for i, c in enumerate(chunks)]
+
+                            def props(c, source=source, source_type=source_type, origin=origin):
+                                # A chunk's properties but content and chunk_index.
+                                return {
+                                    "source_file": source,
+                                    "source_type": source_type,
+                                    "chunk_strategy": split_settings.strategy,
+                                    "chunk_size": split_settings.chunk_size,
+                                    "chunk_overlap": split_settings.chunk_overlap,
+                                    "created_at": self.now,
+                                    **origin,
+                                    **positions.of(c),
+                                }
+
+                            part = [{"content": str(c), "chunk_index": i, **props(c)}
+                                    for i, c in enumerate(chunks)]
+                            for c, reason, pattern, why in scanner.take_held():
+                                self.held.append(held_passages.entry(
+                                    str(c), reason, pattern, why, filename, source, props(c)))
                             del chunks
                             if part:
                                 produced += len(part)
@@ -837,6 +852,17 @@ def _run(job_id: str, collection: str, operation: str, params: dict, *, source_c
         else:
             notes.append("UUIDs, properties and vectors verified unchanged after reindex; "
                          "gold-standard sessions were left alone")
+
+        if isinstance(properties, _SourceChunks):
+            # The rebuild replaced the collection: its held passages become the
+            # re-chunk's (#1118). A store that can't be written is a note.
+            try:
+                held_passages.replace_all(collection, properties.held, properties.read_files)
+            except (OSError, ValueError) as exc:
+                _log.error("Could not save the held passages of %r: %s",
+                           collection, type(exc).__name__)
+                notes.append(f"the held passages could not be saved for review "
+                             f"({type(exc).__name__}); re-chunk again to check them")
 
         finish(status="completed", chunks_written=written, notes=notes)
 

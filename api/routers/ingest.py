@@ -1,13 +1,14 @@
 from __future__ import annotations
 import asyncio
 import logging
-from fastapi import APIRouter, Form, Request, UploadFile, File
+import uuid
+from fastapi import APIRouter, Form, Query, Request, UploadFile, File
 from pydantic import ValidationError
 
 from models.schemas import (COLLECTION_NAME_MAX, CollectionName, IngestConfig,
                             IngestConfigResponse, IngestJobEntry, IngestJobList,
                             IngestUploadResponse, JobStatusResponse)
-from services import audit, ingest_config, ingest_estimate, job_lists
+from services import audit, collection_writes, held_passages, ingest_config, ingest_estimate, job_lists
 from services import ingest_pipeline
 from services import weaviate_client as wc
 from services.collection_writes import CollectionDeletingError, canonical
@@ -151,3 +152,108 @@ async def save_ingest_config(body: SaveIngestConfigBody, request: Request = None
         cfg["scan"] = (await asyncio.to_thread(ingest_config.resolve, body.collection))[0]["scan"]
     await asyncio.to_thread(ingest_config.save, cfg)
     return IngestConfigResponse(is_default=False, **cfg)
+
+
+# ── Held passages (#1118) ────────────────────────────────────────────────────
+# The chunks the ingest passage check held for review: listed, released into
+# the collection or discarded. The text is never logged or audited.
+
+# How long a release waits for the collection's writer guard before 409.
+_RELEASE_WAIT_SECONDS = 5
+# A fixed namespace for released passages' UUIDs (UUID 5 of the passage id).
+_RELEASE_NAMESPACE = uuid.UUID("5d0f6c1e-2b7a-4d38-9a51-1118c0de1118")
+
+
+class _HeldNotFound(Exception):
+    pass
+
+
+class _CollectionGone(Exception):
+    pass
+
+
+def _held_not_found(passage_id: str):
+    return api_error(404, "HELD_PASSAGE_NOT_FOUND", f"No held passage '{passage_id}'.")
+
+
+def _held_view(passage: dict) -> dict:
+    return {key: passage.get(key) for key in
+            ("id", "file", "source_file", "reason", "pattern", "check_reason", "text", "held_at")}
+
+
+@router.get("/held/{collection}")
+async def list_held(collection: CollectionName, request: Request = None,
+                    offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500)):
+    refusal = await usable_collection(request, collection, "No held passages were read")
+    if refusal is not None:
+        return refusal
+    held = await asyncio.to_thread(held_passages.list_held, collection)
+    return {"collection": collection, "total": len(held),
+            "held": [_held_view(p) for p in held[offset:offset + limit]]}
+
+
+def _release_sync(collection: str, passage_id: str) -> dict:
+    """Store a held passage, under the collection's writer guard. Raises
+    CollectionDeletingError, CollectionBusyError, _HeldNotFound,
+    _CollectionGone, or the Weaviate or store error."""
+    if collection_writes.delete_in_progress(collection):
+        raise CollectionDeletingError(collection)
+    with collection_writes.guard(collection, timeout=_RELEASE_WAIT_SECONDS):
+        if collection_writes.delete_in_progress(collection):
+            raise CollectionDeletingError(collection)
+        passage = held_passages.get(collection, passage_id)
+        if passage is None:
+            raise _HeldNotFound()
+        if not wc._collection_exists_sync(collection):
+            raise _CollectionGone()
+        highest = wc._max_chunk_index_sync(collection, passage["source_file"])
+        index = 0 if highest is None else highest + 1
+        properties = {**passage["properties"], "content": passage["text"], "chunk_index": index}
+        # The same UUID on a retry: no second copy (S8.2).
+        object_uuid = str(uuid.uuid5(_RELEASE_NAMESPACE, passage_id))
+        wc._insert_chunk_sync(collection, object_uuid, properties)
+        held_passages.mark_released(collection, passage_id)
+        return {"collection": collection, "id": passage_id, "file": passage["file"],
+                "source_file": passage["source_file"], "chunk_index": index}
+
+
+@router.post("/held/{collection}/{passage_id}/release")
+async def release_held(collection: CollectionName, passage_id: str, request: Request = None):
+    audit.note(collection=collection, passage=passage_id)
+    refusal = await usable_collection(request, collection, "No passage was released")
+    if refusal is not None:
+        return refusal
+    passage = await asyncio.to_thread(held_passages.get, collection, passage_id)
+    if passage is None:
+        return _held_not_found(passage_id)
+    audit.note(target=passage["file"])
+    try:
+        return await asyncio.to_thread(_release_sync, collection, passage_id)
+    except CollectionDeletingError:
+        return collection_deleting_error(collection)
+    except collection_writes.CollectionBusyError:
+        return api_error(409, "COLLECTION_BUSY",
+                         f"A write is in progress for '{collection}'; release the passage after it finishes.",
+                         detail={"collection": collection})
+    except _HeldNotFound:
+        return _held_not_found(passage_id)
+    except _CollectionGone:
+        return collection_not_found(collection)
+    except Exception:                                 # noqa: BLE001
+        # The cause is logged, not sent (#366); the passage stays held.
+        _log.exception("Could not release a held passage of %r", collection)
+        return api_error(503, "SERVICE_UNAVAILABLE",
+                         f"The passage could not be stored in '{collection}'; it is still held.")
+
+
+@router.post("/held/{collection}/{passage_id}/discard")
+async def discard_held(collection: CollectionName, passage_id: str, request: Request = None):
+    audit.note(collection=collection, passage=passage_id)
+    refusal = await usable_collection(request, collection, "No passage was discarded")
+    if refusal is not None:
+        return refusal
+    passage = await asyncio.to_thread(held_passages.discard, collection, passage_id)
+    if passage is None:
+        return _held_not_found(passage_id)
+    audit.note(target=passage["file"])
+    return {"collection": collection, "id": passage_id, "file": passage["file"]}

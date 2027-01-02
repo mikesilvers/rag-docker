@@ -21,7 +21,13 @@ Per collection, off unless its ingest settings turn them on (`scan`):
 - chunks that name an excluded topic aren't stored;
 - time ranges a subtitle's rag-metadata.json entry gives as `cuts` are left out;
 - transcript checks flag repeated cues, configured phrases and references the
-  collection's reference source lacks. Flagged text is still stored.
+  collection's reference source lacks. Flagged text is still stored;
+- the passage check (#1118, `injection_check`): each chunk that matches a
+  passage pattern of the built-in prompt-injection list
+  (services/injection_patterns), or that the local answer model reads as
+  instructions aimed at an AI assistant (services/passage_check), is held for
+  review (services/held_passages) instead of stored. When the model can't be
+  asked, the file fails.
 
 Each file writes one guardrail event (gate `ingest_scan`) per reason that applied,
 never any text. Export-package imports and the operator loader are not scanned:
@@ -39,9 +45,10 @@ import threading
 import unicodedata
 import uuid
 from pathlib import Path
+from collections import Counter
 from typing import Any, Callable, Iterable, Iterator
 
-from services import audit, origins, pii_patterns, positions, splitter
+from services import audit, injection_patterns, origins, passage_check, pii_patterns, positions, splitter
 
 _log = logging.getLogger(__name__)
 
@@ -58,7 +65,9 @@ _VOID = frozenset("area base br col embed hr img input link meta source track wb
 # Reasons and their guardrail decision.
 PASS_REASONS = ("invisible_characters", "hidden_html", "pii_redacted", "audio_cut",
                 "repeated_cue", "phrase", "reference_not_found")
-BLOCK_REASONS = ("exclude_topic",)
+BLOCK_REASONS = ("exclude_topic", "injection_pattern", "instructions", "check_failed")
+# The reasons a chunk is held for review (#1118).
+HELD_REASONS = ("injection_pattern", "instructions", "check_failed")
 _REPEATS = 3
 # The name scan (#1117): its placeholder, the most text one call analyses, and
 # the spaCy model, the one already in the image (nothing is downloaded).
@@ -335,7 +344,8 @@ class Scanner:
     """The scan of one file: its settings, and what it found."""
 
     def __init__(self, collection: str, name: str, settings: Any = None,
-                 cuts: Iterable[tuple[float, float]] = (), reference: Any = None) -> None:
+                 cuts: Iterable[tuple[float, float]] = (), reference: Any = None,
+                 released: Iterable[str] = ()) -> None:
         from models.schemas import ScanSettings
         self.collection, self.name = collection, name
         self.settings = settings if settings is not None else ScanSettings()
@@ -347,8 +357,15 @@ class Scanner:
         self.exclude = phrase_pattern(self.settings.exclude_topics)
         self.phrases = phrase_pattern(self.settings.transcript_phrases) if self.checks else None
         self.counts = {"invisible_removed": 0, "hidden_removed": 0, "pii_redacted": 0,
-                       "chunks_excluded": 0, "cues_cut": 0}
+                       "chunks_excluded": 0, "cues_cut": 0, "chunks_held": 0}
         self.flags: list[tuple[float | None, float | None, str]] = []
+        # The passage check (#1118): the SHA-256 of text released from review
+        # for this file (a re-chunk stores it unchecked), and the chunks held
+        # since take_held() last ran: (chunk, reason, pattern id, model reason).
+        self.check = bool(self.settings.injection_check)
+        self.released = set(released)
+        self.held_now: list[tuple[Any, str, str | None, str | None]] = []
+        self.held_reasons: Counter = Counter()
 
     # Text ----------------------------------------------------------------
 
@@ -450,14 +467,17 @@ class Scanner:
     # Chunks ----------------------------------------------------------------
 
     def chunks(self, chunks: list[Any], path: Path | None = None) -> list[Any]:
-        """The chunks to store: those naming an excluded topic are dropped. The
-        rest keep their order and their positions."""
+        """The chunks to store: those naming an excluded topic are dropped, and
+        with the passage check on, those it holds are set aside (take_held).
+        The rest keep their order and their positions."""
         kept = []
         for chunk in chunks:
             if self.exclude is not None and self.exclude.search(str(chunk)):
                 self.counts["chunks_excluded"] += 1
                 continue
             kept.append(chunk)
+        if self.check:
+            kept = [chunk for chunk in kept if not self._held(chunk)]
         if self.reference is not None:
             from services import reference_lookup
             for chunk in kept:
@@ -468,6 +488,31 @@ class Scanner:
         return kept
 
     # Streamed text: the cleaned copy a .txt, .md or .csv is chunked from ----
+
+    def _held(self, chunk: Any) -> bool:
+        """The passage check of one chunk (#1118): True when it is held.
+        passage_check.CheckUnavailable propagates, and the file fails."""
+        from services import held_passages
+        text = str(chunk)
+        if self.released and held_passages.text_hash(text) in self.released:
+            return False
+        pattern = injection_patterns.match(text, "passage")
+        if pattern is not None:
+            reason, why = "injection_pattern", None
+        else:
+            label, why = passage_check.check(text)
+            if label == passage_check.CLEAN:
+                return False
+            reason = label
+        self.held_now.append((chunk, reason, pattern, why))
+        self.held_reasons[reason] += 1
+        self.counts["chunks_held"] += 1
+        return True
+
+    def take_held(self) -> list[tuple[Any, str, str | None, str | None]]:
+        """The chunks held since the last call, which forgets them."""
+        held, self.held_now = self.held_now, []
+        return held
 
     def copy_text(self, path: Path, ftype: str, dest: Path) -> None:
         encoding = splitter.text_encoding(path)
@@ -527,6 +572,7 @@ class Scanner:
         }
         for _, _, reason in self.flags:
             found[reason] = found.get(reason, 0) + 1
+        found.update(self.held_reasons)
         order = PASS_REASONS + BLOCK_REASONS
         return [(reason, "block" if reason in BLOCK_REASONS else "pass")
                 for reason in order if found.get(reason)]
@@ -536,8 +582,9 @@ class Scanner:
         for reason, decision in self.reasons():
             audit.guardrail(GATE, decision, reason, collection=self.collection, target=self.name)
 
-    def finish(self, job: dict, label: str) -> None:
-        """Add what this file's scan found to the job, then log its events."""
+    def finish(self, job: dict, label: str, held: Iterable[dict] = ()) -> None:
+        """Add what this file's scan found to the job, then log its events.
+        `held` is the file's saved held passages (services/held_passages)."""
         summary = job.setdefault("scan", empty_summary())
         for key, value in self.counts.items():
             summary[key] = summary.get(key, 0) + value
@@ -547,12 +594,21 @@ class Scanner:
                 flags.append({"file": label, "start_seconds": start, "end_seconds": end, "reason": reason})
             else:
                 summary["flags_omitted"] = summary.get("flags_omitted", 0) + 1
+        listed = summary.setdefault("held", [])
+        for passage in held:
+            if len(listed) < FLAGS_MAX:
+                listed.append({"file": label, "id": passage["id"], "reason": passage["reason"],
+                               "pattern": passage["pattern"]})
+            else:
+                summary["held_omitted"] = summary.get("held_omitted", 0) + 1
         self.log_events()
 
 
 def empty_summary() -> dict:
     return {"invisible_removed": 0, "hidden_removed": 0, "pii_redacted": 0, "chunks_excluded": 0,
-            "cues_cut": 0, "flags": [], "flags_omitted": 0}
+            "cues_cut": 0, "flags": [], "flags_omitted": 0, "chunks_held": 0, "held": [],
+            "held_omitted": 0}
+
 
 
 def add_hash(job: dict, label: str, digest: str) -> None:
@@ -564,14 +620,16 @@ def add_hash(job: dict, label: str, digest: str) -> None:
         job["source_hashes_omitted"] = job.get("source_hashes_omitted", 0) + 1
 
 
-def make(collection: str, name: str, origin: dict | None) -> Scanner:
-    """The scan of one file, with the collection's settings as they are now."""
+def make(collection: str, name: str, origin: dict | None,
+         released: Iterable[str] = ()) -> Scanner:
+    """The scan of one file, with the collection's settings as they are now.
+    `released` is the file's released hashes (a re-chunk, #1118)."""
     from services import ingest_config
     settings = ingest_config.scan_settings(collection)
     reference = None
     if settings.transcript_checks and name.lower().endswith(_SUBTITLES):
         reference = _reference(collection)
-    return Scanner(collection, name, settings, origins.cuts_of(origin), reference)
+    return Scanner(collection, name, settings, origins.cuts_of(origin), reference, released)
 
 
 def _reference(collection: str) -> Any:

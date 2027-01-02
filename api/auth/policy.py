@@ -49,6 +49,10 @@ ACCESS: dict[tuple[str, str], str] = {
     ("GET", "/ingest/jobs"): DEVELOPER,                 # the caller's jobs only (#617)
     ("GET", "/ingest/config/{collection}"): DEVELOPER,
     ("POST", "/ingest/config"): DEVELOPER,
+    # Passages the ingest passage check held for review (#1118).
+    ("GET", "/ingest/held/{collection}"): DEVELOPER,
+    ("POST", "/ingest/held/{collection}/{passage_id}/release"): DEVELOPER,
+    ("POST", "/ingest/held/{collection}/{passage_id}/discard"): DEVELOPER,
     ("POST", "/retrieval/config"): DEVELOPER,
     # Answer settings (#1106): reading them is a Developer's too, since they hold
     # the rules as written.
@@ -169,6 +173,8 @@ QUERY_ONLY_REFUSED = frozenset({
     ("DELETE", "/collections/{name}"),
     ("POST", "/ingest/upload"),
     ("POST", "/ingest/config"),
+    ("POST", "/ingest/held/{collection}/{passage_id}/release"),     # #1118
+    ("POST", "/ingest/held/{collection}/{passage_id}/discard"),
     ("POST", "/retrieval/config"),
     ("POST", "/answer/config"),
     ("POST", "/goldstandard/generate"),

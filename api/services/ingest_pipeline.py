@@ -24,7 +24,7 @@ from services import batch_write, collection_writes, jobstore
 from config import settings
 from models.schemas import IngestConfig
 from services.chunker import MAX_TEXT_CHARACTERS, chunk as do_chunk
-from services import ingest_estimate, ingest_scan, origins, parts, positions, sources, splitter, subtitles
+from services import held_passages, ingest_estimate, ingest_scan, origins, parts, positions, sources, splitter, subtitles
 from services import weaviate_client as wc
 
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md", ".csv", ".json", ".jsonl"}
@@ -870,6 +870,9 @@ def _process_job_sync(
                 origin = {**(origin_of or {}).get(path, {}), "added": origins.added(created)}
                 # The ingest scan (#1114), with the collection's settings now.
                 scanner = ingest_scan.make(collection, name, origin)
+                # The passages the passage check held (#1118), saved for review
+                # only when the file completes.
+                file_held: list[dict] = []
                 stored, part_count, kind, replacing = 0, 0, "whole", False
                 try:
                     # A file over the per-file limits comes as parts (#621), each
@@ -886,12 +889,12 @@ def _process_job_sync(
                                 marked = True
                         part_count += 1
                         source = name if kind == "whole" else parts.part_name(name, part_count)
-                        weaviate_chunks = [
-                            {
-                                "content": str(c),
+
+                        def props(c: Any, source: str = source) -> dict:
+                            # A chunk's stored properties but content and chunk_index.
+                            return {
                                 "source_file": source,
                                 "source_type": source_type,
-                                "chunk_index": i,
                                 "chunk_strategy": strategy,
                                 "chunk_size": chunk_size,
                                 "chunk_overlap": chunk_overlap,
@@ -899,8 +902,12 @@ def _process_job_sync(
                                 **origins.properties(origin),
                                 **positions.of(c),
                             }
-                            for i, c in enumerate(chunks)
-                        ]
+
+                        weaviate_chunks = [{"content": str(c), "chunk_index": i, **props(c)}
+                                           for i, c in enumerate(chunks)]
+                        for c, reason, pattern, why in scanner.take_held():
+                            file_held.append(held_passages.entry(
+                                str(c), reason, pattern, why, name, source, props(c)))
                         characters = sum(len(c) for c in chunks)
                         ingest_estimate.part_chunked(job, label, len(chunks), characters,
                                                      first=not has_entry)
@@ -963,8 +970,20 @@ def _process_job_sync(
 
                 if problem is None:
                     job["files_completed"] += 1
+                    # Its held passages replace the earlier ones (#1118). A
+                    # store that can't be written doesn't fail the stored file.
+                    saved = file_held
+                    try:
+                        held_passages.replace_file(collection, name, file_held)
+                    except (OSError, ValueError) as exc:
+                        saved = []
+                        _log.error("Could not save the held passages of %r for %r: %s",
+                                   name, collection, type(exc).__name__)
+                        job["errors"].append(
+                            f"{label}: its held passages could not be saved for review "
+                            f"({type(exc).__name__}); upload it again to check them")
                     # What the scan found, and the hash, count for completed files only.
-                    scanner.finish(job, label)
+                    scanner.finish(job, label, saved)
                     if digest is not None:
                         ingest_scan.add_hash(job, label, digest)
                     if kind == "part":

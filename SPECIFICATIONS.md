@@ -387,7 +387,8 @@ Collections are loaded on the host with `python -m loader`." to: `POST /collecti
 /goldstandard/regenerate`, `PATCH /goldstandard/session/{session_id}/pair/{pair_id}`, `POST /goldstandard/save`,
 `POST /import`, `POST /prepare/upload`, `DELETE /prepare/documents/{document_id}`, `DELETE
 /prepare/documents/{document_id}/prepared`, `POST /prepare/jobs`, `POST /prepare/job/{job_id}/cancel`, `POST
-/prepare/import`, `POST /tune/rechunk`, `POST /tune/reembed` and `POST /tune/reindex`. The check comes after every
+/prepare/import`, `POST /tune/rechunk`, `POST /tune/reembed`, `POST /tune/reindex`, `POST /ingest/held/{collection}/{passage_id}/release`
+and `POST /ingest/held/{collection}/{passage_id}/discard` (#1118). The check comes after every
 other refusal of a session or a key (§3.1.8), so a caller refused today is refused the same way, and before the route
 reads the body. The refusal carries its principal, so it is audited as the route's action, result `refused`.
 
@@ -677,6 +678,9 @@ a Greek letter by name and passes.
 `=`) with a digit, a lower-case and an upper-case letter; 32 or more hex digits, optionally after `0x`; 8 or more
 `%XX`; 4 or more `\uXXXX` or `\xXX` in a row.
 
+**Injection patterns** pass, flagged `injection_pattern` (#1118): the cleaned question matches a pattern of
+`api/guardrails/injection_patterns.json` that applies to questions (§5.1.4). The flag never refuses a question.
+
 **Rate limits** (`POST /query` only). `QUERY_PER_USER_PER_MINUTE` 30 and `QUERY_PER_ADDRESS_PER_MINUTE` 60 (0-100000,
 0 = off), in a sliding 60 s window in memory shared with §2.9's limiter (`api/services/rate_window.py`). Under one
 lock, the principal's count (its `user_id`: a person's sessions and a service principal's keys share it) and then
@@ -717,7 +721,8 @@ error or in the audit log. `details` carry numbers and short codes, never a ques
 **Guardrail events** (§3.1.9), gate `input_filter`, written with `request=` on `/query` (the question as sent, scrubbed,
 except for `too_long`) and `anonymous=True` on the anonymous route: block `too_long`, `surrogate`, `private_use`,
 `unassigned`, `mixed_script`, `empty` (anonymous only: nothing left after cleaning), `user_rate_limited`,
-`address_rate_limited`, `spend_cap`, `alert.spend_cap`; pass `invisible_removed`, `encoded_run` (one event each).
+`address_rate_limited`, `spend_cap`, `alert.spend_cap`; pass `invisible_removed`, `encoded_run`, `injection_pattern`
+(one event each).
 Nothing is written for an unchanged, unflagged question, or for the anonymous route's own refusals (§2.9). Every
 event but the rate limits' own is written after the limits admitted the question, and each day file is bounded by
 `GUARDRAIL_LOG_MAX_BYTES_PER_DAY` (§3.1.9).
@@ -1368,7 +1373,11 @@ failed file stores nothing, so what its scan found isn't reported). `scan` count
 characters and hidden HTML elements removed, the PII matches replaced, the chunks excluded and
 the subtitle cues cut (`invisible_removed`, `hidden_removed`, `pii_redacted`, `chunks_excluded`,
 `cues_cut`), and `flags` lists at most 100 transcript flags in the order found, each
-`{file, start_seconds, end_seconds, reason}`, with `flags_omitted` counting the rest.
+`{file, start_seconds, end_seconds, reason}`, with `flags_omitted` counting the rest. The passage
+check (§5.1.4, #1118) adds `chunks_held` (0 with the check off, and in older job records), which counts the chunks held for review and `held` lists at most 100 of
+them, each `{file, id, reason, pattern}` (`id` the held passage's, `reason` `injection_pattern`,
+`instructions` or `check_failed`, `pattern` the matching pattern's id or `null`), with `held_omitted`
+counting the rest; a held passage whose save failed isn't listed (the job's `errors` says so).
 `source_hashes` lists at most 1,000 `{file, sha256}` entries, the SHA-256 of each completed and
 retained file's bytes as uploaded, and `source_hashes_omitted` counts the rest. `file` is as in
 `errors`. Job records written before these fields existed read back with zero counts and empty
@@ -1490,7 +1499,8 @@ Returns the saved default chunking configuration for a collection. If no configu
   "similarity_threshold": null,
   "min_chunk_size": 100,
   "scan": {"pii": false, "pii_allow": [], "pii_names": false, "exclude_topics": [],
-           "audio_cuts": false, "transcript_checks": false, "transcript_phrases": []},
+           "audio_cuts": false, "transcript_checks": false, "transcript_phrases": [],
+           "injection_check": false},
   "is_default": false
 }
 ```
@@ -1507,7 +1517,7 @@ POST /ingest/config
 
 Saves (upserts) a default chunking configuration for a collection. Creates the config entry on first call; overwrites on subsequent calls. Used by the Chunking Config page. Does not re-process existing documents. A collection that doesn't exist, or one the caller may not use, is `404 COLLECTION_NOT_FOUND` and nothing is saved (#606; before it, settings were saved for any name).
 
-**Request body:** same schema as the GET response above, including `collection` (which selects the target) but excluding `is_default` (server-computed). `scan` holds the ingest scan's settings (§5.1.4, #1114): a body without it keeps the collection's stored `scan` (the defaults when none is stored), so a client that only sends the chunking fields never turns a scan off, and a body with it replaces it whole. `pii`, `pii_names`, `audio_cuts` and `transcript_checks` are booleans; `pii_allow`, `exclude_topics` and `transcript_phrases` are lists of at most 100 strings, each trimmed, 1 to 200 characters and with no control character; another key inside `scan` is refused. A value that breaks these rules is `422 INVALID_PARAMETER` and nothing is saved.
+**Request body:** same schema as the GET response above, including `collection` (which selects the target) but excluding `is_default` (server-computed). `scan` holds the ingest scan's settings (§5.1.4, #1114): a body without it keeps the collection's stored `scan` (the defaults when none is stored), so a client that only sends the chunking fields never turns a scan off, and a body with it replaces it whole. `pii`, `pii_names`, `audio_cuts`, `transcript_checks` and `injection_check` (#1118) are booleans; `pii_allow`, `exclude_topics` and `transcript_phrases` are lists of at most 100 strings, each trimmed, 1 to 200 characters and with no control character; another key inside `scan` is refused. A value that breaks these rules is `422 INVALID_PARAMETER` and nothing is saved.
 
 **Response 201:** the saved configuration, in the same shape as the GET response, with `is_default: false`.
 ```json
@@ -1519,7 +1529,8 @@ Saves (upserts) a default chunking configuration for a collection. Creates the c
   "similarity_threshold": null,
   "min_chunk_size": 100,
   "scan": {"pii": false, "pii_allow": [], "pii_names": false, "exclude_topics": [],
-           "audio_cuts": false, "transcript_checks": false, "transcript_phrases": []},
+           "audio_cuts": false, "transcript_checks": false, "transcript_phrases": [],
+           "injection_check": false},
   "is_default": false
 }
 ```
@@ -2236,7 +2247,7 @@ one may. The role of a request is the one stored for its user at that moment, ne
 | any session (also one with a password change due) | `GET /auth/me`, `POST /auth/logout`, `POST /auth/password` |
 | any session, after a due password change (also one with a two-step set-up due) | `GET /auth/mfa`, `POST /auth/mfa/enroll`, `POST /auth/mfa/enroll/confirm`, `POST /auth/mfa/recovery-codes`, `POST /auth/mfa/disable` |
 | `end_user` | `GET /collections`, `POST /query`, `GET /retrieval/config/{collection}` |
-| `developer` | `GET /health/details`; `POST /collections`; `POST /ingest/upload`, `GET /ingest/job/{job_id}`, `GET /ingest/jobs`, `GET /ingest/config/{collection}`, `POST /ingest/config`; `POST /retrieval/config`; `GET /answer/config/{collection}`, `POST /answer/config`; `POST /goldstandard/generate`, `GET /goldstandard/session/{session_id}`, `GET /goldstandard/sessions`, `PATCH /goldstandard/session/{session_id}/pair/{pair_id}`, `POST /goldstandard/regenerate`, `POST /goldstandard/save`, `GET /goldstandard/download/{filename}`; `POST /export`, `GET /export/job/{job_id}`, `GET /export/jobs`, `POST /import`, `GET /import/job/{job_id}`, `GET /import/jobs`, `GET /packages`, `GET /packages/{filename}` (#677), `GET /help/transfer`; `GET /tune/{collection}`; document preparation (§3.1.11): `POST /prepare/upload`, `GET /prepare/documents`, `GET /prepare/documents/{document_id}`, `GET /prepare/documents/{document_id}/raw`, `GET /prepare/documents/{document_id}/prepared`, `DELETE /prepare/documents/{document_id}`, `DELETE /prepare/documents/{document_id}/prepared`, `POST /prepare/jobs`, `GET /prepare/jobs`, `GET /prepare/job/{job_id}`, `POST /prepare/job/{job_id}/cancel`, `POST /prepare/import` |
+| `developer` | `GET /health/details`; `POST /collections`; `POST /ingest/upload`, `GET /ingest/job/{job_id}`, `GET /ingest/jobs`, `GET /ingest/config/{collection}`, `POST /ingest/config`, `GET /ingest/held/{collection}`, `POST /ingest/held/{collection}/{passage_id}/release`, `POST /ingest/held/{collection}/{passage_id}/discard` (#1118); `POST /retrieval/config`; `GET /answer/config/{collection}`, `POST /answer/config`; `POST /goldstandard/generate`, `GET /goldstandard/session/{session_id}`, `GET /goldstandard/sessions`, `PATCH /goldstandard/session/{session_id}/pair/{pair_id}`, `POST /goldstandard/regenerate`, `POST /goldstandard/save`, `GET /goldstandard/download/{filename}`; `POST /export`, `GET /export/job/{job_id}`, `GET /export/jobs`, `POST /import`, `GET /import/job/{job_id}`, `GET /import/jobs`, `GET /packages`, `GET /packages/{filename}` (#677), `GET /help/transfer`; `GET /tune/{collection}`; document preparation (§3.1.11): `POST /prepare/upload`, `GET /prepare/documents`, `GET /prepare/documents/{document_id}`, `GET /prepare/documents/{document_id}/raw`, `GET /prepare/documents/{document_id}/prepared`, `DELETE /prepare/documents/{document_id}`, `DELETE /prepare/documents/{document_id}/prepared`, `POST /prepare/jobs`, `GET /prepare/jobs`, `GET /prepare/job/{job_id}`, `POST /prepare/job/{job_id}/cancel`, `POST /prepare/import` |
 | `engineer` | `DELETE /collections/{name}`; per-collection access (#606, browser sessions only): `GET /collections/{name}/access`, `PUT /collections/{name}/access`; anonymous questions (#1109, §2.9, browser sessions only): `GET /anonymous-qa/settings`, `PUT /anonymous-qa/settings`; `POST /tune/rechunk`, `POST /tune/reembed`, `POST /tune/reindex`, `GET /tune/job/{job_id}`; `GET /metrics/latency`; `GET /goldstandard/diagnostics`; FastAPI's `GET /docs`, `GET /docs/oauth2-redirect`, `GET /redoc`, `GET /openapi.json`; account administration: `GET /auth/users`, `POST /auth/users`, `POST /auth/users/{username}/reset-password`, `POST /auth/users/{username}/role`, `POST /auth/users/{username}/disable`, `POST /auth/users/{username}/enable`, `POST /auth/users/{username}/reset-mfa`, `POST /auth/mfa/policy`; service principals and keys: `GET /auth/service-principals`, `POST /auth/service-principals`, `POST /auth/service-principals/{name}/role`, `POST /auth/service-principals/{name}/disable`, `POST /auth/service-principals/{name}/enable`, `POST /auth/service-principals/{name}/keys`, `POST /auth/service-principals/{name}/keys/{key_id}/revoke`; groups for collection access (#784, browser sessions only): `GET /auth/groups`, `POST /auth/groups`, `POST /auth/groups/{name}/rename`, `PUT /auth/groups/{name}/members`, `POST /auth/groups/{name}/delete`; the audit log (§3.1.9): `GET /audit`, `GET /audit.csv`, `GET /audit/guardrail-blocks` (#1115) |
 
 The matrix is one table in `api/auth/policy.py`. A route without an entry is refused for everyone (`403
@@ -2587,7 +2598,7 @@ the `ingest_uploads` volume, which `scripts/backup.sh` backs up (#848).
 **Actions.** `auth.login` (success, failure, throttled), `auth.logout`, `auth.password`; `query`;
 `collection.create`, `collection.delete`; per-collection access (#606): `collection.access` (`restricted_before`,
 `restricted_after`, `added`, `removed`, and `anonymous_qa_closed` when it closed anonymous questions, #1109), `collection.access.refused` (a refused collection on a route with no action
-of its own); `ingest`, `ingest.config`; `retrieval.config`; `answer.config` (the collection, never the text, #1106); `anonymous-qa.settings` (#1109, §2.9: the collection opened or closed, `details.opened`, `show_sources`, `previous`; a question to `POST /anonymous-qa/query` is never recorded); `export`, `import`; export packages (#677):
+of its own); `ingest`, `ingest.config`, `ingest.held.release` and `ingest.held.discard` (#1118: the file as `target`, `details.passage` the passage id, never its text); `retrieval.config`; `answer.config` (the collection, never the text, #1106); `anonymous-qa.settings` (#1109, §2.9: the collection opened or closed, `details.opened`, `show_sources`, `previous`; a question to `POST /anonymous-qa/query` is never recorded); `export`, `import`; export packages (#677):
 `package.download` (each `GET` or `HEAD` of `/packages/{filename}`, a key file's included (#676), `details.file`; `details.completed` for a `GET`,
 `details.head: true` for a `HEAD`) and `package.delete`
 (each deletion of a package, `details.file` and `details.reason` `downloaded`, with the downloading caller as actor,
@@ -2918,6 +2929,7 @@ Standard error codes:
 | Code | HTTP Status | Meaning |
 |---|---|---|
 | `COLLECTION_NOT_FOUND` | 404 | Named collection does not exist |
+| `HELD_PASSAGE_NOT_FOUND` | 404 | `POST /ingest/held/{collection}/{passage_id}/release` or `/discard`: no such held passage in the collection (§5.1.4, #1118) |
 | `COLLECTION_EXISTS` | 409 | Collection already exists |
 | `COLLECTION_BUSY` | 409 | Delete refused while an ingest, export, import, tune or gold-standard generation job is active for the collection; generation could not get the collection's writer guard within one second |
 | `COLLECTION_DELETING` | 409 | A new ingest, export, tune or generation job refused while a delete of its collection is in progress (an import job fails with it) |
@@ -3888,11 +3900,61 @@ Opt-in, per collection:
   `transcript_phrases` entry, matched as `exclude_topics`), and `reference_not_found` (a stored
   chunk naming a reference the collection's `reference_source` has, with a number it lacks; not
   checked when the source can't be loaded, or for a chunk with more than 20 references).
+- **`injection_check`** (#1118). After the exclusions and before the reference check, each chunk
+  that would be stored is checked, in order: a chunk whose exact text (SHA-256) was released from
+  review for this file (below) is stored unchecked; a chunk that matches a pattern of
+  `api/guardrails/injection_patterns.json` applying to passages is held (`injection_pattern`);
+  every other chunk goes to the local answer model (`ANSWER_MODEL` on Ollama's `/api/chat`, never
+  a hosted model, temperature 0, JSON format, at most 256 tokens) with the system prompt of
+  `api/prompts/passage_check.md` and the passage between randomly named tags. A reply that is
+  exactly `{"label": "instructions" | "clean", "reason": <string of at most 200 characters>}`
+  holds the chunk on `instructions` and stores it on `clean`; any other reply, one cut off by the
+  token limit included, holds it as `check_failed`. When the model can't be asked (no connection,
+  a non-2xx answer), the file fails as for `pii_names`, with the error naming `injection_check`,
+  and a re-chunk fails whole. Held chunks aren't stored; the file's stored chunks are numbered
+  from 0 without them.
+
+**Patterns.** `api/guardrails/injection_patterns.json` is `{"version": <int >= 1>, "patterns":
+[{"id", "pattern", "applies"}, ...]}`: ids unique, `[a-z0-9][a-z0-9_]{0,63}`; each pattern a
+Python regular expression compiled case-insensitive, with bounded repeats only; `applies` a
+non-empty list of `question` (§2.10's input filter) and `passage`. Any other key or value, or a
+file that can't be read, stops the API at startup. The first match, in file order, names the
+pattern. The shipped file holds English and Spanish patterns (ignoring instructions, revealing the
+system prompt, new instructions, "from now on you are", notes addressed to an AI, chat-template
+markers, role overrides, and a `system:` / `assistant:` line for passages only). The prompt file's
+first line is `version: <n>`, then a blank line and the text; another shape stops the API too.
+
+**Held passages** are kept per collection in `{UPLOAD_DIR}/held_passages/<name>.json` (the
+canonical name, made safe as ingest settings are, so both spellings share one store), written
+atomically as settings are and swept of interrupted saves at startup. Each holds `id` (32 hex),
+`file`, `source_file` (its part name for a split file), `reason`, `pattern`, `check_reason` (the
+model's reason or `null`), `text` (after the scan's redactions), `held_at` and the chunk's other
+properties; `released` keeps, per file, the SHA-256 of released text. A file that completes
+replaces its held passages and clears its released hashes; a re-chunk that succeeds replaces the
+whole list and keeps released hashes only for the files it read; a collection delete removes the
+store, and creating or importing a collection removes one a half-finished delete left. The store
+is never exported. An unreadable or invalid store reads as empty (logged, without text). A store
+that can't be written after a file's chunks are stored doesn't fail the file: the job's `errors`
+says its held passages could not be saved. With the check off, a file that completes still
+replaces its held passages (with none).
+
+**Review routes** (Developer, §3.1.3 ingest, the collection's access as for its settings):
+`GET /ingest/held/{collection}?offset=0&limit=100` (`limit` 1-500) answers `{collection, total,
+held: [{id, file, source_file, reason, pattern, check_reason, text, held_at}]}`, oldest first.
+`POST /ingest/held/{collection}/{passage_id}/release` stores the passage, under the collection's
+writer guard (waiting at most 5 s: else `409 COLLECTION_BUSY`; `409 COLLECTION_DELETING` during a
+delete), as the next chunk of its `source_file` (the highest stored `chunk_index` + 1, or 0) with
+its saved properties and original `created_at`, under a UUID 5 of the passage id (a retry replaces
+the same object), then removes it from the list and keeps its hash; it answers `{collection, id,
+file, source_file, chunk_index}`. `POST /ingest/held/{collection}/{passage_id}/discard` removes it
+and answers `{collection, id, file}`. An unknown passage is `404 HELD_PASSAGE_NOT_FOUND`; a store
+error is `503 SERVICE_UNAVAILABLE` with the passage still held. Both POSTs are audited
+(`ingest.held.release`, `ingest.held.discard`, §3.1.9) and refused in query-only mode (§2.11).
 
 Each completed file writes one guardrail event (§3.1.9) with gate `ingest_scan` and the file as
 `target` per reason that applied to it: `invisible_characters`, `hidden_html`, `pii_redacted`,
 `audio_cut`, `repeated_cue`, `phrase` and `reference_not_found` with decision `pass`, and
-`exclude_topic` with `block`. Events carry no text or counts. An ingest job also reports the
+`exclude_topic`, `injection_pattern`, `instructions` and `check_failed` with `block`. Events carry no text or counts. An ingest job also reports the
 counts and flags in its `scan` (§3.1.3); a re-chunk's job result is unchanged. Memory stays
 bounded: text and CSV files are cleaned into a temporary copy written in blocks, JSON and
 elements one unit at a time.
@@ -5051,6 +5113,9 @@ rag-docker/
 │   │   ├── audit.py             # The audit log: records, rotation, reading, the request middleware (#29); guardrail events (#1115)
 │   │   ├── pii_patterns.py      # Pattern PII scrubber for guardrail questions (#1115) and the ingest scan (#1114)
 │   │   ├── ingest_scan.py       # Ingest scan: invisible characters, hidden HTML, PII and names, exclusions, cuts, flags (#1114, #1117)
+│   │   ├── injection_patterns.py # Loads and matches the injection patterns (#1118)
+│   │   ├── passage_check.py     # The local model's passage check at ingest (#1118)
+│   │   ├── held_passages.py     # Passages held for review, per collection (atomic JSON, #1118)
 │   │   ├── input_filter.py      # Question characters, look-alike words and /query limits (#1110)
 │   │   ├── rate_window.py       # The one-minute window the question limits share (#1110)
 │   │   ├── spend.py             # The hosted answer model's daily spending cap (#1110)
@@ -5065,6 +5130,10 @@ rag-docker/
 │   ├── models/
 │   │   ├── __init__.py
 │   │   └── schemas.py           # Pydantic request/response models
+│   ├── guardrails/
+│   │   └── injection_patterns.json # Injection patterns for questions and passages (#1118)
+│   ├── prompts/
+│   │   └── passage_check.md     # The passage check's prompt, with its version (#1118)
 │   ├── templates/               # Rendered into packages and the help page
 │   │   ├── package_readme.md.tmpl
 │   │   ├── help_transfer.md.tmpl
@@ -5529,6 +5598,14 @@ now lives once, in `api/services/ingest_config.py`.
       *Evidence: `scripts/tests/test_ingest_scan.py` (each step, the settings and their save, metadata cuts, the
       events, the job result through `_process_job_sync`, and a re-chunk that applies stored cuts; names found
       and redacted with the real Presidio, the allowlist, windows, and a file that fails when it can't load).*
+- [ ] With `injection_check` on (#1118, §5.1.4), a chunk matching an injection pattern, or that the local answer
+      model labels `instructions` or doesn't answer readably, is held for review instead of stored, listed in the
+      job's `scan` and logged as a block event without text; a model that can't be reached fails the file; a
+      Developer lists, releases (stored as the next chunk of its file, once) or discards held passages, audited
+      without text; a question matching a pattern is flagged `injection_pattern` and answered.
+      *Evidence: `scripts/tests/test_injection_check.py` (the pattern file, English and Spanish matches, linear
+      time, the prompt, replies, the scanner, the store, an ingest job, a re-chunk, the routes, roles, query-only
+      and audit); `test_input_filter.py` `InjectionPatternTests`.*
 
 ### 10.2 Query
 

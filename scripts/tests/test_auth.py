@@ -514,7 +514,7 @@ class PolicyTests(unittest.TestCase):
         counts = {}
         for access in policy.ACCESS.values():
             counts[access] = counts.get(access, 0) + 1
-        self.assertEqual(counts, {"public": 5, "session": 3, "mfa": 5, "end_user": 3, "developer": 39, "engineer": 38})
+        self.assertEqual(counts, {"public": 5, "session": 3, "mfa": 5, "end_user": 3, "developer": 42, "engineer": 38})
         self.assertEqual(policy.ACCESS[("GET", "/health")], "public")
         self.assertEqual(policy.ACCESS[("GET", "/health/details")], "developer")   # #750
         self.assertEqual(policy.ACCESS[("DELETE", "/collections/{name}")], "engineer")
