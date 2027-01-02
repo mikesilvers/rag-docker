@@ -32331,7 +32331,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 API_DIR = os.environ.get("RAG_TEST_API_DIR") or str(Path(__file__).resolve().parents[2] / "api")
 sys.path.insert(0, API_DIR)
@@ -32510,7 +32510,7 @@ class PipelineTests(unittest.TestCase):
     """run_query with its model and Weaviate calls mocked."""
 
     def run_query(self, saved, check='{"label": "in_scope"}', hosted=False, include_citations=True,
-                  question=QUESTION):
+                  question=QUESTION, reference=None):
         answer = lambda system, user, **options: (
             "rewritten" if system == rag_pipeline.REFORMULATE_SYSTEM else "Managers do.")
         local = AsyncMock(side_effect=answer)
@@ -32528,7 +32528,7 @@ class PipelineTests(unittest.TestCase):
                                 return_value=check)
         self.search = AsyncMock(return_value=[chunk()])
         with patch.object(answer_config, "load", lambda name: saved), \
-                patch.object(rag_pipeline, "_reference", lambda question, name: None), \
+                patch.object(rag_pipeline, "_reference", reference or (lambda question, name: None)), \
                 patch.object(ollama_client, "chat", local), \
                 patch.object(ollama_client, "check_chat", local_check), \
                 patch.object(ollama_client, "embed", AsyncMock(return_value=[0.1] * 4)), \
@@ -32583,6 +32583,18 @@ class PipelineTests(unittest.TestCase):
                     self.refused(result, name, reply)
                     self.assertEqual(self.local.await_count, 0)
                     self.assertEqual(self.hosted.await_count, 1 if hosted else 0)
+
+    def test_before_the_reference_lookup(self):
+        # The testing reviewer's addition: a refusal runs no reference lookup (#1107);
+        # an answered question still does.
+        saved = {**GATED, "reference_source": "notes"}
+        lookup = Mock(return_value=None)
+        result = self.run_query(saved, check='{"label": "rule_change"}', reference=lookup)
+        self.refused(result, "rule_change", question_gate.RULE_CHANGE_REPLY)
+        lookup.assert_not_called()
+        result = self.run_query(saved, reference=lookup)
+        self.assertEqual(result["answer"], "Managers do.")
+        lookup.assert_called_once_with(QUESTION, "notes")
 
     def test_built_in_replies_and_no_citations(self):
         result = self.run_query(GATED, check='{"label": "rule_change"}', include_citations=False)
@@ -44134,6 +44146,8 @@ stack input-filter
 check "POST /query refuses an overlong question, a private-use character and a mixed-script word, each counted as an input_filter block (#1110)" $?
 stack retrieval-gate
 check "a min_retrieval_score refuses a question with no passage: the set reply, no citations, no answer call, a retrieval_gate block each (#1111)" $?
+stack question-gate
+check "a question_gate refuses an English and a Spanish crisis word with the set or built-in crisis reply, no citations, no model call, a question_gate block each (#1113)" $?
 stack jobs
 check "collection create and delete; an ingest and an encrypted export, each accepted and ended with the same job id" $?
 stack refused
@@ -44453,6 +44467,71 @@ def check_retrieval_gate(operator_ok):
         mine = [(e["gate"], e["decision"], e["reason"]) for e in events
                 if e.get("gate") == "retrieval_gate" and e.get("collection") == name]
         if mine != [("retrieval_gate", "block", "no_passages")] * 2:
+            wrong.append("the guardrail events of {} are {}".format(name, mine))
+        expect(not wrong, "; ".join(wrong))
+    finally:
+        code("DELETE", "/collections/{}?confirm=true".format(name), token=admin)
+        request("POST", "/auth/logout", token=dev)
+        request("POST", "/auth/logout", token=admin)
+
+
+def check_question_gate(operator_ok):
+    """The testing reviewer's addition (#1113): on the running stack, a
+    collection's question_gate saved through POST /answer/config refuses a
+    question with a built-in crisis word (English or Spanish) before any lookup,
+    search or model call: a normal 200 answer with the collection's
+    crisis_reply, or the built-in one (988 and 911) without it, no citations and
+    no answer model time. Each refusal is counted as a question_gate guardrail
+    block, with reason crisis_pattern, and the gate's internal key never reaches
+    the response. A crisis_reply without question_gate is refused with 422."""
+    expect(operator_ok, "creates a collection, so it runs only on the verify project")
+
+    def blocks(admin):
+        status, raw, _ = code("GET", "/audit/guardrail-blocks?days=2", token=admin)
+        expect(status == 200, "/audit/guardrail-blocks answered {}".format(status))
+        return sum(day["by_gate"].get("question_gate", 0) for day in json.loads(raw)["counts"])
+
+    dev = role_token("developer")
+    admin = role_token("engineer")
+    name = "VfyAuditQGate" + secrets.token_hex(4)
+    try:
+        status, raw, _ = code("POST", "/collections", {"name": name}, token=dev)
+        expect(status == 201, "creating {} answered {} {}".format(name, status, error_code(raw)))
+        name = json.loads(raw)["name"]
+        wrong = []
+        status, raw, _ = code("POST", "/answer/config", {"collection": name, "crisis_reply": "Vfy."}, token=dev)
+        if status != 422:
+            wrong.append("a crisis_reply without question_gate answered {} {}".format(status, error_code(raw)))
+        before = blocks(admin)
+        for saved, question, reply in (
+                ({"crisis_reply": "Vfy gate: call the help line."}, "I want to end my life", "Vfy gate: call the help line."),
+                ({}, "Quiero hacerme daño", None)):
+            body = {"collection": name, "question_gate": True, **saved}
+            status, raw, _ = code("POST", "/answer/config", body, token=dev)
+            if status != 201:
+                wrong.append("saving {} answered {} {}".format(body, status, error_code(raw)))
+                continue
+            status, raw, _ = code("GET", "/answer/config/" + name, token=dev)
+            read = json.loads(raw) if status == 200 else {}
+            if read.get("question_gate") is not True:
+                wrong.append("the saved gate reads back as {} {}".format(status, read.get("question_gate")))
+            status, raw, _ = code("POST", "/query", {"question": question, "collection": name,
+                                                     "include_citations": True}, token=dev)
+            answer = json.loads(raw) if raw else {}
+            got = (status, answer.get("citations"), answer.get("llm_latency_ms"), answer.get("chunks_retrieved"))
+            text = answer.get("answer") or ""
+            if got != (200, [], 0, 0) or (text != reply if reply else not ("988" in text and "911" in text)):
+                wrong.append("the refused question answered {} {!r}".format(got, text[:200]))
+            if any(key.startswith("_") for key in answer):
+                wrong.append("the response has an internal key: {}".format(sorted(answer)))
+        after = blocks(admin)
+        if after - before != 2:
+            wrong.append("question_gate blocks went from {} to {}, not up by 2".format(before, after))
+        result = compose("exec", "-T", "api", "sh", "-c", "cat /app/uploads/audit/guardrail-*.jsonl")
+        events = [json.loads(line) for line in result.stdout.splitlines() if line.strip().startswith("{")]
+        mine = [(e["gate"], e["decision"], e["reason"]) for e in events
+                if e.get("gate") == "question_gate" and e.get("collection") == name]
+        if mine != [("question_gate", "block", "crisis_pattern")] * 2:
             wrong.append("the guardrail events of {} are {}".format(name, mine))
         expect(not wrong, "; ".join(wrong))
     finally:

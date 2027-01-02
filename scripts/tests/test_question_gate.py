@@ -26,7 +26,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 API_DIR = os.environ.get("RAG_TEST_API_DIR") or str(Path(__file__).resolve().parents[2] / "api")
 sys.path.insert(0, API_DIR)
@@ -205,7 +205,7 @@ class PipelineTests(unittest.TestCase):
     """run_query with its model and Weaviate calls mocked."""
 
     def run_query(self, saved, check='{"label": "in_scope"}', hosted=False, include_citations=True,
-                  question=QUESTION):
+                  question=QUESTION, reference=None):
         answer = lambda system, user, **options: (
             "rewritten" if system == rag_pipeline.REFORMULATE_SYSTEM else "Managers do.")
         local = AsyncMock(side_effect=answer)
@@ -223,7 +223,7 @@ class PipelineTests(unittest.TestCase):
                                 return_value=check)
         self.search = AsyncMock(return_value=[chunk()])
         with patch.object(answer_config, "load", lambda name: saved), \
-                patch.object(rag_pipeline, "_reference", lambda question, name: None), \
+                patch.object(rag_pipeline, "_reference", reference or (lambda question, name: None)), \
                 patch.object(ollama_client, "chat", local), \
                 patch.object(ollama_client, "check_chat", local_check), \
                 patch.object(ollama_client, "embed", AsyncMock(return_value=[0.1] * 4)), \
@@ -278,6 +278,18 @@ class PipelineTests(unittest.TestCase):
                     self.refused(result, name, reply)
                     self.assertEqual(self.local.await_count, 0)
                     self.assertEqual(self.hosted.await_count, 1 if hosted else 0)
+
+    def test_before_the_reference_lookup(self):
+        # The testing reviewer's addition: a refusal runs no reference lookup (#1107);
+        # an answered question still does.
+        saved = {**GATED, "reference_source": "notes"}
+        lookup = Mock(return_value=None)
+        result = self.run_query(saved, check='{"label": "rule_change"}', reference=lookup)
+        self.refused(result, "rule_change", question_gate.RULE_CHANGE_REPLY)
+        lookup.assert_not_called()
+        result = self.run_query(saved, reference=lookup)
+        self.assertEqual(result["answer"], "Managers do.")
+        lookup.assert_called_once_with(QUESTION, "notes")
 
     def test_built_in_replies_and_no_citations(self):
         result = self.run_query(GATED, check='{"label": "rule_change"}', include_citations=False)

@@ -42,6 +42,8 @@ stack input-filter
 check "POST /query refuses an overlong question, a private-use character and a mixed-script word, each counted as an input_filter block (#1110)" $?
 stack retrieval-gate
 check "a min_retrieval_score refuses a question with no passage: the set reply, no citations, no answer call, a retrieval_gate block each (#1111)" $?
+stack question-gate
+check "a question_gate refuses an English and a Spanish crisis word with the set or built-in crisis reply, no citations, no model call, a question_gate block each (#1113)" $?
 stack jobs
 check "collection create and delete; an ingest and an encrypted export, each accepted and ended with the same job id" $?
 stack refused
