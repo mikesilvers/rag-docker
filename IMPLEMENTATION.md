@@ -1368,10 +1368,12 @@ packaging==26.3
 pandas==2.3.3
 pdf2image==1.17.0
 pdfminer.six==20260107
+phonenumbers==9.0.46
 pi_heif==1.4.0
 pikepdf==10.13.0.post1
 pillow==13.0.0
 preshed==3.0.13
+presidio_analyzer==2.2.366
 proto-plus==1.28.4
 protobuf==6.33.6
 psutil==7.2.2
@@ -1393,6 +1395,7 @@ python-multipart==0.0.32
 python-oxmsg==0.0.2
 pytz==2026.3.post1
 regex==2026.9.10
+requests-file==3.0.1
 requests-toolbelt==1.0.0
 requests==2.34.2
 rich==15.0.0
@@ -1415,6 +1418,7 @@ tenacity==9.1.4
 thinc==8.3.13
 threadpoolctl==3.6.0
 timm==1.0.29
+tldextract==5.4.0
 tokenizers==0.23.2
 tqdm==4.70.1
 transformers==5.17.0
@@ -1514,6 +1518,13 @@ cryptography==50.0.1
 # with ANSWER_LLM_PROVIDER=anthropic. Pinned, because the lock adds it and two
 # packages of its own: docstring_parser and jiter.
 anthropic==2.22.0
+
+# The ingest scan's person-name recognizer (#1117): always installed, loaded only
+# when a collection turns on pii_names, and run on the en_core_web_sm model above.
+# Pinned, because the lock adds it and three packages of its own: phonenumbers,
+# tldextract and requests-file (the last two only for Presidio's email
+# recognizer, which the scan never loads).
+presidio-analyzer==2.2.366
 ```
 
 ### api/utils.py
@@ -3007,11 +3018,13 @@ ScanPhrases = Annotated[list[ScanPhrase], Field(max_length=SCAN_LIST_MAX)]
 
 class ScanSettings(BaseModel):
     """The opt-in parts of the ingest scan (#1114; services/ingest_scan). The
-    invisible-character and hidden-HTML strips and the source hash are always on."""
+    invisible-character and hidden-HTML strips and the source hash are always on.
+    `pii_names` is the Presidio person-name scan (#1117); it shares `pii_allow`."""
     model_config = ConfigDict(extra="forbid")
 
     pii: StrictBool = False
     pii_allow: ScanPhrases = []
+    pii_names: StrictBool = False
     exclude_topics: ScanPhrases = []
     audio_cuts: StrictBool = False
     transcript_checks: StrictBool = False
@@ -11694,6 +11707,10 @@ Always, in every collection:
 Per collection, off unless its ingest settings turn them on (`scan`):
 - PII patterns (services/pii_patterns) are replaced by their placeholders, except
   the exact strings of an allowlist;
+- person names become [NAME], found by Presidio's spaCy recognizer on the local
+  en_core_web_sm model (#1117), with the same allowlist. It loads on first use in
+  the process; when it can't load or run, the file fails rather than being stored
+  with its names;
 - chunks that name an excluded topic aren't stored;
 - time ranges a subtitle's rag-metadata.json entry gives as `cuts` are left out;
 - transcript checks flag repeated cues, configured phrases and references the
@@ -11711,6 +11728,7 @@ import logging
 import re
 import shutil
 import sys
+import threading
 import unicodedata
 import uuid
 from pathlib import Path
@@ -11735,6 +11753,92 @@ PASS_REASONS = ("invisible_characters", "hidden_html", "pii_redacted", "audio_cu
                 "repeated_cue", "phrase", "reference_not_found")
 BLOCK_REASONS = ("exclude_topic",)
 _REPEATS = 3
+# The name scan (#1117): its placeholder, the most text one call analyses, and
+# the spaCy model, the one already in the image (nothing is downloaded).
+NAME_PLACEHOLDER = "[NAME]"
+_NAME_WINDOW = 10_000
+_NAME_MODEL = "en_core_web_sm"
+
+
+# ── Person names (#1117) ─────────────────────────────────────────────────────
+
+class NamesUnavailable(RuntimeError):
+    """The name scan can't load or run. The message never holds document text."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"the name scan (pii_names) can't run: {reason}")
+
+
+_names_engine: Any = None
+# Held while the engine is built and while it analyses: ingest jobs and
+# re-chunks run in worker threads at the same time.
+_names_lock = threading.Lock()
+
+
+def _load_names() -> Any:
+    """Presidio's analyzer with only its spaCy PERSON recognizer, on the
+    installed en_core_web_sm. Called with _names_lock held."""
+    import spacy.util
+    if not spacy.util.is_package(_NAME_MODEL):
+        # Presidio would download a missing model; nothing is downloaded here.
+        raise NamesUnavailable(f"the spaCy model {_NAME_MODEL} is not installed")
+    from presidio_analyzer import AnalyzerEngine, RecognizerRegistry
+    from presidio_analyzer.nlp_engine import NlpEngineProvider
+    from presidio_analyzer.predefined_recognizers import SpacyRecognizer
+    nlp = NlpEngineProvider(nlp_configuration={
+        "nlp_engine_name": "spacy",
+        "models": [{"lang_code": "en", "model_name": _NAME_MODEL}],
+    }).create_engine()
+    registry = RecognizerRegistry(supported_languages=["en"])
+    registry.add_recognizer(SpacyRecognizer(supported_language="en", supported_entities=["PERSON"]))
+    return AnalyzerEngine(nlp_engine=nlp, registry=registry, supported_languages=["en"])
+
+
+def _window_cuts(text: str) -> list[int]:
+    """Where the windows of `text` end: each at most _NAME_WINDOW characters, cut
+    after the last line feed in it, else after the last whitespace, else hard."""
+    cuts: list[int] = []
+    start = 0
+    while len(text) - start > _NAME_WINDOW:
+        stop = start + _NAME_WINDOW
+        cut = text.rfind("\n", start, stop) + 1
+        if cut <= start:
+            cut = next((i + 1 for i in range(stop - 1, start - 1, -1) if text[i].isspace()), stop)
+        cuts.append(cut)
+        start = cut
+    cuts.append(len(text))
+    return cuts
+
+
+def name_spans(text: str) -> list[tuple[int, int]]:
+    """The (start, end) of each person name in `text`, sorted, never overlapping.
+    Raises NamesUnavailable when the scan can't load or run."""
+    global _names_engine
+    if not any(ch.isalpha() for ch in text):
+        return []
+    spans: list[tuple[int, int]] = []
+    try:
+        with _names_lock:
+            if _names_engine is None:
+                _names_engine = _load_names()   # kept only once it loads
+            start = 0
+            for cut in _window_cuts(text):
+                for found in _names_engine.analyze(text=text[start:cut], language="en", entities=["PERSON"]):
+                    spans.append((start + found.start, start + found.end))
+                start = cut
+    except NamesUnavailable:
+        raise
+    except Exception as exc:
+        raise NamesUnavailable(type(exc).__name__) from exc
+    merged: list[tuple[int, int]] = []
+    for begin, end in sorted(spans):
+        if end <= begin:
+            continue
+        if merged and begin < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((begin, end))
+    return merged
 
 
 # ── Invisible characters ─────────────────────────────────────────────────────
@@ -11947,20 +12051,34 @@ class Scanner:
         return text
 
     def pii(self, text: str) -> str:
-        """`text` with its PII replaced by placeholders, when the scan is on."""
-        if not self.settings.pii or not text:
+        """`text` with its PII patterns and person names replaced by placeholders,
+        as the scan's `pii` and `pii_names` settings say."""
+        if not (self.settings.pii or self.settings.pii_names) or not text:
+            return text
+        found: list[tuple[int, int, str]] = []
+        if self.settings.pii:
+            for match in pii_patterns.find(text):
+                if text[match.start:match.end].strip().casefold() not in self.allow:
+                    found.append((match.start, match.end, pii_patterns.PLACEHOLDER[match.kind]))
+        if self.settings.pii_names:
+            patterns = list(found)
+            for start, end in name_spans(text):
+                if text[start:end].strip().casefold() in self.allow:
+                    continue
+                # A name inside a redacted pattern match keeps the pattern's placeholder.
+                if any(start < p_end and end > p_start for p_start, p_end, _ in patterns):
+                    continue
+                found.append((start, end, NAME_PLACEHOLDER))
+            found.sort()
+        if not found:
             return text
         parts: list[str] = []
         last = 0
-        for match in pii_patterns.find(text):
-            if text[match.start:match.end].strip().casefold() in self.allow:
-                continue
-            parts.append(text[last:match.start])
-            parts.append(pii_patterns.PLACEHOLDER[match.kind])
-            last = match.end
+        for start, end, placeholder in found:
+            parts.append(text[last:start])
+            parts.append(placeholder)
+            last = end
             self.counts["pii_redacted"] += 1
-        if not parts:
-            return text
         parts.append(text[last:])
         return "".join(parts)
 
