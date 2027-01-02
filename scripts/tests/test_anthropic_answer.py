@@ -539,8 +539,9 @@ class CollectionRulesTests(rules.RouteCase):
         for fields in cases:
             if fields is not None:
                 self.put("Corpus", **fields)
-            # Code uses these two; no model gets the source's name (#1107).
-            texts = [text for name, value in (fields or {}).items() if name not in ("temperature", "reference_source")
+            # Code uses these three; no model gets the source's name (#1107) or the minimum score (#1111).
+            texts = [text for name, value in (fields or {}).items()
+                     if name not in ("temperature", "reference_source", "min_retrieval_score")
                      for text in (value if isinstance(value, list) else [value])]
             for response_format, base in rules.BASES.items():
                 with self.subTest(fields=fields, response_format=response_format):
@@ -559,8 +560,11 @@ class CollectionRulesTests(rules.RouteCase):
                             self.assertIn(text, claude[1]["system"])
                         if "reference_source" in fields:
                             self.assertNotIn(fields["reference_source"], json.dumps(claude))
+                        if "min_retrieval_score" in fields:
+                            self.assertNotIn("min_retrieval_score", json.dumps(claude))
+                            self.assertNotIn("minimum", claude[1]["system"].lower())
                     else:
-                        self.assertEqual(claude[1]["system"], base)
+                        self.assertEqual(claude[1]["system"], self.system(base))
                     # The local model still gets the temperature, with the answer only.
                     self.assertNotIn("temperature", local[0]["options"])
                     self.assertEqual(local[1]["options"].get("temperature"), (fields or {}).get("temperature"))
@@ -588,7 +592,7 @@ class CollectionRulesTests(rules.RouteCase):
             for owner, text in (("Corpus", "corpus-rule"), ("Other", "other-rule")):
                 self.assertEqual(text in body["system"], name == owner, (name, body["system"]))
             if name == "Plain":
-                self.assertEqual(body["system"], rag_pipeline.SYNTHESIS_END_USER_SYSTEM)
+                self.assertEqual(body["system"], self.system(rag_pipeline.SYNTHESIS_END_USER_SYSTEM))
 
     def test_damaged_settings_send_nothing_to_claude(self):
         self.put("Corpus", rules="Be brief.")

@@ -339,6 +339,10 @@ AnswerTopic = Annotated[str, BeforeValidator(_answer_topic), Field(min_length=1,
 ReferenceSourceName = Annotated[
     Optional[Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")]], BeforeValidator(_optional_answer_text)]
 AnswerTemperature = Annotated[float, BeforeValidator(_numeric), Field(ge=0, le=0.2, allow_inf_nan=False)]
+# The lowest best-passage score a question is answered from (#1111), in the
+# citation score's units. Their range depends on the retrieval mode and the
+# metric (cosine -1 to 1, dot unbounded), so only a finite number is checked.
+MinRetrievalScore = Annotated[float, BeforeValidator(_numeric), Field(allow_inf_nan=False)]
 
 
 class SaveAnswerConfigBody(BaseModel):
@@ -356,6 +360,7 @@ class SaveAnswerConfigBody(BaseModel):
     handoff_reply: AnswerText = None
     temperature: Optional[AnswerTemperature] = None
     reference_source: ReferenceSourceName = None
+    min_retrieval_score: Optional[MinRetrievalScore] = None
 
     @model_validator(mode="after")
     def _settings_that_work_together(self):
