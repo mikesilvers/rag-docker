@@ -24,7 +24,7 @@ from services import batch_write, collection_writes, jobstore
 from config import settings
 from models.schemas import IngestConfig
 from services.chunker import MAX_TEXT_CHARACTERS, chunk as do_chunk
-from services import ingest_estimate, origins, parts, positions, sources, splitter, subtitles
+from services import ingest_estimate, ingest_scan, origins, parts, positions, sources, splitter, subtitles
 from services import weaviate_client as wc
 
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md", ".csv", ".json", ".jsonl"}
@@ -868,11 +868,14 @@ def _process_job_sync(
                 # Its URL and date, from the upload's metadata file, and the date
                 # it was added (#1108).
                 origin = {**(origin_of or {}).get(path, {}), "added": origins.added(created)}
+                # The ingest scan (#1114), with the collection's settings now.
+                scanner = ingest_scan.make(collection, name, origin)
                 stored, part_count, kind, replacing = 0, 0, "whole", False
                 try:
                     # A file over the per-file limits comes as parts (#621), each
                     # chunked and stored before the next is read.
-                    for kind, chunks in splitter.split_file(path, settings, _parse_file, do_chunk):
+                    for kind, chunks in ingest_scan.split_file(path, settings, _parse_file, do_chunk,
+                                                               scanner):
                         if part_count == 0:
                             # The last ingest of a name wins (#22). Everything
                             # before the first insert only reads, so a failure up
@@ -907,7 +910,9 @@ def _process_job_sync(
                         # version whole.
                         started = time.monotonic()
                         try:
-                            _store_chunks(collection, weaviate_chunks)
+                            # A part whose chunks were all excluded (#1114) stores none.
+                            if weaviate_chunks:
+                                _store_chunks(collection, weaviate_chunks)
                         except Exception as exc:
                             _count_writes(job, *(batch_write.write_counts(exc) or (0, 0)))
                             raise
@@ -937,10 +942,11 @@ def _process_job_sync(
                 # leaves no orphan source behind. replace=True releases the name
                 # from the version it replaces, so rechunk can't rebuild that.
                 # The file is passed by path and read in blocks, never whole (#312).
+                digest = None
                 try:
                     # A gzipped file's bytes are gzip, whatever it decompresses to.
                     media_type, encoding = mimetypes.guess_type(name)
-                    sources.store(
+                    digest = sources.store(
                         collection,
                         name,
                         path,
@@ -957,6 +963,10 @@ def _process_job_sync(
 
                 if problem is None:
                     job["files_completed"] += 1
+                    # What the scan found, and the hash, count for completed files only.
+                    scanner.finish(job, label)
+                    if digest is not None:
+                        ingest_scan.add_hash(job, label, digest)
                     if kind == "part":
                         job.setdefault("split", []).append(
                             f"{label}: split into {part_count} parts, stored as "
@@ -1779,6 +1789,10 @@ async def _admit_ingest_job(job_id: str, files: list[Any], collection: str, stra
             "files_started": 0,
             "file_chunking": False,
             "storing_since": None,
+            # What the ingest scan found, and each retained file's SHA-256 (#1114).
+            "scan": ingest_scan.empty_summary(),
+            "source_hashes": [],
+            "source_hashes_omitted": 0,
             "errors": [],
             "skipped": skipped,
             # For the job lists (#617): where, what and who, as the client sent

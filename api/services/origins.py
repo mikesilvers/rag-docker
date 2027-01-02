@@ -2,7 +2,8 @@
 added (#1108).
 
 The first two arrive in a `rag-metadata.json` uploaded beside the documents or
-inside a ZIP, a JSON object of file name to {"url": ..., "date": ...}. Ingest sets
+inside a ZIP, a JSON object of file name to {"url": ..., "date": ...}; a subtitle's
+entry may also give "cuts", the time ranges the ingest scan leaves out (#1114). Ingest sets
 the added date, the time of the document's latest upload. They are stored with the
 document's chunks and in the retained source index, and shown with a citation,
 where the URL becomes a link to the exact page or second.
@@ -10,6 +11,7 @@ where the URL becomes a link to the exact page or second.
 from __future__ import annotations
 
 import json
+import math
 import posixpath
 import re
 from datetime import date, datetime, timezone
@@ -81,14 +83,55 @@ def check_added(value: Any) -> str:
     return value
 
 
+MAX_CUTS = 100
+_TIME = re.compile(r"(?:([0-9]{1,2}):)?([0-5]?[0-9]):([0-5][0-9])(?:\.([0-9]{1,3}))?")
+_CUT_SUFFIXES = (".srt", ".vtt")
+
+
+def _seconds(value: Any) -> float:
+    if isinstance(value, bool):
+        raise ValueError
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+        if not math.isfinite(seconds) or seconds < 0:
+            raise ValueError
+        return seconds
+    match = _TIME.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        raise ValueError
+    hours, minutes, seconds, fraction = match.groups()
+    return (int(hours or 0) * 3600 + int(minutes) * 60 + int(seconds)
+            + (int(fraction.ljust(3, "0")) / 1000 if fraction else 0.0))
+
+
+def check_cuts(value: Any) -> list[list[float]]:
+    """The time ranges to leave out of a subtitle file (#1114), as [start, end]
+    seconds; ValueError otherwise. A time is seconds or [[H]H:]MM:SS[.fff]."""
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_CUTS:
+        raise ValueError(f"the cuts must be a list of 1 to {MAX_CUTS} [start, end] time ranges")
+    cuts = []
+    for number, pair in enumerate(value, 1):
+        try:
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise ValueError
+            start, end = _seconds(pair[0]), _seconds(pair[1])
+        except ValueError:
+            raise ValueError(f"cut {number} is not a [start, end] pair of times written as seconds "
+                             "or [[H]H:]MM:SS[.fff]") from None
+        if start >= end:
+            raise ValueError(f"cut {number} does not start before it ends")
+        cuts.append([start, end])
+    return cuts
+
+
 # What a metadata file may give, then everything that is stored.
-_CHECKS = {"url": check_url, "date": check_date}
+_CHECKS = {"url": check_url, "date": check_date, "cuts": check_cuts}
 _STORED = {**_CHECKS, "added": check_added}
 _PROPERTIES = {"url": "source_url", "date": "source_date", "added": "added_at"}
 
 
-def clean(value: Any) -> dict[str, str]:
-    """The valid parts of a stored {url, date, added}. The source index can come from
+def clean(value: Any) -> dict[str, Any]:
+    """The valid parts of a stored {url, date, added, cuts}. The source index can come from
     an imported package, so a value that fails is dropped instead of trusted."""
     kept = {}
     for key, check in _STORED.items():
@@ -100,8 +143,16 @@ def clean(value: Any) -> dict[str, str]:
 
 
 def properties(origin: dict[str, str] | None) -> dict[str, str]:
-    """An origin as the chunk properties that hold it."""
-    return {_PROPERTIES[key]: value for key, value in (origin or {}).items()}
+    """An origin as the chunk properties that hold it. Its cuts are not one."""
+    return {_PROPERTIES[key]: value for key, value in (origin or {}).items() if key in _PROPERTIES}
+
+
+def cuts_of(origin: dict[str, Any] | None) -> list[tuple[float, float]]:
+    """An origin's cuts (#1114), none when it has none or they are not valid."""
+    try:
+        return [(start, end) for start, end in check_cuts((origin or {}).get("cuts"))]
+    except ValueError:
+        return []
 
 
 def _quoted(name: str) -> str:
@@ -146,7 +197,10 @@ def parse(data: bytes, folder: str = "") -> dict[str, dict[str, str]]:
         if logical in found:
             raise ValueError(f"{_quoted(name)} is in it twice")
         if not isinstance(value, dict) or not value or not set(value) <= set(_CHECKS):
-            raise ValueError(f'{_quoted(name)} must have "url", "date" or both, and nothing else')
+            raise ValueError(f'{_quoted(name)} must have "url", "date", "cuts" or more of them, '
+                             'and nothing else')
+        if "cuts" in value and not path.lower().endswith(_CUT_SUFFIXES):
+            raise ValueError(f"{_quoted(name)}: cuts are only for .srt and .vtt files")
         try:
             found[logical] = {key: _CHECKS[key](value[key]) for key in value}
         except ValueError as exc:

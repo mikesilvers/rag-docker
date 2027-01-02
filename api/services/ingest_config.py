@@ -8,13 +8,14 @@ same name -- and each copy of the path logic was a chance for them to drift.
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import re
 from pathlib import Path
 
 from config import settings
-from models.schemas import IngestConfigResponse, StoredIngestConfig
+from models.schemas import IngestConfigResponse, ScanSettings, StoredIngestConfig
 from services import settings_store
 
 log = logging.getLogger(__name__)
@@ -25,7 +26,14 @@ DEFAULTS = {
     "chunk_overlap": 200,
     "similarity_threshold": None,
     "min_chunk_size": 100,
+    # The opt-in ingest scan, all off (#1114).
+    "scan": ScanSettings().model_dump(),
 }
+
+
+def _defaults(collection: str) -> dict:
+    # A copy each time: the scan's lists must not be shared between callers.
+    return {"collection": collection, **copy.deepcopy(DEFAULTS)}
 
 _DIR: Path | None = None
 _FOLDER = "ingest_configs"
@@ -78,18 +86,34 @@ def resolve(collection: str) -> tuple[dict, bool]:
     """
     saved = load(collection)
     if saved is None:
-        return {"collection": collection, **DEFAULTS}, True
+        return _defaults(collection), True
     try:
-        merged = {"collection": collection, **DEFAULTS, **saved}   # TypeError: not an object
+        merged = {**_defaults(collection), **saved}   # TypeError: not an object
         merged["collection"] = collection
         if "is_default" in merged:
             # Not a setting; the router would get the keyword twice.
             raise ValueError("saved settings hold is_default")
-        IngestConfigResponse.model_validate({**merged, "is_default": False})
+        checked = IngestConfigResponse.model_validate({**merged, "is_default": False})
     except (TypeError, ValueError):   # pydantic's ValidationError is a ValueError
         log.warning("Invalid ingest config for %r; falling back to defaults", collection)
-        return {"collection": collection, **DEFAULTS}, True
+        return _defaults(collection), True
+    # A scan saved with some of its keys comes back whole (#1114).
+    merged["scan"] = checked.scan.model_dump()
     return merged, False
+
+
+def scan_settings(collection: str) -> ScanSettings:
+    """The collection's ingest scan settings (#1114). Never raises, and never
+    creates the settings folder: a collection with no saved file, or one that
+    can't be read, has the defaults (every opt-in step off), as resolve gives."""
+    folder = _DIR if _DIR is not None else Path(settings.upload_dir) / _FOLDER
+    try:
+        if not (folder / f"{_safe_name(collection)}.json").is_file():
+            return ScanSettings()
+        return ScanSettings(**resolve(collection)[0]["scan"])
+    except (OSError, ValueError):
+        log.warning("Ingest scan settings for %r can't be read; the opt-in scan is off", collection)
+        return ScanSettings()
 
 
 def validate(config: dict, collection: str) -> dict:

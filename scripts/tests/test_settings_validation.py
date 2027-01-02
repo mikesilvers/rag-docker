@@ -205,7 +205,9 @@ class SettingsTests(unittest.TestCase):
         legacy={'collection':'ReviewSettings','chunking_strategy':'overlap','chunk_size':16000,
                 'chunk_overlap':200,'similarity_threshold':None,'min_chunk_size':8000}
         ingest_config.save(legacy)
-        self.assertEqual(packager._ingest_config('ReviewSettings'), legacy)
+        # Packaged with the ingest scan's settings, the defaults here (#1114).
+        self.assertEqual(packager._ingest_config('ReviewSettings'),
+                         {**legacy, 'scan': ingest_config.DEFAULTS['scan']})
 
     def test_saved_valid_ingest_and_retrieval_round_trips(self):
         ingest_body = {'collection': 'ReviewSettings', 'chunking_strategy': 'fixed', 'chunk_size': 150, 'min_chunk_size': 40}

@@ -1,7 +1,7 @@
 from __future__ import annotations
 import unicodedata
 from typing import Any, Optional, Annotated, Literal
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, BeforeValidator, ValidationError, field_validator, model_validator, SecretStr, StrictInt
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, BeforeValidator, ValidationError, field_validator, model_validator, SecretStr, StrictBool, StrictInt
 
 from services.age_stream import KEY_FILE_MAX
 from services.collection_writes import canonical
@@ -141,6 +141,32 @@ class FileProgress(BaseModel):
     seconds_left: float | None = None
 
 
+class ScanFlag(BaseModel):
+    """A passage of a transcript the ingest scan flagged (#1114): still stored."""
+    file: str
+    start_seconds: float | None = None
+    end_seconds: float | None = None
+    reason: str
+
+
+class ScanSummary(BaseModel):
+    """What the ingest scan removed, redacted, excluded and flagged in a job's
+    completed files (#1114). Older records read back as zeros."""
+    invisible_removed: int = 0
+    hidden_removed: int = 0
+    pii_redacted: int = 0
+    chunks_excluded: int = 0
+    cues_cut: int = 0
+    flags: list[ScanFlag] = []
+    flags_omitted: int = 0
+
+
+class SourceHash(BaseModel):
+    """The SHA-256 of a file's bytes as uploaded, as the retained-source index keeps it."""
+    file: str
+    sha256: str
+
+
 class JobStatusResponse(BaseModel):
     job_id: str
     status: str
@@ -176,6 +202,39 @@ class JobStatusResponse(BaseModel):
     rate_characters_per_second: float | None = None
     seconds_left: float | None = None
     seconds_left_is_minimum: bool = False
+    # The ingest scan (#1114): its counts and flags, and each retained file's
+    # hash, at most SOURCE_HASHES_MAX (source_hashes_omitted counts the rest).
+    scan: ScanSummary = Field(default_factory=ScanSummary)
+    source_hashes: list[SourceHash] = []
+    source_hashes_omitted: int = 0
+
+
+def _scan_phrase(value: str) -> str:
+    value = value.strip()
+    if not 1 <= len(value) <= SCAN_PHRASE_MAX:
+        raise ValueError(f"must be 1 to {SCAN_PHRASE_MAX} characters after trimming")
+    if any(unicodedata.category(ch) == "Cc" for ch in value):
+        raise ValueError("must not hold a control character")
+    return value
+
+
+SCAN_PHRASE_MAX = 200
+SCAN_LIST_MAX = 100
+ScanPhrase = Annotated[str, AfterValidator(_scan_phrase)]
+ScanPhrases = Annotated[list[ScanPhrase], Field(max_length=SCAN_LIST_MAX)]
+
+
+class ScanSettings(BaseModel):
+    """The opt-in parts of the ingest scan (#1114; services/ingest_scan). The
+    invisible-character and hidden-HTML strips and the source hash are always on."""
+    model_config = ConfigDict(extra="forbid")
+
+    pii: StrictBool = False
+    pii_allow: ScanPhrases = []
+    exclude_topics: ScanPhrases = []
+    audio_cuts: StrictBool = False
+    transcript_checks: StrictBool = False
+    transcript_phrases: ScanPhrases = []
 
 
 class IngestConfig(BaseModel):
@@ -184,6 +243,9 @@ class IngestConfig(BaseModel):
     chunk_overlap: NonnegativeSize = 200
     similarity_threshold: Optional[UnitInterval] = None
     min_chunk_size: MinChunkSize = 100
+    # The collection's ingest scan (#1114). A settings save without it keeps the
+    # stored one (routers/ingest.py).
+    scan: ScanSettings = Field(default_factory=ScanSettings)
 
     @model_validator(mode="after")
     def _relationships(self):
@@ -207,6 +269,7 @@ class IngestConfigResponse(BaseModel):
     chunk_overlap: int
     similarity_threshold: Optional[Annotated[float, Field(allow_inf_nan=False)]]   # JSON has no NaN (#515)
     min_chunk_size: int
+    scan: ScanSettings = Field(default_factory=ScanSettings)
     is_default: bool
 
 
@@ -522,8 +585,9 @@ class _ChunkingFields(BaseModel):
         # Fields are already checked, so only the overlap rule can fail here.
         # A plain ValueError keeps the nested model's input out of the error.
         try:
+            # The scan (#1114) isn't a chunking field; IngestConfig's default serves.
             IngestConfig(**{name: getattr(self, name) for name in IngestConfig.model_fields
-                            if getattr(self, name) is not None})
+                            if name != "scan" and getattr(self, name) is not None})
         except ValidationError:
             raise ValueError(OVERLAP_RULE) from None
         return self
